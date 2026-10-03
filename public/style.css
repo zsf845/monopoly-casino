@@ -914,6 +914,52 @@ input { font-family: inherit; }
 }
 .float-money.plus { color: #4ef0a5; }
 .float-money.minus { color: #ff8299; }
+
+/* ------- 🍅 丢番茄 ------- */
+.tomato {
+  position: absolute; font-size: 30px; line-height: 1; pointer-events: none;
+  will-change: transform; filter: drop-shadow(0 5px 9px rgba(0,0,0,.45));
+}
+.tomato-splat { position: absolute; width: 0; height: 0; pointer-events: none; }
+.tomato-splat::before {
+  content: ''; position: absolute; left: -20px; top: -20px; width: 40px; height: 40px; border-radius: 50%;
+  background: radial-gradient(circle at 42% 40%, #ff6b57, #d32f2f 62%, rgba(211,47,47,.35) 72%, transparent 74%);
+  animation: splatCore .52s ease-out forwards;
+}
+.tomato-splat i {
+  position: absolute; width: 7px; height: 7px; margin: -3.5px 0 0 -3.5px; border-radius: 50%;
+  background: #e53935; opacity: 0;
+  animation: splatJuice .6s cubic-bezier(.2,.8,.3,1) forwards; animation-delay: var(--delay, 0ms);
+}
+@keyframes splatCore {
+  0% { transform: scale(.25); opacity: 1; }
+  55% { transform: scale(1.15); opacity: .95; }
+  100% { transform: scale(1.5); opacity: 0; }
+}
+@keyframes splatJuice {
+  0% { transform: translate(0, 0) scale(1.2); opacity: 1; }
+  100% { transform: translate(var(--dx), var(--dy)) scale(.35); opacity: 0; }
+}
+/* 被砸中的那张卡：抖两下 + 红闪 */
+.pcard.hit { animation: pcardHit .56s cubic-bezier(.36,.07,.19,.97); }
+.pcard.hit::after {
+  content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  background: rgba(229,57,53,.3); animation: pcardFlash .56s ease-out forwards;
+}
+@keyframes pcardHit {
+  0%, 100% { transform: translateX(0); }
+  12% { transform: translateX(-7px) rotate(-1.3deg); }
+  28% { transform: translateX(6px) rotate(1.1deg); }
+  44% { transform: translateX(-5px); }
+  62% { transform: translateX(4px); }
+  80% { transform: translateX(-2px); }
+}
+@keyframes pcardFlash { 0% { opacity: 1; } 100% { opacity: 0; } }
+.btn-tomato {
+  background: linear-gradient(180deg, #f4564a, #d92f22); border-color: #b32418; color: #fff;
+}
+.btn-tomato:hover:not(:disabled) { filter: brightness(1.08); }
+.btn-tomato:disabled { filter: grayscale(.6); opacity: .55; cursor: not-allowed; }
 @keyframes floatUp {
   0% { opacity: 0; transform: translate(-50%, 6px) scale(.7); }
   22% { opacity: 1; transform: translate(-50%, -12px) scale(1.14); }

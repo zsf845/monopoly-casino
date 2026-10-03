@@ -165,6 +165,7 @@ io.on('connection', (socket) => {
   socket.on('listing:buy', (idx) => withRoom((room) => room.buyListing(joined.playerId, Number(idx))));
 
   socket.on('chat', (text) => withRoom((room) => room.chat(joined.playerId, text)));
+  socket.on('player:tomato', (toId) => withRoom((room) => room.throwTomato(joined.playerId, toId)));
 
   function withRoom(fn) {
     if (!joined) return;
