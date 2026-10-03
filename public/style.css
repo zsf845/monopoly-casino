@@ -960,6 +960,15 @@ input { font-family: inherit; }
 }
 .btn-tomato:hover:not(:disabled) { filter: brightness(1.08); }
 .btn-tomato:disabled { filter: grayscale(.6); opacity: .55; cursor: not-allowed; }
+/* 面板右上角的番茄按钮组（🍅 ¥10 / 🍅×10 ¥100）：窄而高，不挤走玩家名 */
+.pi-tomato {
+  margin-left: auto; align-self: flex-start; flex: 0 0 auto;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.btn-tomato.sm {
+  padding: 6px 10px; font-size: 12px; border-radius: 10px;
+  letter-spacing: 0; white-space: nowrap; gap: 0;
+}
 @keyframes floatUp {
   0% { opacity: 0; transform: translate(-50%, 6px) scale(.7); }
   22% { opacity: 1; transform: translate(-50%, -12px) scale(1.14); }

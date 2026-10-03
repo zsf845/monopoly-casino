@@ -130,7 +130,9 @@ const GAMBLE_RESULT_MS = 20000;       // 结算阶段：看完结果再来一把
 
 /* 互动：丢番茄（纯消费 —— 钱进银行，谁都不收，只为好玩） */
 const TOMATO_COST = 10;               // 单颗番茄的价格
-const TOMATO_COOLDOWN_MS = 1500;      // 同一人两次投掷的最小间隔（防连点刷屏）
+const TOMATO_BULK = 10;               // 「🍅×10」一次连丢几颗（只认这个数，别的一律当 1 颗）
+const TOMATO_COOLDOWN_MS = 1500;      // 单颗投掷后要等多久才能再丢（防连点刷屏）
+const TOMATO_BULK_COOLDOWN_MS = 8000; // 连丢一整串之后的间隔：够动画飞完，也够别人喘口气
 
 const AVATARS = ['🐼', '🦊', '🐯', '🐰', '🐨', '🐵', '🦁', '🐸', '🦢', '🀄️', '🐷', '🛵', '🎱'];
 // 玩家色盘：刻意避开红/绿色系 —— 绿色专供普通房屋(#4ade80)、红色专供旅馆(#f87171)，
@@ -3133,11 +3135,12 @@ class Room {
   /* ---------------- 互动：丢番茄 ---------------- */
 
   /**
-   * 朝别人丢一颗番茄：**纯消费**（钱进银行，谁都不收），纯粹图个乐。
+   * 朝别人丢番茄：**纯消费**（钱进银行，谁都不收），纯粹图个乐。
+   * `count` 只认 1 和 TOMATO_BULK（10）两种 —— 前端传别的值一律按 1 颗算，防止伪造「0 元丢一堆」。
    * 不受回合限制 —— 别人正在行动时也能砸；但砸不动已出局 / 已离开的人。
    * 真正扣钱在服务端（前端只播动画），fx 广播出去后**全房间**都能看到番茄飞过去。
    */
-  throwTomato(fromId, toId) {
+  throwTomato(fromId, toId, count = 1) {
     if (this.phase !== 'playing') return;
     const from = this.getPlayer(fromId);
     const to = this.getPlayer(toId);
@@ -3145,14 +3148,18 @@ class Room {
     const deny = (msg) => this.io.to(this.id).emit('toast', msg);
     if (from.bankrupt || from.left) return;
     if (to.bankrupt || to.left) return deny(`${to.name} 已经不在牌局里了`);
-    if (from.money < TOMATO_COST) return deny(`现金只剩 ${from.money}，丢不起 ¥${TOMATO_COST} 的番茄`);
+    const n = count >= TOMATO_BULK ? TOMATO_BULK : 1;             // 只认 1 或 10
+    const cost = n * TOMATO_COST;
+    if (from.money < cost) return deny(`现金只剩 ${from.money}，丢不起 ¥${cost} 的番茄`);
     const now = Date.now();
-    if (now - (from.tomatoAt || 0) < TOMATO_COOLDOWN_MS) return;   // 连点：静默忽略，别弹提示烦人
-    from.tomatoAt = now;
-    from.money -= TOMATO_COST;             // 钱进银行 = 不调 credit()，谁都不入账
-    this.fx({ type: 'money', playerId: from.id, amount: -TOMATO_COST });
-    this.log(`🍅 ${from.name} 朝 ${to.name} 丢了一颗番茄（-¥${TOMATO_COST}）`, 'action');
-    this.fx({ type: 'tomato', from: from.id, to: to.id });
+    if (now < (from.tomatoReadyAt || 0)) return;                   // 冷却中：静默忽略，别弹提示烦人
+    from.tomatoReadyAt = now + (n > 1 ? TOMATO_BULK_COOLDOWN_MS : TOMATO_COOLDOWN_MS);
+    from.money -= cost;                    // 钱进银行 = 不调 credit()，谁都不入账
+    this.fx({ type: 'money', playerId: from.id, amount: -cost });
+    this.log(n > 1
+      ? `🍅 ${from.name} 朝 ${to.name} 连丢 ${n} 颗番茄（-¥${cost}）`
+      : `🍅 ${from.name} 朝 ${to.name} 丢了一颗番茄（-¥${cost}）`, 'action');
+    this.fx({ type: 'tomato', from: from.id, to: to.id, count: n });
     this.sendState();
   }
 

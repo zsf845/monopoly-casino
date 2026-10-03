@@ -13,6 +13,7 @@ const AVATARS = ['🐼', '🦊', '🐯', '🐰', '🐨', '🐵', '🦁', '🐸',
 // 与服务端 engine.js 保持一致：避开红/绿（红=旅馆、绿=房屋）
 const COLORS = ['#6366f1', '#3b82f6', '#06b6d4', '#f59e0b', '#a855f7', '#d946ef', '#ec4899', '#94a3b8'];
 const TOMATO_COST = 10;      // 与服务端 TOMATO_COST 保持一致：丢一颗番茄的花费
+const TOMATO_BULK = 10;      // 与服务端 TOMATO_BULK 保持一致：「🍅×10」一次连丢几颗
 
 const socket = io({ reconnectionDelay: 600, reconnectionDelayMax: 4000 });
 
@@ -86,8 +87,8 @@ const sfx = {
   bad: () => { beep(200, 0.18, 'sawtooth', 0.045); },
   notice: () => { [660, 990].forEach((f, i) => setTimeout(() => beep(f, 0.1, 'triangle', 0.042), i * 95)); },
   win: () => { [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => beep(f, 0.22, 'sine', 0.05), i * 130)); },
-  /** 🍅 番茄砸中：白噪声「啪」+ 一下低频闷响（纯合成，不带音频文件） */
-  splat: () => {
+  /** 🍅 番茄砸中：白噪声「啪」+ 一下低频闷响（纯合成，不带音频文件）；vol 用于连丢时把音量压下来 */
+  splat: (vol = 1) => {
     if (!soundOn) return;
     try {
       actx = actx || new (window.AudioContext || window.webkitAudioContext)();
@@ -100,12 +101,12 @@ const sfx = {
       const bp = actx.createBiquadFilter();
       bp.type = 'bandpass'; bp.frequency.value = 1100; bp.Q.value = 0.9;
       const g = actx.createGain();
-      g.gain.setValueAtTime(0.13, actx.currentTime);
+      g.gain.setValueAtTime(0.13 * vol, actx.currentTime);
       g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime + dur);
       src.connect(bp).connect(g).connect(actx.destination);
       src.start();
     } catch (e) { /* ignore */ }
-    beep(150, 0.09, 'sine', 0.09);
+    beep(150, 0.09, 'sine', 0.09 * vol);
   }
 };
 
@@ -732,18 +733,26 @@ function playerInfoHtml(id) {
     return sum + v;
   }, 0);
   const mortgagedCount = props.filter((x) => x.c.mortgaged).length;
-  // 🍅 丢番茄：只能砸别人，且双方都还在局里
+  // 🍅 丢番茄：只能砸别人，且双方都还在局里；按钮挂在面板右上角，一打开就看得见
   const me = S.players.find((x) => x.id === myId);
   const canTomato = p.id !== myId && !p.bankrupt && !p.left && !!me && !me.bankrupt;
   const poorTomato = canTomato && me.money < TOMATO_COST;
+  const bulkCost = TOMATO_COST * TOMATO_BULK;
+  const poorBulk = canTomato && me.money < bulkCost;
+  const tomatoBtns = !canTomato ? '' : `
+      <div class="pi-tomato">
+        <button class="btn btn-tomato sm"${poorTomato ? ' disabled' : ''} onclick="throwTomato('${p.id}')" title="${poorTomato ? `现金不足 ¥${TOMATO_COST}` : `花 ¥${TOMATO_COST} 朝他丢一颗番茄`}">🍅 ¥${TOMATO_COST}</button>
+        <button class="btn btn-tomato sm"${poorBulk ? ' disabled' : ''} onclick="throwTomato('${p.id}', ${TOMATO_BULK})" title="${poorBulk ? `现金不足 ¥${bulkCost}` : `花 ¥${bulkCost} 连丢 ${TOMATO_BULK} 颗番茄`}">🍅×${TOMATO_BULK} ¥${bulkCost}</button>
+      </div>`;
 
   return `
     <div class="pi-head">
       <div class="pi-av" style="box-shadow:0 0 0 2.5px ${p.color}">${p.emoji}</div>
-      <div style="min-width:0">
+      <div style="flex:1; min-width:0">
         <h3 class="mc-title" style="margin:0 0 3px">${esc(p.name)}${p.id === myId ? ' <span class="muted">(你)</span>' : ''}</h3>
         <p class="mc-sub" style="margin:0">${status}</p>
       </div>
+      ${tomatoBtns}
     </div>
     <div class="mc-rows" style="margin:14px 0 12px">
       <div class="mc-row"><span>现金</span><b>${fmt(p.money)}</b></div>
@@ -757,7 +766,6 @@ function playerInfoHtml(id) {
     ${props.length ? `<div class="pi-groups">${rows}</div>` : '<p class="mc-sub">还没有任何地产</p>'}
     <div class="mc-actions" style="margin-top:16px">
       ${p.id === myId && !p.bankrupt ? '<button class="btn btn-blue" onclick="openBank()">🏦 银行</button>' : ''}
-      ${canTomato ? `<button class="btn btn-tomato"${poorTomato ? ' disabled' : ''} onclick="throwTomato('${p.id}')" title="${poorTomato ? `现金不足 ¥${TOMATO_COST}` : `花 ¥${TOMATO_COST} 朝他丢一颗番茄`}">🍅 丢番茄 ¥${TOMATO_COST}</button>` : ''}
       <button class="btn btn-primary" onclick="closeModal()">知道了</button>
     </div>
   `;
@@ -768,18 +776,20 @@ function playerInfoHtml(id) {
    ========================================================= */
 let tomatoLock = false;
 
-/** 面板上那颗「丢番茄」按钮点下来：先关面板（好看清番茄飞过去），再让服务端扣钱广播 */
-function throwTomato(id) {
+/** 面板右上角那两颗「丢番茄」按钮点下来：先关面板（好看清番茄飞过去），再让服务端扣钱广播 */
+function throwTomato(id, count = 1) {
   if (!S) return;
   const me = S.players.find((x) => x.id === myId);
   const to = S.players.find((x) => x.id === id);
   if (!me || !to || me.id === to.id) return;
-  if (me.money < TOMATO_COST) return toast(`现金不足 ¥${TOMATO_COST}，丢不起`, 'bad');
+  const n = count >= TOMATO_BULK ? TOMATO_BULK : 1;   // 和服务端一致：只认 1 或 10
+  const cost = n * TOMATO_COST;
+  if (me.money < cost) return toast(`现金不足 ¥${cost}，丢不起`, 'bad');
   if (tomatoLock) return;                       // 本地节流：别一按一串叠成一团
   tomatoLock = true;
-  setTimeout(() => { tomatoLock = false; }, 600);
+  setTimeout(() => { tomatoLock = false; }, n > 1 ? 1800 : 600);
   closeModal();
-  socket.emit('player:tomato', id);
+  socket.emit('player:tomato', id, n);
 }
 
 /** 玩家列表里某人的那张卡 */
@@ -817,22 +827,25 @@ function splatAt(pos) {
 }
 
 /**
- * 番茄沿抛物线从丢的人那张卡飞向目标的卡，命中处炸开、目标卡抖一下。
- * 起/终点任一不在视口里就落到屏幕中央 —— 至少音效和战报还在。
+ * 一颗番茄沿抛物线从起点飞到落点，命中处炸开、目标卡抖一下。
+ * `batch > 1` 表示这是连丢里的其中一颗：起落点各加一点抖动、字号有点大小差，
+ * 免得 10 颗完全重叠成一颗；音效同时压低，否则十连「啪」会糊成一团噪音。
  */
-async function throwTomatoAnim(fromId, toId) {
-  const layer = $('#fxLayer');
-  if (!layer) return;
-  const start = cardCenter(fromId) || { x: innerWidth / 2, y: innerHeight - 70 };
-  const hit = cardCenter(toId) || { x: innerWidth / 2, y: innerHeight / 2 };
+async function flyTomato(layer, start, hit, toId, batch) {
+  const jitter = batch > 1 ? 18 : 0;            // 连丢时起点散开一点
+  const sx = start.x + (Math.random() - 0.5) * jitter;
+  const sy = start.y + (Math.random() - 0.5) * jitter;
+  const hx = hit.x + (Math.random() - 0.5) * (batch > 1 ? 36 : 0);
+  const hy = hit.y + (Math.random() - 0.5) * (batch > 1 ? 24 : 0);
 
   const fly = el('div', 'tomato', '🍅');
-  fly.style.left = start.x + 'px';
-  fly.style.top = start.y + 'px';
+  fly.style.left = sx + 'px';
+  fly.style.top = sy + 'px';
+  if (batch > 1) fly.style.fontSize = (23 + Math.random() * 9).toFixed(0) + 'px';
   layer.appendChild(fly);
 
-  const dx = hit.x - start.x;
-  const dy = hit.y - start.y;
+  const dx = hx - sx;
+  const dy = hy - sy;
   const arc = Math.max(60, Math.min(170, Math.abs(dx) * 0.35 + 50));   // 抛物线拱高
   const anim = fly.animate([
     { transform: 'translate(-50%,-50%) scale(.55) rotate(0deg)' },
@@ -842,12 +855,32 @@ async function throwTomatoAnim(fromId, toId) {
 
   await new Promise((r) => { anim.onfinish = r; setTimeout(r, 900); });
   fly.remove();
-  splatAt(hit);
-  sfx.splat();                                  // fx 是广播的 → 全房间都听得到
+  splatAt({ x: hx, y: hy });
+  sfx.splat(batch > 1 ? 0.55 : 1);              // fx 是广播的 → 全房间都听得到
   const card = pcardEl(toId);
   if (card) {
+    card.classList.remove('hit');
+    void card.offsetWidth;                      // 重置一下，连丢时每一颗都抖得出来
     card.classList.add('hit');
     setTimeout(() => card.classList.remove('hit'), 560);
+  }
+}
+
+/**
+ * 番茄从丢的人那张卡飞向目标的卡；count > 1 时一颗接一颗连着丢（间隔 130ms）。
+ * 起/终点任一不在视口里就落到屏幕中央 —— 至少音效和战报还在。
+ */
+async function throwTomatoAnim(fromId, toId, count = 1) {
+  const layer = $('#fxLayer');
+  if (!layer) return;
+  const start = cardCenter(fromId) || { x: innerWidth / 2, y: innerHeight - 70 };
+  const hit = cardCenter(toId) || { x: innerWidth / 2, y: innerHeight / 2 };
+  const n = Math.max(1, Math.min(TOMATO_BULK, (count | 0) || 1));
+
+  if (n === 1) return flyTomato(layer, start, hit, toId, 1);
+  for (let i = 0; i < n; i++) {
+    flyTomato(layer, start, hit, toId, n);      // 不 await：让几颗在空中叠着飞，更像一捧砸过去
+    if (i < n - 1) await new Promise((r) => setTimeout(r, 130));
   }
 }
 
@@ -2986,7 +3019,7 @@ socket.on('fx', async (p) => {
       setTimeout(() => $('#board').classList.remove('shake'), 520);
       break;
     case 'tomato':
-      throwTomatoAnim(p.from, p.to);   // 不 await：番茄是表现层，别卡住后面的 fx
+      throwTomatoAnim(p.from, p.to, p.count);   // 不 await：番茄是表现层，别卡住后面的 fx
       break;
   }
 });
