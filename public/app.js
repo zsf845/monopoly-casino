@@ -2248,7 +2248,10 @@ function gmHtml() {
   const deckLeft = g.deckCount ? `剩余 ${g.deckCount} 张：${(g.deckHead || []).join(' ')}` : '随机发牌';
   return `
     <div class="gm-wrap">
-      <h3 class="gm-title">🎛 GM 调试台</h3>
+      <div class="gm-head">
+        <button class="btn btn-ghost btn-sm gm-back" onclick="closeModal()">← 返回</button>
+        <h3 class="gm-title">🎛 GM 调试台</h3>
+      </div>
       <div class="gm-note">操作对象：<b>${esc(cur ? cur.name : '—')}</b>（当前回合玩家）</div>
 
       <div class="gm-sec">
@@ -2298,6 +2301,8 @@ function gmHtml() {
         </div>
         <div class="gm-state">${deckLeft}</div>
       </div>
+
+      <button class="btn btn-primary gm-back-bottom" onclick="closeModal()">返回游戏</button>
     </div>`;
 }
 

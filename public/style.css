@@ -1283,6 +1283,11 @@ input { font-family: inherit; }
 .modal-card.gm { width: min(440px, 94vw); }
 .gm-wrap { display: flex; flex-direction: column; gap: 12px; }
 .gm-title { font-size: 17px; font-weight: 800; text-align: center; }
+/* 标题行：标题居中，「← 返回」浮在左侧 —— 面板挺长，打开就能看到出口，不用滚到底 */
+.gm-head { position: relative; display: flex; align-items: center; }
+.gm-head .gm-title { flex: 1; }
+.gm-head .gm-back { position: absolute; left: 0; top: 50%; transform: translateY(-50%); }
+.gm-back-bottom { margin-top: 2px; }
 .gm-note { font-size: 12px; color: var(--muted); text-align: center; }
 .gm-note b { color: var(--gold); }
 .gm-sec {
