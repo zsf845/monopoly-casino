@@ -12,6 +12,7 @@ const HOP_MS = 165;
 const AVATARS = ['🐼', '🦊', '🐯', '🐰', '🐨', '🐵', '🦁', '🐸', '🦢', '🀄️', '🐷', '🛵', '🎱'];
 // 与服务端 engine.js 保持一致：避开红/绿（红=旅馆、绿=房屋）
 const COLORS = ['#6366f1', '#3b82f6', '#06b6d4', '#f59e0b', '#a855f7', '#d946ef', '#ec4899', '#94a3b8'];
+const TOMATO_COST = 10;      // 与服务端 TOMATO_COST 保持一致：丢一颗番茄的花费
 
 const socket = io({ reconnectionDelay: 600, reconnectionDelayMax: 4000 });
 
@@ -84,7 +85,28 @@ const sfx = {
   build: () => { [392, 523, 659, 880].forEach((f, i) => setTimeout(() => beep(f, 0.13, 'triangle', 0.05), i * 70)); },
   bad: () => { beep(200, 0.18, 'sawtooth', 0.045); },
   notice: () => { [660, 990].forEach((f, i) => setTimeout(() => beep(f, 0.1, 'triangle', 0.042), i * 95)); },
-  win: () => { [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => beep(f, 0.22, 'sine', 0.05), i * 130)); }
+  win: () => { [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => beep(f, 0.22, 'sine', 0.05), i * 130)); },
+  /** 🍅 番茄砸中：白噪声「啪」+ 一下低频闷响（纯合成，不带音频文件） */
+  splat: () => {
+    if (!soundOn) return;
+    try {
+      actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+      const dur = 0.22;
+      const buf = actx.createBuffer(1, Math.floor(actx.sampleRate * dur), actx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 3.2);
+      const src = actx.createBufferSource();
+      src.buffer = buf;
+      const bp = actx.createBiquadFilter();
+      bp.type = 'bandpass'; bp.frequency.value = 1100; bp.Q.value = 0.9;
+      const g = actx.createGain();
+      g.gain.setValueAtTime(0.13, actx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime + dur);
+      src.connect(bp).connect(g).connect(actx.destination);
+      src.start();
+    } catch (e) { /* ignore */ }
+    beep(150, 0.09, 'sine', 0.09);
+  }
 };
 
 /* =========================================================
@@ -596,6 +618,7 @@ function renderPlayers() {
       </div>
     `;
     card.title = '查看资产明细';
+    card.dataset.pid = p.id;                    // 丢番茄时靠它找到「被砸的是哪张卡」
     card.onclick = () => openPlayerInfo(p.id);
     list.appendChild(card);
   });
@@ -709,6 +732,10 @@ function playerInfoHtml(id) {
     return sum + v;
   }, 0);
   const mortgagedCount = props.filter((x) => x.c.mortgaged).length;
+  // 🍅 丢番茄：只能砸别人，且双方都还在局里
+  const me = S.players.find((x) => x.id === myId);
+  const canTomato = p.id !== myId && !p.bankrupt && !p.left && !!me && !me.bankrupt;
+  const poorTomato = canTomato && me.money < TOMATO_COST;
 
   return `
     <div class="pi-head">
@@ -730,9 +757,98 @@ function playerInfoHtml(id) {
     ${props.length ? `<div class="pi-groups">${rows}</div>` : '<p class="mc-sub">还没有任何地产</p>'}
     <div class="mc-actions" style="margin-top:16px">
       ${p.id === myId && !p.bankrupt ? '<button class="btn btn-blue" onclick="openBank()">🏦 银行</button>' : ''}
+      ${canTomato ? `<button class="btn btn-tomato"${poorTomato ? ' disabled' : ''} onclick="throwTomato('${p.id}')" title="${poorTomato ? `现金不足 ¥${TOMATO_COST}` : `花 ¥${TOMATO_COST} 朝他丢一颗番茄`}">🍅 丢番茄 ¥${TOMATO_COST}</button>` : ''}
       <button class="btn btn-primary" onclick="closeModal()">知道了</button>
     </div>
   `;
+}
+
+/* =========================================================
+   🍅 丢番茄（纯消费 ¥10、钱进银行；扣钱在服务端，这里只发指令 + 播动画）
+   ========================================================= */
+let tomatoLock = false;
+
+/** 面板上那颗「丢番茄」按钮点下来：先关面板（好看清番茄飞过去），再让服务端扣钱广播 */
+function throwTomato(id) {
+  if (!S) return;
+  const me = S.players.find((x) => x.id === myId);
+  const to = S.players.find((x) => x.id === id);
+  if (!me || !to || me.id === to.id) return;
+  if (me.money < TOMATO_COST) return toast(`现金不足 ¥${TOMATO_COST}，丢不起`, 'bad');
+  if (tomatoLock) return;                       // 本地节流：别一按一串叠成一团
+  tomatoLock = true;
+  setTimeout(() => { tomatoLock = false; }, 600);
+  closeModal();
+  socket.emit('player:tomato', id);
+}
+
+/** 玩家列表里某人的那张卡 */
+function pcardEl(id) {
+  const list = $('#playersList');
+  if (!list) return null;
+  return [...list.querySelectorAll('.pcard')].find((c) => c.dataset.pid === id) || null;
+}
+
+/** 卡中心的视口坐标；卡片被滑出屏幕（手机端玩家条可横滑）时返回 null，交给降级处理 */
+function cardCenter(id) {
+  const c = pcardEl(id);
+  if (!c) return null;
+  const r = c.getBoundingClientRect();
+  if (!r.width || r.right < 0 || r.left > innerWidth || r.bottom < 0 || r.top > innerHeight) return null;
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+}
+
+/** 番茄汁炸开：中心红晕 + 一圈随机方向飞溅的小点 */
+function splatAt(pos) {
+  const layer = $('#fxLayer');
+  if (!layer) return;
+  const s = el('div', 'tomato-splat');
+  s.style.left = pos.x + 'px';
+  s.style.top = pos.y + 'px';
+  let inner = '';
+  for (let i = 0; i < 9; i++) {
+    const a = (i / 9) * Math.PI * 2 + Math.random() * 0.6;
+    const rr = 24 + Math.random() * 30;
+    inner += `<i style="--dx:${(Math.cos(a) * rr).toFixed(1)}px;--dy:${(Math.sin(a) * rr).toFixed(1)}px;--delay:${Math.round(Math.random() * 60)}ms"></i>`;
+  }
+  s.innerHTML = inner;
+  layer.appendChild(s);
+  setTimeout(() => s.remove(), 900);
+}
+
+/**
+ * 番茄沿抛物线从丢的人那张卡飞向目标的卡，命中处炸开、目标卡抖一下。
+ * 起/终点任一不在视口里就落到屏幕中央 —— 至少音效和战报还在。
+ */
+async function throwTomatoAnim(fromId, toId) {
+  const layer = $('#fxLayer');
+  if (!layer) return;
+  const start = cardCenter(fromId) || { x: innerWidth / 2, y: innerHeight - 70 };
+  const hit = cardCenter(toId) || { x: innerWidth / 2, y: innerHeight / 2 };
+
+  const fly = el('div', 'tomato', '🍅');
+  fly.style.left = start.x + 'px';
+  fly.style.top = start.y + 'px';
+  layer.appendChild(fly);
+
+  const dx = hit.x - start.x;
+  const dy = hit.y - start.y;
+  const arc = Math.max(60, Math.min(170, Math.abs(dx) * 0.35 + 50));   // 抛物线拱高
+  const anim = fly.animate([
+    { transform: 'translate(-50%,-50%) scale(.55) rotate(0deg)' },
+    { transform: `translate(calc(-50% + ${dx / 2}px), calc(-50% + ${dy / 2 - arc}px)) scale(1.2) rotate(300deg)`, offset: 0.55 },
+    { transform: `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px)) scale(.9) rotate(700deg)` }
+  ], { duration: 480, easing: 'cubic-bezier(.35,.05,.85,.5)' });
+
+  await new Promise((r) => { anim.onfinish = r; setTimeout(r, 900); });
+  fly.remove();
+  splatAt(hit);
+  sfx.splat();                                  // fx 是广播的 → 全房间都听得到
+  const card = pcardEl(toId);
+  if (card) {
+    card.classList.add('hit');
+    setTimeout(() => card.classList.remove('hit'), 560);
+  }
 }
 
 /** 单块地的资产管理页 */
@@ -2868,6 +2984,9 @@ socket.on('fx', async (p) => {
     case 'shake':
       $('#board').classList.add('shake');
       setTimeout(() => $('#board').classList.remove('shake'), 520);
+      break;
+    case 'tomato':
+      throwTomatoAnim(p.from, p.to);   // 不 await：番茄是表现层，别卡住后面的 fx
       break;
   }
 });
