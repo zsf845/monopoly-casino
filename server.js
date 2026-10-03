@@ -136,9 +136,10 @@ io.on('connection', (socket) => {
   socket.on('bank:loan', (amount) => withRoom((room) => room.borrowLoan(joined.playerId, Number(amount))));
   socket.on('bank:repay', () => withRoom((room) => room.repayLoan(joined.playerId)));
 
-  // 🎡 游乐场 · 21 点（多人同桌）：入座 / 下注 / 提前开牌 / 要牌 / 停牌 / 再来一把 / 离席
+  // 🎡 游乐场 · 21 点（多人同桌）：入座 / 下注（跟注 / 加价）/ 本把旁观 / 提前开牌 / 要牌 / 停牌 / 再来一把 / 离席
   socket.on('gamble:join', () => withRoom((room) => room.gambleJoin(joined.playerId)));
   socket.on('gamble:bet', (amount) => withRoom((room) => room.gambleBet(joined.playerId, Number(amount))));
+  socket.on('gamble:pass', () => withRoom((room) => room.gamblePass(joined.playerId)));
   socket.on('gamble:deal', () => withRoom((room) => room.gambleDeal(joined.playerId)));
   socket.on('gamble:hit', () => withRoom((room) => room.gambleHit(joined.playerId)));
   socket.on('gamble:stand', () => withRoom((room) => room.gambleStand(joined.playerId)));

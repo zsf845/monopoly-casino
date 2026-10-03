@@ -1249,6 +1249,12 @@ input { font-family: inherit; }
 .bj-seat.mine {
   background: rgba(245,196,81,.11); border-color: rgba(245,196,81,.42);
 }
+/* 庄家：固定排在牌桌第一位，蓝色调与玩家座位区分开 */
+.bj-seat.dealer {
+  background: rgba(56,189,248,.10); border-color: rgba(56,189,248,.38);
+}
+.bj-seat.dealer .bj-stake { color: #7dd3fc; }
+.bj-seat.dealer.win { border-color: var(--gold); box-shadow: 0 0 0 1px rgba(250, 204, 21, .35) inset; }
 .bj-seat-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .bj-who { font-size: 13px; font-weight: 700; color: #e7ecf8; }
 .bj-tag {
