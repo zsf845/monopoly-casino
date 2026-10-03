@@ -2085,6 +2085,12 @@ function startBjTicker() {
 const bjResultText = (r) => ({ win: '赢了', blackjack: '黑杰克', push: '打平', lose: '输了' }[r] || '');
 const bjSigned = (v) => `${v >= 0 ? '+' : ''}${fmt(v)}`;
 
+/** 座位玩家名（座位数据里只有 id） */
+function seatName(playerId) {
+  const p = S && S.players.find((x) => x.id === playerId);
+  return p ? p.name : '有人';
+}
+
 /** 一个座位的牌面；牌桌是公开的，所有人的牌都摊在桌面上 */
 function bjSeatRow(g, s) {
   const p = S.players.find((x) => x.id === s.playerId);
@@ -2096,16 +2102,17 @@ function bjSeatRow(g, s) {
     const stakeTxt = s.stake == null ? '等待下注' : `已押 ${fmt(s.stake)}`;
     foot = s.away ? `${stakeTxt} · 💰 回棋盘筹钱中` : stakeTxt;
   }
+  else if (s.sitOut) foot = '本把观战（没下注）';
   else if (s.bust) foot = `${v} 点 · 爆牌`;
   else if (s.result) foot = `${bjResultText(s.result)}　<span class="${s.profit >= 0 ? 'pos' : 'neg'}">${bjSigned(s.profit)}</span>`;
   else foot = `${v} 点 · ${s.stood ? '已停牌' : '要牌中'}`;
   return `
-    <div class="bj-seat${mine ? ' mine' : ''}${s.away ? ' away' : ''}">
+    <div class="bj-seat${mine ? ' mine' : ''}${s.away ? ' away' : ''}${s.sitOut ? ' out' : ''}">
       <div class="bj-seat-head">
         <span class="bj-who">${p.emoji} ${esc(p.name)}${mine ? ' <span class="bj-tag">我</span>' : ''}${s.playerId === g.ownerId ? ' <span class="bj-tag host">桌主</span>' : ''}</span>
         <span class="bj-stake">${s.stake == null ? '—' : fmt(s.stake)}</span>
       </div>
-      <div class="bj-row">${(s.hand || []).map((c) => bjCard(c)).join('') || '<span class="bj-none">未发牌</span>'}</div>
+      <div class="bj-row">${s.sitOut ? '<span class="bj-none">👀 本把观战中</span>' : ((s.hand || []).map((c) => bjCard(c)).join('') || '<span class="bj-none">未发牌</span>')}</div>
       <div class="bj-seat-foot">${foot}</div>
     </div>`;
 }
@@ -2121,6 +2128,9 @@ function gambleHtml() {
   const dv = g.dealerHidden ? 0 : bjValue(g.dealer);
   const limit = Math.max(0, Math.floor(me.money));   // 上限 = 当前现金，实时
   const phaseName = g.phase === 'bet' ? '下注' : g.phase === 'play' ? '要牌' : '结算';
+  // 还没确认注额的座位：有人没押，桌主就不能提前开牌（不然一开牌等于把人家请下桌）
+  const idle = g.phase === 'bet' ? (g.seats || []).filter((s) => s.stake == null) : [];
+  const idleNames = idle.map((s) => seatName(s.playerId)).join('、');
 
   let actions = '';
   if (g.phase === 'bet') {
@@ -2135,9 +2145,16 @@ function gambleHtml() {
         <div class="bj-chips">
           ${chips.map((v) => `<button class="bj-chip" onclick="bjSetAmount(${v})">${fmt(v)}</button>`).join('')}
         </div>
-        <div class="bj-quick">注额自定，上限 ${fmt(limit)} = 当前现金。钱不够就<b>回棋盘筹钱</b>：抵押 / 拆房 / 挂牌 / 贷款都行，回来上限跟着涨</div>
+        <div class="bj-quick">注额自定，上限 ${fmt(limit)} = 当前现金。钱不够就<b>回棋盘筹钱</b>：抵押 / 拆房 / 挂牌 / 贷款都行，回来上限跟着涨。<br>
+          ${idle.length
+            ? `<b>${idleNames}</b> 还没确认注额，全员押完（押 ¥0 也算）才能提前开牌；到点会自动开，没押的人<b>留座观战</b>`
+            : '全员已确认注额 —— 桌主可以提前开牌了'}</div>
         <div class="mc-actions">
-          ${isOwner ? '<button class="btn btn-primary" onclick="bjDeal()">开牌</button>' : ''}
+          ${isOwner
+            ? (idle.length
+              ? `<button class="btn btn-ghost" disabled title="还有 ${idle.length} 人没确认注额，等他们押完（押 ¥0 也算）">开牌（${idle.length} 人未押）</button>`
+              : '<button class="btn btn-primary" onclick="bjDeal()">开牌</button>')
+            : ''}
           <button class="btn btn-blue" onclick="bjAway()">💰 回棋盘筹钱</button>
           <button class="btn btn-ghost" onclick="bjLeave()">离席</button>
         </div>`;
@@ -2150,7 +2167,10 @@ function gambleHtml() {
         <div class="bj-quick">发牌后就进不去了 —— 想玩趁现在。加入后注额自己定（0 ~ 全部现金）</div>`;
     }
   } else if (g.phase === 'play') {
-    if (seat && !seat.stood && !seat.bust) {
+    if (seat && seat.sitOut) {
+      actions = `<div class="mc-actions"><button class="btn btn-ghost" onclick="bjClose()">关闭</button></div>
+                 <div class="bj-quick">本把没下注，在旁观摩 —— 下一把可以重新押</div>`;
+    } else if (seat && !seat.stood && !seat.bust) {
       actions = `<div class="mc-actions">
         <button class="btn btn-blue" onclick="bjHit()">要牌</button>
         <button class="btn btn-primary" onclick="bjStand()">停牌</button>
@@ -2168,10 +2188,12 @@ function gambleHtml() {
         <button class="btn btn-ghost" onclick="bjCloseTable()">散场</button>
       </div>`;
     } else {
+      // 本把没下注的人：给「关闭」（他这把手气没参与，离席会退座位，不该鼓励）
+      const canLeave = seat && !seat.sitOut;
       actions = `<div class="mc-actions">
-        ${seat ? '<button class="btn btn-ghost" onclick="bjLeave()">离席</button>' : '<button class="btn btn-ghost" onclick="bjClose()">关闭</button>'}
+        ${canLeave ? '<button class="btn btn-ghost" onclick="bjLeave()">离席</button>' : '<button class="btn btn-ghost" onclick="bjClose()">关闭</button>'}
       </div>
-      <div class="bj-quick">${g.round < g.maxRounds ? '等桌主决定要不要再来一把' : '本轮已结束'}</div>`;
+      <div class="bj-quick">${seat && seat.sitOut ? '本把没下注，没输也没赢 —— 下一把可以重新押' : (g.round < g.maxRounds ? '等桌主决定要不要再来一把' : '本轮已结束')}</div>`;
     }
   }
 
@@ -2283,16 +2305,18 @@ function maybeGamble() {
     renderBackTableFab();
     return;
   }
-  const seated = (g.seats || []).some((s) => s.playerId === myId);
-  if (seated && !gambleAway) gambleDismissed = false;
+  const mySeat = (g.seats || []).find((s) => s.playerId === myId) || null;
+  // 必办待办只算「这一把真在玩的人」：本把没下注的座位只是旁观，允许他关掉不看
+  const mustAct = !!mySeat && !mySeat.sitOut;
+  if (mustAct && !gambleAway) gambleDismissed = false;
   // 在座玩家主动「回棋盘筹钱」→ 弹窗不顶回来，改由右下角浮标回桌
   if (gambleAway) { renderBackTableFab(); return; }
   if (gambleDismissed) { renderBackTableFab(); return; }
   if (!gambleOpen || $('#modal').classList.contains('hidden')) {
     openModalLive(() => gambleHtml(), {
       cls: 'gamble',
-      locked: seated,                                   // 在座 → 点遮罩跑不掉
-      onClose: seated ? null : () => { gambleDismissed = true; },
+      locked: mustAct,                                  // 在玩的人点遮罩跑不掉
+      onClose: mustAct ? null : () => { gambleDismissed = true; },
     });
     gambleOpen = true;
   }

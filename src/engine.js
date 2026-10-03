@@ -1432,7 +1432,8 @@ class Room {
       dealer: [],                     // 庄家手牌（dealerHidden 时只显示第一张）
       dealerHidden: true,
       // 座位：stake=null 表示还没押注；stood/bust 决定这一手还能不能操作
-      seats: [{ playerId: p.id, stake: null, hand: [], stood: false, bust: false, result: null, profit: 0, away: false }],
+      // sitOut：本把没确认注额 → 留座旁观（下一把可重新下注）；away：临时回棋盘筹钱
+      seats: [{ playerId: p.id, stake: null, hand: [], stood: false, bust: false, result: null, profit: 0, away: false, sitOut: false }],
       deadline: 0, ms: 0,             // 牌桌倒计时（与回合倒计时同一套机制）
     };
     this.suspendTurnTimer();
@@ -1462,7 +1463,7 @@ class Room {
     if (!this.isManual(p)) return this.io.to(this.id).emit('toast', '机器人不玩 21 点');
     if (g.phase !== 'bet') return this.io.to(this.id).emit('toast', '已经发牌了，等下一把');
     if (this.gambleSeat(playerId)) return;
-    g.seats.push({ playerId, stake: null, hand: [], stood: false, bust: false, result: null, profit: 0, away: false });
+    g.seats.push({ playerId, stake: null, hand: [], stood: false, bust: false, result: null, profit: 0, away: false, sitOut: false });
     this.log(`🎡 ${p.name} 入座了牌桌`, 'action');
     this.refreshGambleTimer(GAMBLE_BET_MS);
     this.sendState();
@@ -1527,32 +1528,55 @@ class Room {
     this.sendState();
   }
 
-  /** 提前开牌（只有开桌的人能点）；倒计时到点会自动走同一条路 */
+  /** 还没确认注额的座位（stake == null）—— 「提前开牌」要等这些人 */
+  gambleIdleSeats() {
+    const g = this.pending;
+    if (!g || g.type !== 'gamble') return [];
+    return (g.seats || []).filter((s) => s.stake == null);
+  }
+
+  /**
+   * 提前开牌（只有开桌的人能点）；倒计时到点会自动走同一条路。
+   * 桌上还有人没确认注额就拒绝 —— 否则一开牌就等于把人家请下桌（前端按钮同时置灰）。
+   */
   gambleDeal(playerId) {
     this.releaseAutoIfCurrent(playerId);
     if (this.phase !== 'playing' || this.busy) return;
     const g = this.pending;
     if (!g || g.type !== 'gamble' || g.phase !== 'bet') return;
     if (playerId !== g.ownerId) return this.io.to(this.id).emit('toast', '只有开桌的人能提前开牌');
+    const idle = this.gambleIdleSeats();
+    if (idle.length) {
+      const names = idle.map((s) => (this.getPlayer(s.playerId) || {}).name).filter(Boolean).join('、');
+      return this.io.to(this.id).emit('toast', `${names} 还没确认注额，等一等（押 ¥0 也算确认）`);
+    }
     this.dealGambleHand();
     this.sendState();
   }
 
-  /** 开牌：清掉没押注的人 → 统一扣注金 → 发牌 → 进入要牌阶段 */
+  /**
+   * 开牌：没押注的人**留座旁观本把**（不再被直接请下桌）→ 参与的座位统一扣注金 → 发牌。
+   * 只有掉线 / 破产 / 退出 / 人机才真正移出座位。
+   */
   dealGambleHand() {
     const g = this.pending;
     if (!g || g.type !== 'gamble') return false;
     g.seats = g.seats.filter((s) => {
       const p = this.getPlayer(s.playerId);
-      return p && !p.bankrupt && !p.left && this.isManual(p) && s.stake != null;
+      return p && !p.bankrupt && !p.left && this.isManual(p);
     });
-    if (!g.seats.length) {
+    for (const s of g.seats) {
+      s.sitOut = s.stake == null;              // 没确认注额 → 本把只旁观，座位留着，下一把还能押
+      s.hand = []; s.stood = false; s.bust = false; s.result = null; s.profit = 0;
+    }
+    const playing = g.seats.filter((s) => !s.sitOut);
+    if (!playing.length) {
       this.log('🎡 没人下注，牌桌散了', 'info');
       this.finishGamble();
       return false;
     }
     // 现金实时校验：押完之后又把钱花掉的人，注金截到他现在掏得出的上限
-    for (const s of g.seats) {
+    for (const s of playing) {
       const p = this.getPlayer(s.playerId);
       const cap = this.gambleBetLimit(p);
       if (s.stake > cap) {
@@ -1561,16 +1585,22 @@ class Room {
       }
       p.money -= s.stake;
       if (s.stake > 0) this.fx({ type: 'money', playerId: p.id, amount: -s.stake });
-      s.hand = []; s.stood = false; s.bust = false; s.result = null; s.profit = 0;
+    }
+    const idle = g.seats.filter((s) => s.sitOut);
+    if (idle.length) {
+      this.log(
+        `🎡 ${idle.map((s) => (this.getPlayer(s.playerId) || {}).name).filter(Boolean).join('、')} 没下注，本把在旁观摩`,
+        'info'
+      );
     }
     this.shuffleDeck();
     g.dealer = [this.dealCard(), this.dealCard()];
     g.dealerHidden = true;
-    for (const s of g.seats) s.hand = [this.dealCard(), this.dealCard()];
+    for (const s of playing) s.hand = [this.dealCard(), this.dealCard()];
     g.phase = 'play';
     this.log(
       `🎡 第 ${g.round + 1} 把开牌：` +
-      g.seats.map((s) => `${this.getPlayer(s.playerId).name} ¥${s.stake}`).join('、'),
+      playing.map((s) => `${this.getPlayer(s.playerId).name} ¥${s.stake}`).join('、'),
       'action'
     );
     this.checkGambleTable();          // 起手就 21 点的座位直接停，可能当场开完
@@ -1584,7 +1614,7 @@ class Room {
     const g = this.pending;
     const seat = this.gambleSeat(playerId);
     if (!g || g.type !== 'gamble' || g.phase !== 'play' || !seat) return;
-    if (seat.stood || seat.bust) return;
+    if (seat.sitOut || seat.stood || seat.bust) return;   // 本把没下注 → 只能看别人玩
     seat.hand.push(this.dealCard());
     if (handValue(seat.hand) > 21) { seat.bust = true; seat.stood = true; }
     this.refreshGambleTimer(GAMBLE_PLAY_MS);
@@ -1597,7 +1627,7 @@ class Room {
     const g = this.pending;
     const seat = this.gambleSeat(playerId);
     if (!g || g.type !== 'gamble' || g.phase !== 'play' || !seat) return;
-    if (seat.stood || seat.bust) return;
+    if (seat.sitOut || seat.stood || seat.bust) return;   // 本把没下注 → 只能看别人玩
     seat.stood = true;
     this.refreshGambleTimer(GAMBLE_PLAY_MS);
     this.checkGambleTable();
@@ -1610,6 +1640,7 @@ class Room {
     if (!g || g.type !== 'gamble' || g.phase !== 'play') return;
     let ready = true;
     for (const s of g.seats) {
+      if (s.sitOut) continue;                    // 本把旁观的人不参与「全员停牌」的判定
       if (isBlackjack(s.hand)) s.stood = true;   // 天然 21 点不用玩家点，直接停
       if (!s.stood) ready = false;
     }
@@ -1625,6 +1656,7 @@ class Room {
     const dv = handValue(g.dealer);
     const dealerBJ = isBlackjack(g.dealer);
     for (const s of g.seats) {
+      if (s.sitOut) continue;                    // 本把观战：不结算、不动钱
       const p = this.getPlayer(s.playerId);
       if (!p) continue;
       const pv = handValue(s.hand);
@@ -1694,7 +1726,9 @@ class Room {
     });
     if (!g.seats.length) return this.finishGamble();
     for (const s of g.seats) {
-      s.stake = null; s.hand = []; s.stood = false; s.bust = false; s.result = null; s.profit = 0;
+      // 上一把没下注的人坐回来了：清掉旁观标记，重新给注额输入框
+      s.stake = null; s.sitOut = false;
+      s.hand = []; s.stood = false; s.bust = false; s.result = null; s.profit = 0;
     }
     g.dealer = []; g.dealerHidden = true;
     g.phase = 'bet';
@@ -1766,17 +1800,25 @@ class Room {
     if (!g || g.type !== 'gamble') return;
 
     if (g.phase === 'bet') {
-      const idle = g.seats.filter((s) => s.stake == null);
-      if (idle.length) {
-        this.log(`⏳ ${idle.map((s) => (this.getPlayer(s.playerId) || {}).name).filter(Boolean).join('、')} 超时未下注，已离席`, 'warn');
+      const idle = this.gambleIdleSeats();
+      // 有押过的人 → 照常开牌，没押的人留座旁观（不再请下桌）
+      if (g.seats.some((s) => s.stake != null)) {
+        if (idle.length) {
+          this.log(
+            `⏳ ${idle.map((s) => (this.getPlayer(s.playerId) || {}).name).filter(Boolean).join('、')} 超时未下注，本把在旁观摩`,
+            'warn'
+          );
+        }
+        this.dealGambleHand();
+        this.sendState();
+        return;
       }
-      if (g.seats.some((s) => s.stake != null)) { this.dealGambleHand(); this.sendState(); return; }
       this.log('⏳ 没人下注，牌桌散了', 'warn');
       return this.finishGamble();
     }
 
     if (g.phase === 'play') {
-      const lazy = g.seats.filter((s) => !s.stood);
+      const lazy = g.seats.filter((s) => !s.sitOut && !s.stood);
       if (lazy.length) {
         for (const s of lazy) s.stood = true;          // 自动停牌：本金照常按牌面结，不没收
         this.log(

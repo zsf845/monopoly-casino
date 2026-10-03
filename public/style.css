@@ -1277,6 +1277,16 @@ input { font-family: inherit; }
 .bj-quick b { color: var(--gold); }
 /* 回棋盘筹钱中的座位：压暗一点，别让人以为他还没押注 */
 .bj-seat.away { opacity: .62; border-style: dashed; }
+/* 本把没下注、留座观战 */
+.bj-seat.out { opacity: .55; border-style: dotted; }
+/* 牌桌里的禁用按钮：只给 opacity 的话，金色按钮半透明看着仍像能点 —— 明确铺灰底 */
+.modal-card.gamble .btn:disabled {
+  background: linear-gradient(180deg, #3a4250, #2a313d);
+  color: rgba(255, 255, 255, .42);
+  border-color: rgba(255, 255, 255, .12);
+  box-shadow: none;
+  opacity: 1;
+}
 
 /* =========================================================
    🎡 回牌桌浮标（在 21 点牌桌期间回棋盘筹钱时出现）
