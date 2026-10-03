@@ -96,19 +96,28 @@ const GAME_MODES = ['classic', 'casino'];
 const DEFAULT_MODE = 'casino';
 
 /**
- * 🎡 游乐场 · 21 点（黑杰克）—— 多人同桌。
- * 资金闭环：输的钱进奖池；赢的钱**先从奖池出、不足由银行补足**（混合派彩）。
- * 庄家 17 点停牌 → 庄家优势约 5~8%，是奖池的稳定增值来源。
+ * 🎡 游乐场 · 21 点（黑杰克）—— 多人同桌、**玩家互比**。
+ * 不再有庄家：全场唯一点数最大的座位赢，同点平分（先把输家的注金汇总，再在赢家间均摊）。
+ * 资金流向：
+ *   · 输家（爆牌 / 点数小）的注金 → **全部进奖池**；
+ *   · 赢家的盈利 → **由银行支付**（奖池只进不出，只在有人领大奖时才被领走）。
+ * 黑杰克（两张 21 点）：额外从银行拿「注额 × 0.5」的奖励（押 100 → 多赚 50）。
  *
- * 注额由玩家自己定：下限 0（可以「不押钱也上一手」），上限 = 他**当前现金**
- * （每次下注时现算 —— 先抵押 / 贷款 / 卖挂牌筹钱再回来，上限就跟着变高）。
- * ⚠️ 上限放这么宽意味着「梭哈全部现金」是允许的，奖池可能被一把掏空（由银行兜底派彩），
- *    中后期会有通胀。想收一收就改 GAMBLE_BET_CAP_RATIO（1 = 不限，0.2 = 现金的 20%）。
+ * 奖池大奖：玩家**每累计踩中 3 次游乐场**为一轮，这一轮里赢够 2 局 → 当场领走奖池全部。
+ * 达标与否这一轮都清零，重新累计。
+ *
+ * 注额由玩家自己定：下限 ¥50，上限 = 他**当前现金**（每次下注时现算 —— 先抵押 /
+ * 贷款 / 卖挂牌筹钱再回来，上限就跟着变高）。
+ * ⚠️ 上限放这么宽意味着「梭哈全部现金」是允许的，银行派彩会印钱，中后期会有通胀。
+ *    想收一收就改 GAMBLE_BET_CAP_RATIO（1 = 不限，0.2 = 现金的 20%）。
  */
-const GAMBLE_MIN_BET = 0;             // 单注下限
+const GAMBLE_MIN_BET = 50;            // 单注下限：凑不够不能下注（只能旁观）
 const GAMBLE_BET_CAP_RATIO = 1;       // 单注上限 = 现金 × 该系数（1 = 可梭哈）
 const GAMBLE_MAX_ROUNDS = 3;          // 单次落点最多玩几把
-const GAMBLE_BLACKJACK_PAY = 1.5;     // 黑杰克派彩倍数（3:2）
+const GAMBLE_MIN_PLAYERS = 2;         // 互比至少要有两家才能开牌（一个人不成局）
+const GAMBLE_BLACKJACK_BONUS = 0.5;   // 黑杰克额外奖励 = 自己注额 × 该系数（银行付）
+const GAMBLE_JACKPOT_VISITS = 3;      // 领奖池大奖：需要累计踩中游乐场的次数
+const GAMBLE_JACKPOT_WINS = 2;        // 这一轮（那 3 次）里至少要赢几局
 // 牌桌自己的倒计时（与回合倒计时同一套机制：绝对 deadline + 到点兜底）
 const GAMBLE_BET_MS = 90000;          // 下注阶段：统一 90 秒 —— 回棋盘筹钱共用这一条倒计时，不再另设窗口
 const GAMBLE_PLAY_MS = 25000;         // 要牌阶段：有人操作就往后刷新
@@ -238,6 +247,8 @@ class Room {
       round: this.round,
       dice: this.dice,
       pot: this.pot,
+      // 🎡 领奖池大奖的规则（前端拿去显示进度文案）：踩中 N 次内赢 M 局 → 领走全部奖池
+      jackpot: { visits: GAMBLE_JACKPOT_VISITS, wins: GAMBLE_JACKPOT_WINS },
       pending: this.pending,
       busy: this.busy,
       difficulty: this.difficulty,
@@ -275,6 +286,8 @@ class Room {
         auto: !!p.auto,
         isHost: p.id === this.hostId,
         netWorth: this.netWorth(p),
+        // 🎡 游乐场领奖进度：本轮踩中次数 / 这一轮赢的局数
+        casino: { visits: (p.casino || {}).visits || 0, wins: (p.casino || {}).wins || 0 },
         // 贷款：欠款额 / 已计息次数 / 是否到期 / 现在还能再借多少（0 = 借不了）
         loan: p.loan ? { principal: p.loan.principal, amount: p.loan.amount, terms: p.loan.terms } : null,
         loanLimit: this.borrowLimit(p)
@@ -329,6 +342,7 @@ class Room {
       isBot: !!isBot,
       style: isBot ? style : null,
       chatter: 0,            // 机器人说话频控
+      casino: { visits: 0, wins: 0 },   // 🎡 领奖进度：本轮踩中游乐场的次数 / 这一轮赢的局数
       loan: null             // 银行贷款：{ principal, amount, terms }，null = 无欠款
     };
     this.players.push(player);
@@ -1432,15 +1446,17 @@ class Room {
       this.log(`${p.name} 路过游乐场，没有开桌（${this.whyNotPlayable(p) || '不可操作'}）`, 'info');
       return;
     }
+    this.bumpCasinoVisit(p);        // 踩中游乐场 = 领奖进度 +1
     this.pending = {
       type: 'gamble',
       ownerId: p.id,                  // 开桌的人：只有他能「提前开牌」/「再来一把」
       round: 0,                       // 已完成手数
       maxRounds: GAMBLE_MAX_ROUNDS,
-      minBet: GAMBLE_MIN_BET,         // 0：不押钱也能上一手
+      minBet: GAMBLE_MIN_BET,         // ¥50 起押
+      minPlayers: GAMBLE_MIN_PLAYERS, // 互比至少两家
       phase: 'bet',                   // bet | play | result
-      dealer: [],                     // 庄家手牌（dealerHidden 时只显示第一张）
-      dealerHidden: true,
+      dealer: [],                     // 已废弃（互比模式没有庄家），保留字段兼容旧前端
+      dealerHidden: false,
       // 座位：stake=null 表示还没押注；stood/bust 决定这一手还能不能操作
       // sitOut：本把没确认注额 → 留座旁观（下一把可重新下注）；away：临时回棋盘筹钱
       seats: [{ playerId: p.id, stake: null, hand: [], stood: false, bust: false, result: null, profit: 0, away: false, sitOut: false }],
@@ -1448,8 +1464,62 @@ class Room {
     };
     this.suspendTurnTimer();
     this.refreshGambleTimer(GAMBLE_BET_MS);
-    this.log(`🎡 ${p.name} 在游乐场开了张 21 点牌桌：注额自定（0 ~ 全部现金），其他人也能入座`, 'action');
+    this.log(
+      `🎡 ${p.name} 在游乐场开了张 21 点牌桌：互比点数，最大者通吃（同点平分）。` +
+      `注额 ¥${GAMBLE_MIN_BET} ~ 全部现金，其他人也能入座`,
+      'action'
+    );
     this.sendState();
+  }
+
+  /**
+   * 🎡 领奖进度：踩中一次游乐场。
+   * 每 GAMBLE_JACKPOT_VISITS 次为一轮（第一次踩中时清空上一轮的胜局数），
+   * 轮内赢够 GAMBLE_JACKPOT_WINS 局 → 在结算时领走奖池全部。
+   */
+  bumpCasinoVisit(p) {
+    if (!p.casino) p.casino = { visits: 0, wins: 0 };
+    const c = p.casino;
+    if (c.visits > 0) this.settleCasinoRound(p, false);   // 上一轮还挂着（比如那几把没打成）→ 先结掉
+    if (c.visits === 0) c.wins = 0;                              // 新一轮：胜局重新数
+    c.visits++;
+    this.log(
+      `🎡 ${p.name} 第 ${c.visits}/${GAMBLE_JACKPOT_VISITS} 次踩中游乐场` +
+      `（这一轮已赢 ${c.wins} 局，赢 ${GAMBLE_JACKPOT_WINS} 局可领走奖池 ¥${this.pot}）`,
+      'info'
+    );
+  }
+
+  /**
+   * 每把结算后记一次胜局；踩满一轮就结算这一轮：
+   * 赢够 GAMBLE_JACKPOT_WINS 局 → 领走奖池全部（清空），否则轮空。两种结果都清零重新累计。
+   */
+  settleCasinoRound(p, won) {
+    const c = p.casino;
+    if (!c || !c.visits) return;          // 没在进度里（没踩中过）→ 不记胜局
+    if (won) c.wins++;
+    if (c.visits < GAMBLE_JACKPOT_VISITS) return;
+    const wins = c.wins;
+    const got = wins >= GAMBLE_JACKPOT_WINS;
+    const amount = this.pot;
+    c.visits = 0;
+    c.wins = 0;
+    if (got && amount > 0) {
+      p.money += amount;
+      this.pot = 0;
+      this.fx({ type: 'money', playerId: p.id, amount });
+      this.fx({ type: 'pot', value: 0 });
+      this.log(`🎉 ${p.name} 踩中游乐场 ${GAMBLE_JACKPOT_VISITS} 次里赢了 ${wins} 局，领走全部奖池 ¥${amount}！`, 'good');
+      this.notifyDeed('jackpot', p, p.pos, { amount });
+    } else if (got) {
+      this.log(`🎉 ${p.name} 中了领奖条件，可惜奖池是空的`, 'info');
+    } else {
+      this.log(
+        `🎡 ${p.name} 这一轮游乐场结束：${GAMBLE_JACKPOT_VISITS} 次踩中里只赢了 ${wins} 局` +
+        `（差 ${GAMBLE_JACKPOT_WINS - wins} 局），奖池留在桌上，下次再来`,
+        'info'
+      );
+    }
   }
 
   shuffleDeck() { this.deck = newDeck(); this.deckTop = 0; }
@@ -1517,6 +1587,9 @@ class Room {
     const seat = this.gambleSeat(playerId);
     if (!p || !g || g.type !== 'gamble' || !seat || g.phase !== 'bet') return;
     const limit = this.gambleBetLimit(p);
+    if (limit < GAMBLE_MIN_BET) {
+      return this.io.to(this.id).emit('toast', `现金只剩 ¥${limit}，凑够 ¥${GAMBLE_MIN_BET} 才能下注`);
+    }
     let want = Math.floor(Number(amount));
     if (!Number.isFinite(want)) return this.io.to(this.id).emit('toast', '请输入注额');
     if (want > limit) {
@@ -1542,6 +1615,7 @@ class Room {
   /**
    * 提前开牌（只有开桌的人能点）；倒计时到点会自动走同一条路。
    * 桌上还有人没确认注额就拒绝 —— 否则一开牌就等于把人家请下桌（前端按钮同时置灰）。
+   * 互比模式还要至少两家下注：一个人没得比。
    */
   gambleDeal(playerId) {
     this.releaseAutoIfCurrent(playerId);
@@ -1554,12 +1628,24 @@ class Room {
       const names = idle.map((s) => (this.getPlayer(s.playerId) || {}).name).filter(Boolean).join('、');
       return this.io.to(this.id).emit('toast', `${names} 还没确认注额，等一等（押 ¥0 也算确认）`);
     }
+    const ready = this.gambleReadySeats();
+    if (ready.length < GAMBLE_MIN_PLAYERS) {
+      return this.io.to(this.id).emit('toast', `互比点数至少要 ${GAMBLE_MIN_PLAYERS} 人下注才能开牌`);
+    }
     this.dealGambleHand();
     this.sendState();
   }
 
+  /** 已确认注额、真正参与本把的座位（sitOut 与没押的都不算） */
+  gambleReadySeats() {
+    const g = this.pending;
+    if (!g || g.type !== 'gamble') return [];
+    return (g.seats || []).filter((s) => !s.sitOut && s.stake != null);
+  }
+
   /**
    * 开牌：没押注的人**留座旁观本把**（不再被直接请下桌）→ 参与的座位统一扣注金 → 发牌。
+   * 互比模式：不发庄家牌，只发给参战座位；凑不满两家就散场（此时一分钱都还没扣）。
    * 只有掉线 / 破产 / 退出 / 人机才真正移出座位。
    */
   dealGambleHand() {
@@ -1573,21 +1659,37 @@ class Room {
       s.sitOut = s.stake == null;              // 没确认注额 → 本把只旁观，座位留着，下一把还能押
       s.hand = []; s.stood = false; s.bust = false; s.result = null; s.profit = 0;
     }
-    const playing = g.seats.filter((s) => !s.sitOut);
-    if (!playing.length) {
-      this.log('🎡 没人下注，牌桌散了', 'info');
-      this.finishGamble();
-      return false;
-    }
-    // 现金实时校验：押完之后又把钱花掉的人，注金截到他现在掏得出的上限
-    for (const s of playing) {
+    // 现金实时校验：押完之后又把钱花掉的人，注金截到他现在掏得出的上限；
+    // 连下限 ¥50 都掏不出 → 只能旁观（不会押超出他现金的注）
+    for (const s of g.seats) {
+      if (s.sitOut) continue;
       const p = this.getPlayer(s.playerId);
       const cap = this.gambleBetLimit(p);
       if (s.stake > cap) {
         this.log(`⚠️ ${p.name} 现金只剩 ¥${cap}，注金从 ¥${s.stake} 下调`, 'warn');
         s.stake = cap;
       }
+      if (s.stake < GAMBLE_MIN_BET) {
+        this.log(`⚠️ ${p.name} 现金凑不出 ¥${GAMBLE_MIN_BET} 的下限，本把只能旁观`, 'warn');
+        s.sitOut = true;
+      }
+    }
+    const playing = g.seats.filter((s) => !s.sitOut);
+    if (!playing.length) {
+      this.log('🎡 没人下注，牌桌散了', 'info');
+      this.finishGamble();
+      return false;
+    }
+    if (playing.length < GAMBLE_MIN_PLAYERS) {
+      this.log(`🎡 只有 1 家下注，互比不成局 —— 牌桌散了（一分钱都没扣）`, 'warn');
+      this.finishGamble();
+      return false;
+    }
+    let stakeTotal = 0;
+    for (const s of playing) {
+      const p = this.getPlayer(s.playerId);
       p.money -= s.stake;
+      stakeTotal += s.stake;
       if (s.stake > 0) this.fx({ type: 'money', playerId: p.id, amount: -s.stake });
     }
     const idle = g.seats.filter((s) => s.sitOut);
@@ -1598,12 +1700,10 @@ class Room {
       );
     }
     this.shuffleDeck();
-    g.dealer = [this.dealCard(), this.dealCard()];
-    g.dealerHidden = true;
     for (const s of playing) s.hand = [this.dealCard(), this.dealCard()];
     g.phase = 'play';
     this.log(
-      `🎡 第 ${g.round + 1} 把开牌：` +
+      `🎡 第 ${g.round + 1} 把开牌（底池 ¥${stakeTotal}）：` +
       playing.map((s) => `${this.getPlayer(s.playerId).name} ¥${s.stake}`).join('、'),
       'action'
     );
@@ -1638,7 +1738,7 @@ class Room {
     this.sendState();
   }
 
-  /** 每次座位变化后检查：起手 21 点自动停；全员都停了 → 庄家补牌并结算 */
+  /** 每次座位变化后检查：起手 21 点自动停；全员都停了 → 直接互比结算（没有庄家） */
   checkGambleTable() {
     const g = this.pending;
     if (!g || g.type !== 'gamble' || g.phase !== 'play') return;
@@ -1649,72 +1749,92 @@ class Room {
       if (!s.stood) ready = false;
     }
     if (!ready) return;
-    g.dealerHidden = false;
-    while (handValue(g.dealer) < 17) g.dealer.push(this.dealCard());
     this.settleGambleTable();
   }
 
-  /** 一手牌结算：逐座位比点、派彩（本金返还 / 盈利从奖池出、不足银行补） */
+  /**
+   * 一手牌结算：**玩家互比点数**。
+   * - 没爆的座位里点数最大者为赢家，同点并列（同点平分输家注金）；
+   * - 输家（爆牌或点数小）的注金 → 全部进奖池；
+   * - 赢家的盈利 → 由银行支付；黑杰克再加「注额 × 0.5」的银行奖励；
+   * - 全员爆牌，或全体并列同点（没有输家）→ 各自退回本金，谁都不赚不亏。
+   */
   settleGambleTable() {
     const g = this.pending;
-    const dv = handValue(g.dealer);
-    const dealerBJ = isBlackjack(g.dealer);
-    for (const s of g.seats) {
-      if (s.sitOut) continue;                    // 本把观战：不结算、不动钱
+    if (!g || g.type !== 'gamble') return;
+    const players = g.seats.filter((s) => !s.sitOut).map((s) => {
       const p = this.getPlayer(s.playerId);
-      if (!p) continue;
-      const pv = handValue(s.hand);
-      let result;
-      if (s.bust || pv > 21) result = 'lose';
-      else if (isBlackjack(s.hand) && !dealerBJ) result = 'blackjack';
-      else if (dv > 21) result = 'win';
-      else if (pv > dv) result = 'win';
-      else if (pv === dv) result = 'push';
-      else result = 'lose';
+      return p ? { s, p, v: handValue(s.hand), bust: !!s.bust || handValue(s.hand) > 21 } : null;
+    }).filter(Boolean);
 
-      let profit = 0;
-      if (result === 'blackjack') profit = Math.round(s.stake * GAMBLE_BLACKJACK_PAY);
-      else if (result === 'win') profit = s.stake;
-      else if (result === 'push') profit = 0;
-      else profit = -s.stake;
+    const alive = players.filter((x) => !x.bust);
+    const bestValue = alive.length ? Math.max(...alive.map((x) => x.v)) : 0;
+    const winners = alive.filter((x) => x.v === bestValue);
+    const losers = players.filter((x) => !winners.includes(x));
+    const losersTotal = losers.reduce((n, x) => n + (x.s.stake || 0), 0);
 
-      if (result === 'push') {
-        p.money += s.stake;
-        if (s.stake > 0) this.fx({ type: 'money', playerId: p.id, amount: s.stake });
-      } else if (result === 'win' || result === 'blackjack') {
-        p.money += s.stake + profit;
-        this.fx({ type: 'money', playerId: p.id, amount: s.stake + profit });
-        if (profit > 0) this.payoutFromPot(profit);   // 盈利：先掏奖池，不足由银行补
-      } else {
-        this.pot += s.stake;                          // 输：本金进奖池
-        if (s.stake > 0) this.fx({ type: 'pot', value: this.pot });
+    // 没有赢家（全员爆牌）或没有输家（全体并列最大）→ 原样退回本金
+    const voidRound = !winners.length || !losersTotal;
+
+    if (voidRound) {
+      for (const x of players) {
+        x.p.money += x.s.stake;
+        if (x.s.stake > 0) this.fx({ type: 'money', playerId: x.p.id, amount: x.s.stake });
+        x.s.result = 'void';
+        x.s.profit = 0;
       }
-
-      s.result = result;
-      s.profit = profit;
-      if (result === 'win' || result === 'blackjack') s.won = (s.won || 0) + 1;
-      else if (result === 'lose') s.lost = (s.lost || 0) + 1;
-
-      const resLabel = { win: '赢了', blackjack: '黑杰克', push: '打平', lose: '输了' }[result];
       this.log(
-        `🎡 ${p.name} 21 点${resLabel}：${this.cardsLabel(s.hand)}（${pv}） vs 庄家 ` +
-        `${this.cardsLabel(g.dealer)}（${dv}），${profit >= 0 ? '+' : ''}¥${profit}`,
-        result === 'lose' ? 'warn' : 'good'
+        winners.length
+          ? `🎡 全体并列 ${bestValue} 点、没人输钱 —— 注金各自退回`
+          : '🎡 全场爆牌，没有赢家 —— 注金各自退回',
+        'info'
       );
-      this.notifyDeed('gamble', p, 20, { result, profit, stake: s.stake });
+    } else {
+      // 输家注金进奖池（银行另外掏钱付给赢家）
+      for (const x of losers) {
+        this.pot += x.s.stake || 0;
+      }
+      const share = Math.floor(losersTotal / winners.length);
+      let rest = losersTotal - share * winners.length;      // 除不尽的零头：按座次依次补给赢家
+      for (const x of winners) {
+        let profit = share;
+        if (rest > 0) { profit++; rest--; }
+        const bonus = isBlackjack(x.s.hand) ? Math.round((x.s.stake || 0) * GAMBLE_BLACKJACK_BONUS) : 0;
+        profit += bonus;
+        x.p.money += x.s.stake + profit;                    // 本金退回 + 银行付的盈利
+        this.fx({ type: 'money', playerId: x.p.id, amount: x.s.stake + profit });
+        x.s.result = bonus ? 'blackjack' : 'win';
+        x.s.profit = profit;
+        if (bonus) this.log(`🂡 ${x.p.name} 黑杰克！额外从银行拿 ¥${bonus} 奖励`, 'good');
+      }
+      for (const x of losers) {
+        x.s.result = 'lose';
+        x.s.profit = -(x.s.stake || 0);
+      }
+      this.fx({ type: 'pot', value: this.pot });
+      this.log(`🏦 赢家派彩 ¥${losersTotal} 由银行支付；输家注金同额进奖池（现 ¥${this.pot}）`, 'info');
     }
+
+    // 逐座位播报 + 记领奖进度
+    for (const x of players) {
+      const won = x.s.profit > 0;
+      const resLabel = { win: '赢了', blackjack: '黑杰克赢', push: '打平', lose: '输了', void: '退回本金' }[x.s.result];
+      const detail = voidRound
+        ? (x.bust ? `爆牌（${x.v} 点），本金退回` : `${x.v} 点，本金退回`)
+        : winners.includes(x)
+          ? `全场最大（${x.v} 点）`
+          : x.bust ? `爆牌（${x.v} 点）` : `${x.v} 点，输给 ${winners.map((w) => w.p.name).join('、') || '—'}`;
+      this.log(
+        `🎡 ${x.p.name} ${resLabel}：${detail}，${x.s.profit >= 0 ? '+' : ''}¥${x.s.profit}`,
+        x.s.result === 'lose' ? 'warn' : 'good'
+      );
+      this.notifyDeed('gamble', x.p, 20, { result: x.s.result, profit: x.s.profit, stake: x.s.stake });
+      this.settleCasinoRound(x.p, won);                      // 记胜局 / 结算领奖池进度
+    }
+
     g.round++;
     g.phase = 'result';
     this.refreshGambleTimer(GAMBLE_RESULT_MS);
-  }
-
-  /** 派彩优先从奖池出，不足部分由银行补足（混合派彩，钱凭空造的那部分会有日志） */
-  payoutFromPot(amount) {
-    const fromPot = Math.min(this.pot, amount);
-    this.pot -= fromPot;
-    const fromBank = amount - fromPot;
-    this.fx({ type: 'pot', value: this.pot });
-    if (fromBank > 0) this.log(`🏦 奖池不足 ¥${fromBank}，由银行补足派彩`, 'info');
   }
 
   /** 再来一把：只有开桌的人能决定；破产 / 退场的人自动离席 */
@@ -1734,10 +1854,10 @@ class Room {
       s.stake = null; s.sitOut = false;
       s.hand = []; s.stood = false; s.bust = false; s.result = null; s.profit = 0;
     }
-    g.dealer = []; g.dealerHidden = true;
+    g.dealer = []; g.dealerHidden = false;      // 互比模式没有庄家，字段留着兼容
     g.phase = 'bet';
     this.refreshGambleTimer(GAMBLE_BET_MS);
-    this.log(`🎡 第 ${g.round + 1} 把，请下注`, 'info');
+    this.log(`🎡 第 ${g.round + 1} 把，请下注（下限 ¥${GAMBLE_MIN_BET}）`, 'info');
     this.sendState();
   }
 

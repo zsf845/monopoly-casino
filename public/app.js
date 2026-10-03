@@ -1977,7 +1977,7 @@ function showActionNotice(n) {
   } else if (n.kind === 'jackpot') {
     sub = `摸空整个奖池 <b>+${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
   } else if (n.kind === 'gamble') {
-    const resTxt = n.result === 'blackjack' ? '黑杰克' : n.result === 'win' ? '赢了' : n.result === 'push' ? '打平' : '输了';
+    const resTxt = { blackjack: '黑杰克赢', win: '赢了', push: '打平', lose: '输了', void: '退回本金' }[n.result] || '结算';
     sub = `下注 ${fmt(n.stake)} · ${resTxt} · <b>${n.profit >= 0 ? '+' : ''}${fmt(n.profit)}</b>　余额 ${fmt(n.money)}`;
   } else if (n.kind === 'monopoly') {
     sub = `集齐「<b>${esc(n.group || '')}</b>」整条街区　所有档位过路费翻倍（含旅馆）`;
@@ -2082,7 +2082,7 @@ function startBjTicker() {
   tick();
 }
 
-const bjResultText = (r) => ({ win: '赢了', blackjack: '黑杰克', push: '打平', lose: '输了' }[r] || '');
+const bjResultText = (r) => ({ win: '赢了', blackjack: '黑杰克赢', push: '打平', lose: '输了', void: '退回本金' }[r] || '');
 const bjSigned = (v) => `${v >= 0 ? '+' : ''}${fmt(v)}`;
 
 /** 座位玩家名（座位数据里只有 id） */
@@ -2106,10 +2106,11 @@ function bjSeatRow(g, s) {
   else if (s.bust) foot = `${v} 点 · 爆牌`;
   else if (s.result) foot = `${bjResultText(s.result)}　<span class="${s.profit >= 0 ? 'pos' : 'neg'}">${bjSigned(s.profit)}</span>`;
   else foot = `${v} 点 · ${s.stood ? '已停牌' : '要牌中'}`;
+  const isWin = s.result === 'win' || s.result === 'blackjack';
   return `
-    <div class="bj-seat${mine ? ' mine' : ''}${s.away ? ' away' : ''}${s.sitOut ? ' out' : ''}">
+    <div class="bj-seat${mine ? ' mine' : ''}${s.away ? ' away' : ''}${s.sitOut ? ' out' : ''}${isWin ? ' win' : ''}">
       <div class="bj-seat-head">
-        <span class="bj-who">${p.emoji} ${esc(p.name)}${mine ? ' <span class="bj-tag">我</span>' : ''}${s.playerId === g.ownerId ? ' <span class="bj-tag host">桌主</span>' : ''}</span>
+        <span class="bj-who">${p.emoji} ${esc(p.name)}${mine ? ' <span class="bj-tag">我</span>' : ''}${s.playerId === g.ownerId ? ' <span class="bj-tag host">桌主</span>' : ''}${isWin ? ' <span class="bj-tag crown">最大</span>' : ''}</span>
         <span class="bj-stake">${s.stake == null ? '—' : fmt(s.stake)}</span>
       </div>
       <div class="bj-row">${s.sitOut ? '<span class="bj-none">👀 本把观战中</span>' : ((s.hand || []).map((c) => bjCard(c)).join('') || '<span class="bj-none">未发牌</span>')}</div>
@@ -2125,34 +2126,47 @@ function gambleHtml() {
   const seat = (g.seats || []).find((s) => s.playerId === myId) || null;
   const seated = !!seat;
   const isOwner = seat && seat.playerId === g.ownerId;
-  const dv = g.dealerHidden ? 0 : bjValue(g.dealer);
   const limit = Math.max(0, Math.floor(me.money));   // 上限 = 当前现金，实时
-  const phaseName = g.phase === 'bet' ? '下注' : g.phase === 'play' ? '要牌' : '结算';
+  const minBet = g.minBet || 50;
+  const minPlayers = g.minPlayers || 2;
+  const broke = limit < minBet;                      // 现金凑不出下限 → 只能旁观筹钱
+  const phaseName = g.phase === 'bet' ? '下注' : g.phase === 'play' ? '比点' : '结算';
   // 还没确认注额的座位：有人没押，桌主就不能提前开牌（不然一开牌等于把人家请下桌）
   const idle = g.phase === 'bet' ? (g.seats || []).filter((s) => s.stake == null) : [];
   const idleNames = idle.map((s) => seatName(s.playerId)).join('、');
+  // 互比模式：真正参战（已确认注额）的座位数 —— 少于 2 家没得比
+  const readyCount = (g.seats || []).filter((s) => s.stake != null && !s.sitOut).length;
+  const shortOfPlayers = readyCount < minPlayers;
+  // 本把底池 = 参战座位的注金总和（发牌后才真正扣钱，下注阶段只是预览）
+  const stakeTotal = (g.seats || []).filter((s) => s.stake != null && !s.sitOut).reduce((n, s) => n + (s.stake || 0), 0);
+  const jp = (S.jackpot || { visits: 3, wins: 2 });
+  const myProg = me.casino || { visits: 0, wins: 0 };
 
   let actions = '';
   if (g.phase === 'bet') {
     if (seated) {
-      const chips = [0, 50, 100, 500, limit].filter((v, i, a) => v >= 0 && v <= limit && a.indexOf(v) === i);
+      const chips = [minBet, minBet * 2, 100, 500, limit].filter((v, i, a) => v >= minBet && v <= limit && a.indexOf(v) === i);
       actions = `
         <div class="bj-betrow">
-          <input id="bjAmount" class="bj-input" type="number" inputmode="numeric" min="0" max="${limit}"
-                 value="${seat.stake == null ? 0 : seat.stake}" placeholder="0">
-          <button class="btn btn-blue" onclick="bjBet()">确认下注</button>
+          <input id="bjAmount" class="bj-input" type="number" inputmode="numeric" min="${minBet}" max="${limit}"
+                 value="${seat.stake == null ? '' : seat.stake}" placeholder="${minBet}"${broke ? ' disabled' : ''}>
+          <button class="btn btn-blue" onclick="bjBet()"${broke ? ' disabled' : ''}>确认下注</button>
         </div>
         <div class="bj-chips">
           ${chips.map((v) => `<button class="bj-chip" onclick="bjSetAmount(${v})">${fmt(v)}</button>`).join('')}
         </div>
-        <div class="bj-quick">注额自定，上限 ${fmt(limit)} = 当前现金。钱不够就<b>回棋盘筹钱</b>：抵押 / 拆房 / 挂牌 / 贷款都行，回来上限跟着涨。<br>
+        <div class="bj-quick">${broke
+          ? `现金只剩 ${fmt(limit)}，凑够 <b>${fmt(minBet)}</b> 才能下注 —— 点「💰 回棋盘筹钱」抵押 / 拆房 / 挂牌 / 贷款都行`
+          : `下限 ${fmt(minBet)}，上限 ${fmt(limit)} = 当前现金。<b>全场点数最大者通吃</b>，同点平分；输的人注金进奖池`}<br>
           ${idle.length
-            ? `<b>${idleNames}</b> 还没确认注额，全员押完（押 ¥0 也算）才能提前开牌；到点会自动开，没押的人<b>留座观战</b>`
-            : '全员已确认注额 —— 桌主可以提前开牌了'}</div>
+            ? `<b>${idleNames}</b> 还没确认注额，全员押完才能开牌；到点会自动开，没押的人<b>留座观战</b>`
+            : (shortOfPlayers
+              ? `已有 ${readyCount} 家下注 —— 互比至少要 <b>${minPlayers} 家</b>才能开牌，等别人入座押注`
+              : `全员已确认（${readyCount} 家参战）—— 桌主可以开牌了`)}</div>
         <div class="mc-actions">
           ${isOwner
-            ? (idle.length
-              ? `<button class="btn btn-ghost" disabled title="还有 ${idle.length} 人没确认注额，等他们押完（押 ¥0 也算）">开牌（${idle.length} 人未押）</button>`
+            ? ((idle.length || shortOfPlayers)
+              ? `<button class="btn btn-ghost" disabled title="${idle.length ? `还有 ${idle.length} 人没确认注额` : `至少 ${minPlayers} 家下注才能互比`}">开牌（${idle.length ? `${idle.length} 人未押` : `还差 ${minPlayers - readyCount} 家`}）</button>`
               : '<button class="btn btn-primary" onclick="bjDeal()">开牌</button>')
             : ''}
           <button class="btn btn-blue" onclick="bjAway()">💰 回棋盘筹钱</button>
@@ -2164,7 +2178,8 @@ function gambleHtml() {
           <button class="btn btn-primary" onclick="bjJoin()">加入牌桌</button>
           <button class="btn btn-ghost" onclick="bjClose()">关闭</button>
         </div>
-        <div class="bj-quick">发牌后就进不去了 —— 想玩趁现在。加入后注额自己定（0 ~ 全部现金）</div>`;
+        <div class="bj-quick">发牌后就进不去了 —— 想玩趁现在。加入后注额自己定（${fmt(minBet)} ~ 全部现金），
+          <b>全场点数最大者通吃</b>，同点平分</div>`;
     }
   } else if (g.phase === 'play') {
     if (seat && seat.sitOut) {
@@ -2206,13 +2221,15 @@ function gambleHtml() {
       </div>
       <div class="bj-timer"><span id="bjTimerFill"></span></div>
       <div class="bj-dealer">
-        <div class="bj-label">庄家${g.dealerHidden ? '（暗牌）' : ' · ' + dv + ' 点'}</div>
-        <div class="bj-row">${(g.dealer || []).map((c, i) => bjCard(c, g.dealerHidden && i > 0)).join('') || '<span class="bj-none">未发牌</span>'}</div>
+        <div class="bj-label">${g.phase === 'bet' ? '待下注' : (g.phase === 'play' ? '本把底池' : '上把底池')}</div>
+        <div class="bj-pot-num">${fmt(stakeTotal)}</div>
+        <div class="bj-none">全场点数最大者通吃 · 同点平分</div>
       </div>
       <div class="bj-seats">
         ${(g.seats || []).map((s) => bjSeatRow(g, s)).join('')}
       </div>
-      <div class="bj-meta">奖池 ${fmt(S.pot)}　·　我的现金 ${fmt(me.money)}</div>
+      <div class="bj-meta">🎡 奖池 ${fmt(S.pot)}　·　我的现金 ${fmt(me.money)}</div>
+      <div class="bj-meta">领奖进度（我）：踩中 <b>${myProg.visits}/${jp.visits}</b> 次 · 这一轮已赢 <b>${myProg.wins}</b> 局 —— 踩满 ${jp.visits} 次内赢 ${jp.wins} 局可领走全部奖池</div>
       ${actions}
     </div>`;
 }
@@ -2545,7 +2562,7 @@ function showRules() {
         <h4 class="rule-sec-h">💰 钱、卡片与监狱</h4>
         <ol class="rule-list">
           <li><b>机会 / 命运</b>抽卡；<b>所得税 / 奢侈税</b>进奖池。</li>
-          <li><b>游乐场 🎡</b>：停在左上角开一张 <b>21 点</b>牌桌 —— 注额自己定（<b>0 ~ 全部现金</b>，钱不够可以先抵押 / 贷款筹钱），<b>其他人也能入座同场下注</b>，一副庄家牌对各家分别结算；赢的钱从奖池出（不够银行补）、输的进奖池。一桌最多 <b>3 把</b>，下注阶段发牌后就进不去了。</li>
+          <li><b>游乐场 🎡</b>：停在左上角开一张 <b>21 点</b>牌桌（<b>玩家互比</b>，没有庄家）—— 注额 <b>¥50 ~ 全部现金</b>（钱不够可以先抵押 / 贷款 / 卖挂牌筹钱），<b>其他人也能入座同场下注</b>；<b>全场点数最大者通吃</b>，同点平分（输家注金进奖池，赢家的钱由银行付）。一桌最多 <b>3 把</b>，发牌后进不去；<b>踩中游乐场 3 次内赢 2 局 → 领走全部奖池</b>。</li>
           <li>进监狱：缴 <b>¥50</b> 保释、用<b>出狱卡</b>、或掷<b>双数</b>出狱；蹲满 3 回合强制缴保释金。在押期间收不到租。</li>
           <li>付不起账时<b>系统不碰你的地</b> —— 租金、税、机会 / 命运卡乃至<b>贷款到期</b>，都一样弹<b>筹钱面板</b>，自己选抵押 / 拆房 / 挂牌，凑够点「<b>付清</b>」。</li>
           <li>欠款期间不能掷骰、不能结束回合；倒计时归零仍未凑齐，系统才代为变卖，还不清就<b>破产出局</b>（资产归债主）。</li>

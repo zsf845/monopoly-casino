@@ -45,7 +45,7 @@ const BOARD = [
   { i: 17, type: 'chest',    name: '命运',        short: '命运' },
   { i: 18, type: 'property', name: '重庆',        short: '重庆',   group: 'red',       price: 220, rent: [18, 90, 250, 700, 875, 1050] },
   { i: 19, type: 'property', name: '昆明',        short: '昆明',   group: 'red',       price: 240, rent: [20, 100, 300, 750, 925, 1100] },
-  { i: 20, type: 'parking',  name: '游乐场',      short: '游乐场',   desc: '下注玩 21 点，赢取奖池里的钱' },
+  { i: 20, type: 'parking',  name: '游乐场',      short: '游乐场',   desc: '下注玩 21 点，玩家互比点数，最大者通吃' },
   { i: 21, type: 'property', name: '郑州',        short: '郑州',   group: 'orange',    price: 180, rent: [14, 70, 200, 550, 750, 950] },
   { i: 22, type: 'chance',   name: '机会',        short: '机会' },
   { i: 23, type: 'property', name: '济南',        short: '济南',   group: 'orange',    price: 180, rent: [14, 70, 200, 550, 750, 950] },

@@ -1279,6 +1279,11 @@ input { font-family: inherit; }
 .bj-seat.away { opacity: .62; border-style: dashed; }
 /* 本把没下注、留座观战 */
 .bj-seat.out { opacity: .55; border-style: dotted; }
+/* 本把点数最大的赢家：金边高亮，一眼看出谁通吃 */
+.bj-seat.win { border-color: var(--gold); box-shadow: 0 0 0 1px rgba(250, 204, 21, .35) inset; }
+.bj-tag.crown { background: #fbbf24; color: #2a1e04; }
+/* 中央底池（互比模式取代了庄家牌位） */
+.bj-pot-num { font-size: 26px; font-weight: 900; color: var(--gold); line-height: 1.15; }
 /* 牌桌里的禁用按钮：只给 opacity 的话，金色按钮半透明看着仍像能点 —— 明确铺灰底 */
 .modal-card.gamble .btn:disabled {
   background: linear-gradient(180deg, #3a4250, #2a313d);
