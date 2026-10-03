@@ -2234,6 +2234,7 @@ socket.on('state', (state) => {
   $('#game').classList.remove('hidden');
   if (!boardBuilt) { buildBoard(); }
   requestAnimationFrame(() => { fitBoard(); positionTokens(); });
+  syncTopbarVar();                       // 顶栏可能刚从隐藏变可见，量一次真实高度
 
   $('#tbRoom').textContent = '房间 ' + state.id;
   $('#tbRound').textContent = '第 ' + state.round + ' 轮';
@@ -2294,6 +2295,13 @@ socket.on('chat', (msg) => {
 });
 
 socket.on('toast', (text) => toast(text, 'bad'));
+
+// 被房主请出房间：清掉本地存档并退回首页，别让人卡在一个「没有我」的大厅里
+socket.on('kicked', () => {
+  forgetRoom();
+  toast('你已被房主请出房间', 'bad');
+  setTimeout(() => { location.replace(location.pathname); }, 900);
+});
 
 // 有人挂牌出售（或改价）→ 顶部弹一条公告，谁能抢谁抢
 socket.on('listing:new', (info) => showListingNotice(info));
@@ -2404,8 +2412,18 @@ function fitBoard() {
   requestAnimationFrame(positionTokens);
 }
 
-window.addEventListener('resize', () => { fitBoard(); });
+/** 顶栏高度会随断点变（窄屏换成「信息一行 + 按钮一行」，从 46px 涨到 68px）。
+    挂牌公告与 toast 队列都贴在顶栏下方，得跟着实测值走，否则窄屏会撞进顶栏里。 */
+function syncTopbarVar() {
+  const bar = $('#topbar');
+  if (!bar) return;
+  const h = bar.offsetHeight;            // 大厅/未开局时为 0，此时保留默认值
+  if (h > 0) document.body.style.setProperty('--tb-h', h + 'px');
+}
+
+window.addEventListener('resize', () => { fitBoard(); syncTopbarVar(); });
 new ResizeObserver(() => fitBoard()).observe($('#boardWrap'));
+new ResizeObserver(() => syncTopbarVar()).observe($('#topbar'));
 
 /* =========================================================
    启动
@@ -2413,6 +2431,8 @@ new ResizeObserver(() => fitBoard()).observe($('#boardWrap'));
 initLobby();
 initDice();
 fitBoard();
+syncTopbarVar();
 setTimeout(fitBoard, 120);
+setTimeout(syncTopbarVar, 120);
 // 极端情况：脚本跑起来时 socket 已经连着（页面从缓存直出）→ connect 事件早就过去了
 if (socket.connected) { everConnected = true; tryResumeRoom(true); }

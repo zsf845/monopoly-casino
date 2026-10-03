@@ -809,8 +809,10 @@ input { font-family: inherit; }
 }
 .pi-prop.listed { box-shadow: inset 0 0 0 1px rgba(245, 196, 81, .55); }
 
-/* 顶栏下方：有挂牌公告时，toast 队列整体下移，避免和公告叠在一起（--notice-h 由 JS 量出来） */
-.toasts { position: fixed; top: calc(62px + var(--notice-h, 0px)); left: 50%; transform: translateX(-50%); z-index: 80; display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; transition: top .25s ease; }
+/* 顶栏下方：有挂牌公告时，toast 队列整体下移，避免和公告叠在一起（--notice-h 由 JS 量出来）。
+   --tb-h 是顶栏实测高度（窄屏会换成两行、明显变高），由 JS 写入 body —— 写死像素会在
+   窄屏把公告/toast 顶到顶栏里面去。 */
+.toasts { position: fixed; top: calc(var(--tb-h, 52px) + 10px + var(--notice-h, 0px)); left: 50%; transform: translateX(-50%); z-index: 80; display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; transition: top .25s ease; }
 .toast {
   padding: 9px 18px; border-radius: 12px; font-size: 13px; font-weight: 600;
   background: rgba(16,24,42,.94); border: 1px solid var(--line-strong);
@@ -826,7 +828,7 @@ input { font-family: inherit; }
 
 /* ---- 挂牌公告卡（别人挂牌出售时，从顶部滑入） ---- */
 .listing-notices {
-  position: fixed; top: 64px; left: 50%; transform: translateX(-50%);
+  position: fixed; top: calc(var(--tb-h, 52px) + 12px); left: 50%; transform: translateX(-50%);
   z-index: 78; display: flex; flex-direction: column; gap: 8px;
   width: min(342px, calc(100vw - 22px)); pointer-events: none;
 }
@@ -966,13 +968,19 @@ input { font-family: inherit; }
 
   #game { height: 100%; }
 
-  /* ---------- 顶栏：省掉 logo，按钮收窄 ---------- */
-  #topbar { height: 46px; padding: 0 10px; }
-  .tb-left { gap: 7px; min-width: 0; }
-  .tb-right { gap: 6px; flex: 0 0 auto; }
+  /* ---------- 顶栏：省掉 logo，允许换行 ----------
+     原来 7 个按钮和「房间 / 第 N 轮」两个胶囊硬挤一行：胶囊 white-space: nowrap，
+     被压扁后文字直接盖到按钮上（实测 390px 重叠 22px、320px 重叠 92px）。
+     这里先保证「挤不下就换行、且谁都不许被压扁」，具体怎么分行见下面的窄屏规则。 */
+  #topbar {
+    height: auto; min-height: 46px; padding: 5px 10px;
+    flex-wrap: wrap; row-gap: 5px; align-content: center;
+  }
+  .tb-left { gap: 7px; flex: 0 1 auto; min-width: 0; }
+  .tb-right { gap: 6px; flex: 0 0 auto; margin-left: auto; row-gap: 5px; }
   .tb-logo { display: none; }
-  .tb-chip { font-size: 10.5px; padding: 4px 9px; white-space: nowrap; }
-  .tb-right .mini-btn { padding: 6px 9px; font-size: 11.5px; }
+  .tb-chip { flex: 0 0 auto; font-size: 10.5px; padding: 4px 9px; white-space: nowrap; }
+  .tb-right .mini-btn { flex: 0 0 auto; padding: 6px 9px; font-size: 11.5px; }
   #btnFeed { display: inline-flex; align-items: center; position: relative; }
   .feed-ico { font-size: 13px; line-height: 1; }
   .feed-dot {
@@ -1126,10 +1134,21 @@ input { font-family: inherit; }
   .brand-dice { font-size: 38px; }
 }
 
+/* 手机竖屏：一排塞不下 7 个入口 —— 干脆明确排成两行
+   第一行「房间 / 第 N 轮」，第二行按钮铺满整行等宽排开（触控目标更大、看得更清） */
+@media (max-width: 700px) {
+  .tb-left { flex: 1 1 auto; }
+  .tb-right {
+    flex: 1 1 100%; margin-left: 0;
+    display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr);
+  }
+  .tb-right .mini-btn { padding: 7px 0; text-align: center; }
+}
+
 @media (max-width: 420px) {
-  #topbar { height: 44px; }
+  #topbar { min-height: 42px; padding: 4px 8px; }
   .tb-chip { font-size: 10px; padding: 3px 8px; }
-  .tb-right .mini-btn { padding: 5px 7px; font-size: 11px; }
+  .tb-right .mini-btn { padding: 6px 0; font-size: 11px; }
   .tile { font-size: 8.4px; }
   #actionBar { min-height: 50px; }
   .ab-msg { font-size: 12px; }
@@ -1139,7 +1158,13 @@ input { font-family: inherit; }
 /* 手机横屏：棋盘在左、玩家卡竖排在右，避免高度被压扁 */
 @media (max-width: 1024px) and (orientation: landscape) and (max-height: 560px) {
   #layout { flex-direction: row; }
-  #topbar { height: 38px; }
+  /* 横屏高度只剩 300 多 px，顶栏必须死守单行（否则棋盘会被挤没） */
+  #topbar { min-height: 38px; padding: 4px 8px; flex-wrap: nowrap; }
+  .tb-left { flex: 0 1 auto; }
+  .tb-right {
+    flex: 0 0 auto; margin-left: auto;
+    display: flex; justify-content: flex-end;
+  }
   #boardCol { order: 1; flex: 1 1 auto; }
   #playersPanel { order: 2; flex: 0 0 140px; }
   #playersList {

@@ -384,9 +384,16 @@ class Room {
     const p = this.getPlayer(targetId);
     if (!p) return;
     p.left = true;
+    p.connected = false;
     this.clearListingsOf(targetId);
     if (this.phase === 'lobby') this.players = this.players.filter((x) => x.id !== targetId);
     this.log(`${p.name} 被房主请出了房间`, 'leave');
+    // 被踢的人自己也别再留在这个房间：真人会自动退回首页，
+    // 否则他的 socket 还在房里收广播，界面上却已经「没有我这个人」，只能干等。
+    if (p.socketId) this.io.to(p.socketId).emit('kicked');
+    // 关键：改完名单必须广播。原来这里没有 sendState()，客户端一直拿着旧名单，
+    // 大厅里点「移除」看上去毫无反应（人机依旧留在列表上）。
+    this.sendState();
   }
 
   setReady(playerId, ready) {
