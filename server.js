@@ -145,6 +145,7 @@ io.on('connection', (socket) => {
   socket.on('gamble:next', () => withRoom((room) => room.gambleNext(joined.playerId)));
   socket.on('gamble:leave', () => withRoom((room) => room.gambleLeave(joined.playerId)));
   socket.on('gamble:close', () => withRoom((room) => room.gambleClose(joined.playerId)));
+  socket.on('gamble:away', (away) => withRoom((room) => room.gambleAway(joined.playerId, away !== false)));
 
   // 对局模式：classic 免费停车 | casino 游乐场 21 点（房主在大厅切换）
   socket.on('room:mode', (mode) => withRoom((room) => room.setMode(joined.playerId, mode)));

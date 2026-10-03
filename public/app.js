@@ -265,6 +265,7 @@ $('#btnSound').textContent = soundOn ? '🔊' : '🔇';
 $('#btnHelp').onclick = showRules;
 $('#btnMarket').onclick = () => openMarket();
 $('#btnBank').onclick = () => openBank();
+if ($('#btnBackTable')) $('#btnBackTable').onclick = () => backToTable();
 $('#btnAuto').onclick = () => toggleAuto();
 if ($('#btnGM')) $('#btnGM').onclick = () => openGM();
 
@@ -621,12 +622,15 @@ const redeemCost = (t) => Math.ceil((t.price * 11) / 20);
 /** 拆一级回收多少：建筑费的一半 */
 const demolishRefund = (t) => Math.floor(GROUPS[t.group].houseCost / 2);
 
-/** 只有「自己的面板 + 自己的回合 + 对局进行中」才允许动资产 */
+/** 只有「自己的面板 + 自己的回合 + 对局进行中」才允许动资产；
+ *  例外：坐在 21 点牌桌上的人要临时凑赌本，无论轮不轮到他都放行（与服务端 canManageAssets 对齐） */
 function canManageAssets(p) {
   if (!S || !p || S.phase !== 'playing' || p.bankrupt) return false;
   if (p.id !== myId) return false;
   const cur = S.players[S.turnIndex];
-  return !!cur && cur.id === myId && !cur.bankrupt;
+  if (cur && cur.id === myId && !cur.bankrupt) return true;
+  const g = S.pending;
+  return !!(g && g.type === 'gamble' && (g.seats || []).some((s) => s.playerId === myId));
 }
 
 /** 与服务端 mortgage() 的守卫保持一致，仅用于交互提示 */
@@ -2088,12 +2092,15 @@ function bjSeatRow(g, s) {
   const mine = s.playerId === myId;
   const v = (s.hand && s.hand.length) ? bjValue(s.hand) : 0;
   let foot;
-  if (g.phase === 'bet') foot = s.stake == null ? '等待下注' : `已押 ${fmt(s.stake)}`;
+  if (g.phase === 'bet') {
+    const stakeTxt = s.stake == null ? '等待下注' : `已押 ${fmt(s.stake)}`;
+    foot = s.away ? `${stakeTxt} · 💰 回棋盘筹钱中` : stakeTxt;
+  }
   else if (s.bust) foot = `${v} 点 · 爆牌`;
   else if (s.result) foot = `${bjResultText(s.result)}　<span class="${s.profit >= 0 ? 'pos' : 'neg'}">${bjSigned(s.profit)}</span>`;
   else foot = `${v} 点 · ${s.stood ? '已停牌' : '要牌中'}`;
   return `
-    <div class="bj-seat${mine ? ' mine' : ''}">
+    <div class="bj-seat${mine ? ' mine' : ''}${s.away ? ' away' : ''}">
       <div class="bj-seat-head">
         <span class="bj-who">${p.emoji} ${esc(p.name)}${mine ? ' <span class="bj-tag">我</span>' : ''}${s.playerId === g.ownerId ? ' <span class="bj-tag host">桌主</span>' : ''}</span>
         <span class="bj-stake">${s.stake == null ? '—' : fmt(s.stake)}</span>
@@ -2128,9 +2135,10 @@ function gambleHtml() {
         <div class="bj-chips">
           ${chips.map((v) => `<button class="bj-chip" onclick="bjSetAmount(${v})">${fmt(v)}</button>`).join('')}
         </div>
-        <div class="bj-quick">注额自定，上限 ${fmt(limit)} = 当前现金。钱不够可以先<b>抵押 / 贷款 / 卖挂牌</b>筹钱，回来上限就高了</div>
+        <div class="bj-quick">注额自定，上限 ${fmt(limit)} = 当前现金。钱不够就<b>回棋盘筹钱</b>：抵押 / 拆房 / 挂牌 / 贷款都行，回来上限跟着涨</div>
         <div class="mc-actions">
           ${isOwner ? '<button class="btn btn-primary" onclick="bjDeal()">开牌</button>' : ''}
+          <button class="btn btn-blue" onclick="bjAway()">💰 回棋盘筹钱</button>
           <button class="btn btn-ghost" onclick="bjLeave()">离席</button>
         </div>`;
     } else {
@@ -2205,20 +2213,81 @@ function bjBet() {
 }
 function bjClose() { gambleDismissed = true; gambleOpen = false; stopBjTicker(); closeModal(); }
 
+/**
+ * 「回棋盘筹钱」：把 21 点弹窗收起来，回主界面去抵押 / 拆房 / 挂牌 / 贷款。
+ * 座位留着、牌桌倒计时放宽（服务端 gambleAway），筹完点右下角「🎡 回牌桌」回来接着押。
+ * 这不是「离席」——离席是把座位让出去，这一步是临时走开。
+ */
+function bjAway() {
+  socket.emit('gamble:away', true);
+  gambleAway = true;
+  gambleOpen = false;
+  stopBjTicker();
+  closeModal();
+  toast('💰 回棋盘筹钱：抵押 / 拆房 / 挂牌在「玩家资产」，贷款点顶栏 🏦。筹好点右下角「🎡 回牌桌」', 'gold');
+  renderBackTableFab();
+}
+
+/** 从主界面回到牌桌 */
+function backToTable() {
+  if (!(S && S.pending && S.pending.type === 'gamble')) return;
+  socket.emit('gamble:away', false);
+  gambleAway = false;
+  gambleDismissed = false;
+  closeModal();
+  gambleOpen = false;
+  maybeGamble();
+  renderBackTableFab();
+}
+window.backToTable = backToTable;
+
 let gambleOpen = false;
 /** 旁观者关掉过一次就不再反复弹（牌桌散场后重置）；坐在桌上的人躲不掉 —— 那是必办待办 */
 let gambleDismissed = false;
+/** 在座玩家临时回棋盘筹钱：期间不自动把弹窗顶回来，主界面留着「🎡 回牌桌」入口 */
+let gambleAway = false;
+let fabTimer = null;
+
+/** 主界面右下角的「🎡 回牌桌」浮标：人不在牌桌上（筹钱 / 关掉围观）时才出现 */
+function renderBackTableFab() {
+  const btn = $('#btnBackTable');
+  if (!btn) return;
+  const g = S && S.pending;
+  const ongoing = !!(g && g.type === 'gamble' && S.phase === 'playing');
+  const modalUp = !$('#modal').classList.contains('hidden');
+  const seat = ongoing ? (g.seats || []).find((s) => s.playerId === myId) : null;
+  // 弹窗开着就不用浮标；旁观者说了「关闭」就尊重他，不再挂个浮标催他看
+  const show = ongoing && !(gambleOpen && modalUp) && (!!seat || !gambleDismissed);
+  btn.classList.toggle('hidden', !show);
+  if (fabTimer) { clearInterval(fabTimer); fabTimer = null; }
+  if (!show) return;
+  const tick = () => {
+    const left = Math.max(0, (g.deadline || 0) - Date.now());
+    const sec = Math.ceil(left / 1000);
+    const tag = $('#backTableT');
+    if (tag) tag.textContent = g.deadline ? `${sec}s` : '';
+    btn.classList.toggle('low', g.deadline ? left <= 10000 : false);
+    if (left <= 0) { clearInterval(fabTimer); fabTimer = null; }
+  };
+  btn.innerHTML = `${seat ? '🎡 回牌桌' : '🎡 看牌桌'} <b id="backTableT">--</b>`;
+  fabTimer = setInterval(tick, 500);
+  tick();
+}
 function maybeGamble() {
   const g = S && S.pending;
   const on = !!(g && g.type === 'gamble' && S.phase === 'playing');
   if (!on) {
     if (gambleOpen) { gambleOpen = false; stopBjTicker(); closeModal(); }
     gambleDismissed = false;
+    gambleAway = false;                       // 牌桌散了 → 筹钱状态一并复位
+    renderBackTableFab();
     return;
   }
   const seated = (g.seats || []).some((s) => s.playerId === myId);
-  if (seated) gambleDismissed = false;
-  if (gambleDismissed) return;
+  if (seated && !gambleAway) gambleDismissed = false;
+  // 在座玩家主动「回棋盘筹钱」→ 弹窗不顶回来，改由右下角浮标回桌
+  if (gambleAway) { renderBackTableFab(); return; }
+  if (gambleDismissed) { renderBackTableFab(); return; }
   if (!gambleOpen || $('#modal').classList.contains('hidden')) {
     openModalLive(() => gambleHtml(), {
       cls: 'gamble',
@@ -2228,6 +2297,7 @@ function maybeGamble() {
     gambleOpen = true;
   }
   startBjTicker();
+  renderBackTableFab();
 }
 
 /* =========================================================

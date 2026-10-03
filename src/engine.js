@@ -113,6 +113,7 @@ const GAMBLE_BLACKJACK_PAY = 1.5;     // 黑杰克派彩倍数（3:2）
 const GAMBLE_BET_MS = 30000;          // 下注阶段：等人入座 / 押注
 const GAMBLE_PLAY_MS = 25000;         // 要牌阶段：有人操作就往后刷新
 const GAMBLE_RESULT_MS = 20000;       // 结算阶段：看完结果再来一把 / 散场
+const GAMBLE_RAISE_MS = 60000;        // 暂离筹钱窗口：回棋盘抵押 / 挂牌 / 贷款时给足时间
 
 const AVATARS = ['🐼', '🦊', '🐯', '🐰', '🐨', '🐵', '🦁', '🐸'];
 // 玩家色盘：刻意避开红/绿色系 —— 绿色专供普通房屋(#4ade80)、红色专供旅馆(#f87171)，
@@ -1431,7 +1432,7 @@ class Room {
       dealer: [],                     // 庄家手牌（dealerHidden 时只显示第一张）
       dealerHidden: true,
       // 座位：stake=null 表示还没押注；stood/bust 决定这一手还能不能操作
-      seats: [{ playerId: p.id, stake: null, hand: [], stood: false, bust: false, result: null, profit: 0 }],
+      seats: [{ playerId: p.id, stake: null, hand: [], stood: false, bust: false, result: null, profit: 0, away: false }],
       deadline: 0, ms: 0,             // 牌桌倒计时（与回合倒计时同一套机制）
     };
     this.suspendTurnTimer();
@@ -1461,10 +1462,42 @@ class Room {
     if (!this.isManual(p)) return this.io.to(this.id).emit('toast', '机器人不玩 21 点');
     if (g.phase !== 'bet') return this.io.to(this.id).emit('toast', '已经发牌了，等下一把');
     if (this.gambleSeat(playerId)) return;
-    g.seats.push({ playerId, stake: null, hand: [], stood: false, bust: false, result: null, profit: 0 });
+    g.seats.push({ playerId, stake: null, hand: [], stood: false, bust: false, result: null, profit: 0, away: false });
     this.log(`🎡 ${p.name} 入座了牌桌`, 'action');
     this.refreshGambleTimer(GAMBLE_BET_MS);
     this.sendState();
+  }
+
+  /**
+   * 暂离牌桌去筹钱（回棋盘抵押 / 拆房 / 挂牌 / 贷款）。
+   * 他这一轮的倒计时放宽到 GAMBLE_RAISE_MS —— 不做这一步，人还在抵押就被自动开牌了。
+   * 座位保留，随时能回来继续押。
+   */
+  gambleAway(playerId, away) {
+    const g = this.pending;
+    const seat = this.gambleSeat(playerId);
+    if (!g || g.type !== 'gamble' || !seat || this.phase !== 'playing') return;
+    const p = this.getPlayer(playerId);
+    const want = away === undefined ? true : !!away;
+    if (seat.away === want) return;
+    seat.away = want;
+    if (want) {
+      if (g.phase === 'bet') this.refreshGambleTimer(GAMBLE_RAISE_MS);
+      this.log(`💰 ${p ? p.name : '玩家'} 回棋盘筹钱（座位留着，回来接着押）`, 'info');
+    } else if (g.phase === 'bet') {
+      // 回来 → 回到常规下注窗口；已经押了就按「其他人还有多久」算
+      this.refreshGambleTimer(GAMBLE_BET_MS);
+    }
+    this.sendState();
+  }
+
+  /** 坐在牌桌上的人动了资产（抵押 / 赎回 / 拆房 / 挂牌 / 贷款）→ 给他续上筹钱窗口 */
+  touchGambleForRaise(playerId) {
+    const g = this.pending;
+    if (!g || g.type !== 'gamble' || this.phase !== 'playing') return;
+    if (g.phase !== 'bet') return;                   // 只有下注阶段才可能是在筹赌本
+    if (!this.gambleSeat(playerId)) return;
+    this.refreshGambleTimer(GAMBLE_RAISE_MS);
   }
 
   /**
@@ -2514,6 +2547,7 @@ class Room {
     this.fx({ type: 'money', playerId: p.id, amount: refund });
     this.log(`🔨 ${p.name} 拆除「${tile.name}」一级建筑，回收 ¥${refund}`, 'info');
     this.notifyDeed('demolish', p, idx, { amount: refund, levelFrom: before, levelTo: before - 1 });
+    this.touchGambleForRaise(p.id);
     this.sendState();
   }
 
@@ -2549,6 +2583,7 @@ class Room {
     this.fx({ type: 'money', playerId: p.id, amount: value });
     this.log(`🏦 ${p.name} 抵押「${tile.name}」获得 ¥${value}`, 'info');
     this.notifyDeed('mortgage', p, idx, { amount: value });
+    this.touchGambleForRaise(p.id);
     this.sendState();
   }
 
@@ -2567,6 +2602,7 @@ class Room {
     this.fx({ type: 'money', playerId: p.id, amount: -cost });
     this.log(`🏦 ${p.name} 赎回「${tile.name}」，支付 ¥${cost}`, 'info');
     this.notifyDeed('redeem', p, idx, { amount: cost });
+    this.touchGambleForRaise(p.id);
     this.sendState();
   }
 
@@ -2608,6 +2644,7 @@ class Room {
       terms: BANK_TERMS,
       due: Math.ceil(want * Math.pow(BANK_RATE, BANK_TERMS))
     });
+    this.touchGambleForRaise(p.id);
     this.sendState();
   }
 
@@ -2741,6 +2778,7 @@ class Room {
       base: tile.price,
       again,
     });
+    this.touchGambleForRaise(p.id);
     this.sendState();
     this.scheduleBotBuy(idx);
   }

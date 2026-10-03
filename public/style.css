@@ -1275,6 +1275,37 @@ input { font-family: inherit; }
   text-align: center; padding: 0 4px;
 }
 .bj-quick b { color: var(--gold); }
+/* 回棋盘筹钱中的座位：压暗一点，别让人以为他还没押注 */
+.bj-seat.away { opacity: .62; border-style: dashed; }
+
+/* =========================================================
+   🎡 回牌桌浮标（在 21 点牌桌期间回棋盘筹钱时出现）
+   ========================================================= */
+.fab-table {
+  position: fixed; right: 14px; bottom: calc(78px + env(safe-area-inset-bottom, 0px));
+  z-index: 45;                       /* 低于 .modal(60)：筹钱面板打开时让位给面板 */
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 9px 14px; border-radius: 999px; cursor: pointer;
+  font: inherit; font-size: 13px; font-weight: 800; letter-spacing: .3px;
+  color: #2a1e04;
+  background: linear-gradient(180deg, #ffd76a, #f0b429);
+  border: 1px solid rgba(0,0,0,.35);
+  box-shadow: 0 8px 20px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.5);
+  animation: fabFloat 1.9s ease-in-out infinite;
+}
+.fab-table.hidden { display: none; }
+.fab-table b { font-variant-numeric: tabular-nums; opacity: .9; }
+.fab-table.low {
+  background: linear-gradient(180deg, #ff9d7a, #ef5f42);
+  animation-duration: .85s;
+}
+@keyframes fabFloat {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-3px); }
+}
+@media (max-width: 720px) {
+  .fab-table { right: 10px; bottom: calc(66px + env(safe-area-inset-bottom, 0px)); padding: 10px 15px; font-size: 13.5px; }
+}
 
 /* =========================================================
    🎛 GM 调试台

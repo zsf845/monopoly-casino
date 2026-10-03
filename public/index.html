@@ -192,6 +192,10 @@
     </aside>
   </div>
 
+  <!-- 🎡 回牌桌浮标：在 21 点牌桌期间「回棋盘筹钱」时留在屏幕右下角，
+       点一下回桌接着押。牌桌弹窗开着 / 牌桌散了会自动隐藏。 -->
+  <button id="btnBackTable" class="fab-table hidden" title="回到 21 点牌桌">🎡 回牌桌 <b id="backTableT">--</b></button>
+
   <!-- 抽屉遮罩：#game 是 position:fixed，自成层叠上下文；
        遮罩必须留在 #game 内部，才能与 #sidePanel 比 z-index。
        若放到 body 下，它的 z-index 会盖住整个 #game —— 抽屉既发暗发糊，又点不动。 -->
