@@ -556,6 +556,17 @@ class Room {
     return !!p && !p.isBot && !p.auto && p.connected && !p.bankrupt && !p.left;
   }
 
+  /** 不能玩 21 点的原因（GM 台提示 / 战报用）。isManual(p) 为真时返回 null。 */
+  whyNotPlayable(p) {
+    if (!p) return '玩家不存在';
+    if (p.left) return '已退出房间';
+    if (p.bankrupt) return '已破产';
+    if (p.isBot) return '是机器人（机器人不玩 21 点）';
+    if (p.auto) return '开着托管';
+    if (!p.connected) return '已掉线';
+    return null;
+  }
+
   /** 给真人挂上回合倒计时；机器人 / 托管 / 掉线玩家不挂（他们会自己收尾） */
   armTurnTimer() {
     if (this.turnTimer) { clearTimeout(this.turnTimer); this.turnTimer = null; }
@@ -1419,7 +1430,7 @@ class Room {
   openGamble(p) {
     // 人机 / 托管中 / 掉线玩家：直接跳过（已拍板——机器人不玩 21 点）
     if (!this.isManual(p)) {
-      this.log(`${p.name} 路过游乐场，没有开桌`, 'info');
+      this.log(`${p.name} 路过游乐场，没有开桌（${this.whyNotPlayable(p) || '不可操作'}）`, 'info');
       return;
     }
     this.pending = {
@@ -1892,7 +1903,15 @@ class Room {
     const p = cur;
     if (!p || !who) return;
     if (this.pending) return this.io.to(this.id).emit('toast', '先把当前待办处理完');
-    if (this.busy) return;
+    if (this.busy) return this.io.to(this.id).emit('toast', '正在结算，稍等一下再开桌');
+    // 21 点牌桌只对「真人在线可操作」的玩家开（机器人 / 托管 / 掉线一律不玩）。
+    // 守卫必须放在挪棋子之前 —— 否则会出现「棋子已经过去、桌子没开、界面还一点提示都没有」。
+    if (!this.isManual(p)) {
+      return this.io.to(this.id).emit(
+        'toast',
+        `21 点牌桌开不了：「${p.name}」${this.whyNotPlayable(p) || '不可操作'}（GM 开桌只作用于当前回合玩家）`
+      );
+    }
     p.pos = 20;
     if (!this.dice[0]) this.dice = [1, 1];
     this.log(`🎛 ${who.name} 给 ${p.name} 直接在游乐场开了张 21 点牌桌`, 'action');
