@@ -2616,10 +2616,42 @@ function gmVal(id, fallback) {
   return e && e.value !== '' ? e.value : fallback;
 }
 
+/** 🎛 骰子设定的目标：'' = 所有人（下一个掷骰的人）；null = 还没选过（打开面板时默认选当前回合玩家） */
+let gmDiceTarget = null;
+function gmPickDiceTarget(id) { gmDiceTarget = id || ''; refreshLiveModal(); }
+
 function gmHtml() {
-  const g = (S && S.gm) || { dice: null, lock: false, deckCount: 0, deckHead: [] };
+  const g = (S && S.gm) || { dice: null, lock: false, byPlayer: {}, deckCount: 0, deckHead: [] };
+  const byP = g.byPlayer || {};
   const cur = S && S.players && S.players[S.turnIndex];
-  const diceTxt = g.dice ? `${g.dice[0]} + ${g.dice[1]}${g.lock ? '（锁定，每把都这样）' : '（下一把生效）'}` : '随机';
+  const others = S && S.players ? S.players.filter((p) => !p.left) : [];
+  const selId = gmDiceTarget === null ? (cur ? cur.id : '') : gmDiceTarget;
+  const selP = selId ? others.find((p) => p.id === selId) : null;
+  const curOv = selP ? (byP[selP.id] || null) : (g.dice ? { d: g.dice, lock: !!g.lock } : null);
+  const diceTxt = curOv && curOv.d
+    ? `${curOv.d[0]} + ${curOv.d[1]}${curOv.lock ? '（锁定，每把都这样）' : '（下一把生效）'}`
+    : '随机';
+  // 当前所有生效中的覆盖，一眼看清「谁被设了什么」
+  const setParts = [];
+  if (g.dice) setParts.push(`全员 ${g.dice[0]}+${g.dice[1]}${g.lock ? '（锁）' : '（一次）'}`);
+  Object.keys(byP).forEach((pid) => {
+    const o = byP[pid];
+    const pp = others.find((x) => x.id === pid);
+    if (o && o.d) setParts.push(`${pp ? pp.name : pid} ${o.d[0]}+${o.d[1]}${o.lock ? '（锁）' : '（一次）'}`);
+  });
+  const setTxt = setParts.length ? setParts.join(' ｜ ') : '无';
+  const targets = [
+    `<button class="gm-chip${selId === '' ? ' on' : ''}" onclick="gmPickDiceTarget('')">所有人</button>`,
+    ...others.map((p) => {
+      const tags = [];
+      if (cur && p.id === cur.id) tags.push('回合');
+      if (p.isBot) tags.push('机器人');
+      if (p.auto) tags.push('托管');
+      if (p.bankrupt) tags.push('破产');
+      const label = `${p.emoji || ''}${p.name}${tags.length ? '·' + tags.join('/') : ''}`;
+      return `<button class="gm-chip${selId === p.id ? ' on' : ''}" onclick="gmPickDiceTarget('${p.id}')">${esc(label)}</button>`;
+    }),
+  ].join('');
   const deckLeft = g.deckCount ? `剩余 ${g.deckCount} 张：${(g.deckHead || []).join(' ')}` : '随机发牌';
   return `
     <div class="gm-wrap">
@@ -2627,18 +2659,21 @@ function gmHtml() {
         <button class="btn btn-ghost btn-sm gm-back" onclick="closeModal()">← 返回</button>
         <h3 class="gm-title">🎛 GM 调试台</h3>
       </div>
-      <div class="gm-note">操作对象：<b>${esc(cur ? cur.name : '—')}</b>（当前回合玩家）</div>
+      <div class="gm-note">传送 / 开桌对象：<b>${esc(cur ? cur.name : '—')}</b>（当前回合玩家）</div>
 
       <div class="gm-sec">
         <div class="gm-h">① 骰子点数</div>
+        <div class="gm-state">目标：<b>${selP ? esc(selP.name) : '所有人'}</b>${selP ? '' : '（下一个掷骰的人）'}</div>
+        <div class="gm-chips">${targets}</div>
         <div class="gm-row">
-          <input id="gmD1" class="gm-inp" type="number" min="1" max="6" value="${gmVal('gmD1', g.dice ? g.dice[0] : 3)}">
+          <input id="gmD1" class="gm-inp" type="number" min="1" max="6" value="${gmVal('gmD1', curOv && curOv.d ? curOv.d[0] : 3)}">
           <span class="gm-plus">+</span>
-          <input id="gmD2" class="gm-inp" type="number" min="1" max="6" value="${gmVal('gmD2', g.dice ? g.dice[1] : 4)}">
+          <input id="gmD2" class="gm-inp" type="number" min="1" max="6" value="${gmVal('gmD2', curOv && curOv.d ? curOv.d[1] : 4)}">
           <button class="btn btn-blue" onclick="gmSetDice()">设定</button>
         </div>
-        <label class="gm-check"><input id="gmLock" type="checkbox" ${g.lock ? 'checked' : ''}> 锁定（每把都掷这个）</label>
+        <label class="gm-check"><input id="gmLock" type="checkbox" ${curOv && curOv.lock ? 'checked' : ''}> 锁定（该目标每把都掷这个）</label>
         <div class="gm-state">当前：<b>${diceTxt}</b></div>
+        <div class="gm-state">已设：${setTxt}</div>
         <button class="btn btn-ghost btn-sm" onclick="gmClearDice()">恢复随机</button>
       </div>
 
@@ -2681,13 +2716,14 @@ function gmHtml() {
     </div>`;
 }
 
+function gmDiceTargetId() { return gmDiceTarget === null ? '' : gmDiceTarget; }
 function gmSetDice() {
   const d1 = Number(document.getElementById('gmD1').value);
   const d2 = Number(document.getElementById('gmD2').value);
   const lock = !!(document.getElementById('gmLock') && document.getElementById('gmLock').checked);
-  socket.emit('gm:dice', { d1, d2, lock });
+  socket.emit('gm:dice', { d1, d2, lock, targetId: gmDiceTargetId() });
 }
-function gmClearDice() { socket.emit('gm:dice', { d1: null, d2: null }); }
+function gmClearDice() { socket.emit('gm:dice', { d1: null, d2: null, targetId: gmDiceTargetId() }); }
 function gmTp() { socket.emit('gm:tp', Number(document.getElementById('gmIdx').value)); }
 function gmTpTo(i) { socket.emit('gm:tp', i); }
 function gmTable() { socket.emit('gm:table'); }
@@ -2698,6 +2734,10 @@ function gmDeckPreset(v) { const e = document.getElementById('gmDeck'); if (e) e
 function openGM() {
   if (!window.MP_GM) return;                                  // 🎛 未开启（需 ?gm=1）：调试台完全不可用
   if (!S || S.phase !== 'playing') { toast('开局之后才能用 GM 调试台'); return; }
+  if (gmDiceTarget === null) {                                // 第一次打开：默认选中当前回合玩家
+    const cur = S.players && S.players[S.turnIndex];
+    gmDiceTarget = cur ? cur.id : '';
+  }
   openModalLive(() => gmHtml(), { cls: 'gm' });
 }
 

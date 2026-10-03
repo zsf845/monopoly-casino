@@ -1425,6 +1425,11 @@ input { font-family: inherit; }
   color: #ddd6fe; background: rgba(124,58,237,.22); border: 1px solid rgba(167,139,250,.35);
 }
 .gm-chip:active { transform: scale(.96); }
+/* 选中的目标：实心紫 + 高对比，和其他可选芯片拉开区别 */
+.gm-chip.on {
+  color: #fff; background: linear-gradient(180deg, #7c3aed, #5b21b6);
+  border-color: #a78bfa; box-shadow: 0 0 0 1px rgba(167,139,250,.45) inset;
+}
 .btn-sm { padding: 8px 12px; font-size: 12.5px; }
 
 /* 🎛 GM 调试台默认不出现：只有地址栏带 ?gm=1（或本地记住过）才显示入口。

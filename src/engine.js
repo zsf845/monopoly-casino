@@ -189,9 +189,10 @@ class Room {
     this.deck = [];             // 游乐场 21 点的当前牌堆（不入 serialize，避免向客户端泄露剩余牌）
     this.deckTop = 0;           // 牌堆已抽到第几张
     this.gambleTimer = null;    // 游乐场牌桌倒计时（独立于回合倒计时，牌桌期间回合倒计时挂起）
-    // 🎛 GM 调试台：dice = 指定点数 [d1,d2]（null = 随机）；lock = 是否每次都用它；
+    // 🎛 GM 调试台：dice = 全员指定点数 [d1,d2]（null = 随机）；lock = 是否每次都用它；
+    // byPlayer = 按玩家指定 { [pid]: { d:[d1,d2], lock } }，对该玩家优先于全员设置；
     // deck = 指定的 21 点发牌序列 [{s,r}...]，发一张少一张（用完恢复随机）
-    this.gm = { dice: null, lock: false, deck: null };
+    this.gm = { dice: null, lock: false, byPlayer: {}, deck: null };
     this.createdAt = Date.now();
   }
 
@@ -271,6 +272,7 @@ class Room {
       gm: {
         dice: this.gm.dice,
         lock: !!this.gm.lock,
+        byPlayer: this.gm.byPlayer,               // { [pid]: { d:[d1,d2], lock } } —— GM 面板显示各玩家覆盖
         deckCount: (this.gm.deck || []).length,   // 只给数量，不泄露牌面顺序之外的信息
         deckHead: (this.gm.deck || []).slice(0, 6).map((c) => `${c.s}${c.r}`),
       },
@@ -1048,19 +1050,25 @@ class Room {
   /* ---------------- 掷骰 ---------------- */
 
   /**
-   * 取一对骰子点数。🎛 GM 台设过点数就用它：
+   * 取一对骰子点数。🎛 GM 台设过点数就用它，优先级：
+   *   1. 针对该玩家的指定（gm.byPlayer[p.id]）
+   *   2. 全员指定（gm.dice，任何人掷都吃）
    * - lock=true  → 每次都掷这个（方便反复测同一落点）
    * - lock=false → 只生效一次，用完清空回到随机
    */
-  rollPair() {
+  rollPair(p) {
     const g = this.gm;
+    const one = (v) => Math.min(6, Math.max(1, Math.round(v) || 1));
+    const own = p && g.byPlayer && g.byPlayer[p.id];
+    if (own && own.d) {
+      const [a, b] = own.d;
+      if (!own.lock) delete g.byPlayer[p.id];
+      return [one(a), one(b)];
+    }
     if (g.dice) {
       const [a, b] = g.dice;
       if (!g.lock) g.dice = null;
-      return [
-        Math.min(6, Math.max(1, Math.round(a) || 1)),
-        Math.min(6, Math.max(1, Math.round(b) || 1)),
-      ];
+      return [one(a), one(b)];
     }
     return [rnd(6), rnd(6)];
   }
@@ -1082,7 +1090,7 @@ class Room {
     const p = this.getPlayer(playerId);
     if (!p || p.id !== this.currentPlayer()?.id || !p.jail) return;
     this.busy = true;
-    const [d1, d2] = this.rollPair();
+    const [d1, d2] = this.rollPair(p);
     this.dice = [d1, d2];
     this.pending = null;
     this.fx({ type: 'dice', values: [d1, d2], playerId: p.id });
@@ -1124,7 +1132,7 @@ class Room {
   async doRoll(p, isJail) {
     this.busy = true;
     this.canRollAgain = false;
-    const [d1, d2] = this.rollPair();
+    const [d1, d2] = this.rollPair(p);
     this.dice = [d1, d2];
     this.fx({ type: 'dice', values: [d1, d2], playerId: p.id });
     this.log(`🎲 ${p.name} 掷出 ${d1} + ${d2} = ${d1 + d2}`, 'dice');
@@ -2063,21 +2071,34 @@ class Room {
      任何房间内玩家都能操作 —— 这是测试版，故意不做权限校验。
      ========================================================= */
 
-  /** 设置 / 清除固定点数：d1、d2 为 null 即恢复随机 */
-  gmSetDice(playerId, { d1, d2, lock } = {}) {
+  /** 设置 / 清除固定点数：d1、d2 为 null 即恢复随机。
+   *  targetId 省略 / 空 → 作用于「所有人」（全局，下一个掷骰的人吃）；
+   *  传 targetId → 只作用于该玩家（他掷骰 / 监狱掷骰都吃）。 */
+  gmSetDice(playerId, { d1, d2, lock, targetId } = {}) {
     const p = this.getPlayer(playerId);
     if (!p) return;
+    const target = targetId ? this.getPlayer(targetId) : null;
     if (d1 == null || d2 == null) {
-      this.gm.dice = null;
-      this.gm.lock = false;
-      this.log(`🎛 ${p.name} 取消了固定点数，骰子恢复随机`, 'info');
+      if (target) {
+        delete this.gm.byPlayer[target.id];
+        this.log(`🎛 ${p.name} 恢复了 ${target.name} 的骰子（随机）`, 'info');
+      } else {
+        this.gm.dice = null;
+        this.gm.lock = false;
+        this.log(`🎛 ${p.name} 取消了全员固定点数，骰子恢复随机`, 'info');
+      }
     } else {
       const a = Math.min(6, Math.max(1, Math.round(Number(d1)) || 1));
       const b = Math.min(6, Math.max(1, Math.round(Number(d2)) || 1));
-      this.gm.dice = [a, b];
-      this.gm.lock = !!lock;
+      if (target) {
+        this.gm.byPlayer[target.id] = { d: [a, b], lock: !!lock };
+      } else {
+        this.gm.dice = [a, b];
+        this.gm.lock = !!lock;
+      }
+      const who = target ? target.name : '所有人';
       this.log(
-        `🎛 ${p.name} 把骰子设为 ${a} + ${b}${this.gm.lock ? '（锁定，每把都这样）' : '（只生效一次）'}`,
+        `🎛 ${p.name} 把 ${who} 的骰子设为 ${a} + ${b}${lock ? '（锁定，每把都这样）' : '（只生效一次）'}`,
         'action'
       );
     }
