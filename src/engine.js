@@ -124,8 +124,11 @@ const GAMBLE_DEALER_STOP = 17;        // 庄家：17 点（含）停牌，以下
 const GAMBLE_BLACKJACK_BONUS = 0.5;   // 黑杰克额外奖励 = 自己注额 × 该系数（银行付）
 const GAMBLE_JACKPOT_WINS = 2;        // 领奖池大奖：本次踩中的牌桌里要赢几把
 // 牌桌自己的倒计时（与回合倒计时同一套机制：绝对 deadline + 到点兜底）
-const GAMBLE_BET_MS = 90000;          // 下注阶段：统一 90 秒 —— 回棋盘筹钱共用这一条倒计时，不再另设窗口
-const GAMBLE_PLAY_MS = 25000;         // 要牌阶段：有人操作就往后刷新
+// ⚠️ 牌桌上**没有「延时」按钮**（回合倒计时才有），所以下注阶段必须是**一条线**：
+//    开桌 / 下一把各挂一次，此后改注、回棋盘筹钱一律不往后刷 —— 否则显示会跳回满格，
+//    玩家只会以为倒计时坏了（前端是照 deadline 画的，服务端不推，显示就不会动）。
+const GAMBLE_BET_MS = 90000;          // 下注阶段：统一 90 秒，90 秒内随便改注 / 筹钱
+const GAMBLE_PLAY_MS = 25000;         // 要牌阶段：有人操作就往后刷新（25 秒活跃制）
 const GAMBLE_RESULT_MS = 20000;       // 结算阶段：看完结果再来一把 / 散场
 
 /* 互动：丢番茄（纯消费 —— 钱进银行，谁都不收，只为好玩） */
@@ -689,7 +692,12 @@ class Room {
     this.armTurnTimeout();
   }
 
-  /** 牌桌倒计时：有人操作就往后刷（活跃就续命，站着不动才会计到点） */
+  /**
+   * 牌桌倒计时：重挂一条**新的**绝对 deadline（等于往后刷）。
+   * 只在「一段新阶段开始」时调用：开桌 / 下一把开注 / 发牌进要牌阶段 / 结算。
+   * 下注阶段内的一切操作（改注 / 跟注 / 入座 / 回棋盘筹钱）都不碰它 ——
+   * 那一段从开注起就是一条线跑完；要牌阶段仍按「有人操作就续命 25 秒」的活跃制走。
+   */
   refreshGambleTimer(ms) {
     const g = this.pending;
     if (!g || g.type !== 'gamble') return;
@@ -1575,7 +1583,11 @@ class Room {
 
   cardsLabel(cards) { return (cards || []).map((c) => `${c.s}${c.r}`).join(' '); }
 
-  /** 入座：只有下注阶段能进（发了牌再插人，信息与决策都不公平） */
+  /**
+   * 入座：只有下注阶段能进（发了牌再插人，信息与决策都不公平）。
+   * ⚠️ 入座**不动倒计时** —— 下注阶段是一条线，后坐下的人只拿剩下的时间；
+   *    想从头慢慢押，就等下一把（`gambleNext` 会重新挂一条 90 秒）。
+   */
   gambleJoin(playerId) {
     this.releaseAutoIfCurrent(playerId);
     if (this.phase !== 'playing' || this.busy) return;
@@ -1587,14 +1599,14 @@ class Room {
     if (this.gambleSeat(playerId)) return;
     g.seats.push({ playerId, stake: null, hand: [], stood: false, bust: false, result: null, profit: 0, away: false, sitOut: false });
     this.log(`🎡 ${p.name} 入座了牌桌`, 'action');
-    this.refreshGambleTimer(GAMBLE_BET_MS);
     this.sendState();
   }
 
   /**
    * 暂离牌桌去筹钱（回棋盘抵押 / 拆房 / 挂牌 / 贷款）。
-   * 倒计时统一：暂离 / 回桌都不动计时 —— 浮标上显示的就是当前下注倒计时，显示即真实。
-   * 座位保留，随时能回来继续押；筹钱动作本身仍会续命（touchGambleForRaise）。
+   * 倒计时统一：暂离 / 回桌 / **筹钱动作本身** 全都不动计时 —— 浮标上显示的就是当前下注倒计时，
+   * 「显示即真实」：下注阶段从开注那一刻起一条线跑完，中途改注、抵押、拆房都不会把它续回去。
+   * 座位保留，随时能回来继续押。
    */
   gambleAway(playerId, away) {
     const g = this.pending;
@@ -1608,14 +1620,11 @@ class Room {
     this.sendState();
   }
 
-  /** 坐在牌桌上的人动了资产（抵押 / 赎回 / 拆房 / 挂牌 / 贷款）→ 给他续上同一条下注倒计时 */
-  touchGambleForRaise(playerId) {
-    const g = this.pending;
-    if (!g || g.type !== 'gamble' || this.phase !== 'playing') return;
-    if (g.phase !== 'bet') return;                   // 只有下注阶段才可能是在筹赌本
-    if (!this.gambleSeat(playerId)) return;
-    this.refreshGambleTimer(GAMBLE_BET_MS);
-  }
+  /*
+   * 曾经有个 touchGambleForRaise(playerId)：坐在牌桌上的人一动资产（抵押 / 赎回 / 拆房 / 挂牌 / 贷款）
+   * 就把下注倒计时续满 90 秒。已删除 —— 牌桌没有「延时」按钮，续命只会让倒计时显示跳回满格，
+   * 玩家以为是 bug。现在下注阶段就是一条线，筹钱动作照常 sendState()（显示 100% 跟着同一条 deadline 走）。
+   */
 
   /**
    * 下注：0 ~ 当前现金，随时可改（开牌那一刻才真正扣钱）。
@@ -1661,7 +1670,6 @@ class Room {
       this.io.to(this.id).emit('toast', `${p.name} 把本桌注额抬到 ¥${bet}，请其他人跟注`);
     }
     seat.sitOut = false;
-    this.refreshGambleTimer(GAMBLE_BET_MS);
     this.sendState();
   }
 
@@ -2859,7 +2867,6 @@ class Room {
     this.fx({ type: 'money', playerId: p.id, amount: refund });
     this.log(`🔨 ${p.name} 拆除「${tile.name}」一级建筑，回收 ¥${refund}`, 'info');
     this.notifyDeed('demolish', p, idx, { amount: refund, levelFrom: before, levelTo: before - 1 });
-    this.touchGambleForRaise(p.id);
     this.sendState();
   }
 
@@ -2896,7 +2903,6 @@ class Room {
     this.fx({ type: 'money', playerId: p.id, amount: value });
     this.log(`🏦 ${p.name} 抵押「${tile.name}」获得 ¥${value}`, 'info');
     this.notifyDeed('mortgage', p, idx, { amount: value });
-    this.touchGambleForRaise(p.id);
     this.sendState();
   }
 
@@ -2915,7 +2921,6 @@ class Room {
     this.fx({ type: 'money', playerId: p.id, amount: -cost });
     this.log(`🏦 ${p.name} 赎回「${tile.name}」，支付 ¥${cost}`, 'info');
     this.notifyDeed('redeem', p, idx, { amount: cost });
-    this.touchGambleForRaise(p.id);
     this.sendState();
   }
 
@@ -2957,7 +2962,6 @@ class Room {
       terms: BANK_TERMS,
       due: Math.ceil(want * Math.pow(BANK_RATE, BANK_TERMS))
     });
-    this.touchGambleForRaise(p.id);
     this.sendState();
   }
 
@@ -3091,7 +3095,6 @@ class Room {
       base: tile.price,
       again,
     });
-    this.touchGambleForRaise(p.id);
     this.sendState();
     this.scheduleBotBuy(idx);
   }
