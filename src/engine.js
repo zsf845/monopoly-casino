@@ -110,10 +110,9 @@ const GAMBLE_BET_CAP_RATIO = 1;       // 单注上限 = 现金 × 该系数（1 
 const GAMBLE_MAX_ROUNDS = 3;          // 单次落点最多玩几把
 const GAMBLE_BLACKJACK_PAY = 1.5;     // 黑杰克派彩倍数（3:2）
 // 牌桌自己的倒计时（与回合倒计时同一套机制：绝对 deadline + 到点兜底）
-const GAMBLE_BET_MS = 30000;          // 下注阶段：等人入座 / 押注
+const GAMBLE_BET_MS = 90000;          // 下注阶段：统一 90 秒 —— 回棋盘筹钱共用这一条倒计时，不再另设窗口
 const GAMBLE_PLAY_MS = 25000;         // 要牌阶段：有人操作就往后刷新
 const GAMBLE_RESULT_MS = 20000;       // 结算阶段：看完结果再来一把 / 散场
-const GAMBLE_RAISE_MS = 60000;        // 暂离筹钱窗口：回棋盘抵押 / 挂牌 / 贷款时给足时间
 
 const AVATARS = ['🐼', '🦊', '🐯', '🐰', '🐨', '🐵', '🦁', '🐸'];
 // 玩家色盘：刻意避开红/绿色系 —— 绿色专供普通房屋(#4ade80)、红色专供旅馆(#f87171)，
@@ -1482,8 +1481,8 @@ class Room {
 
   /**
    * 暂离牌桌去筹钱（回棋盘抵押 / 拆房 / 挂牌 / 贷款）。
-   * 他这一轮的倒计时放宽到 GAMBLE_RAISE_MS —— 不做这一步，人还在抵押就被自动开牌了。
-   * 座位保留，随时能回来继续押。
+   * 倒计时统一：暂离 / 回桌都不动计时 —— 浮标上显示的就是当前下注倒计时，显示即真实。
+   * 座位保留，随时能回来继续押；筹钱动作本身仍会续命（touchGambleForRaise）。
    */
   gambleAway(playerId, away) {
     const g = this.pending;
@@ -1493,23 +1492,17 @@ class Room {
     const want = away === undefined ? true : !!away;
     if (seat.away === want) return;
     seat.away = want;
-    if (want) {
-      if (g.phase === 'bet') this.refreshGambleTimer(GAMBLE_RAISE_MS);
-      this.log(`💰 ${p ? p.name : '玩家'} 回棋盘筹钱（座位留着，回来接着押）`, 'info');
-    } else if (g.phase === 'bet') {
-      // 回来 → 回到常规下注窗口；已经押了就按「其他人还有多久」算
-      this.refreshGambleTimer(GAMBLE_BET_MS);
-    }
+    this.log(`💰 ${p ? p.name : '玩家'} ${want ? '回棋盘筹钱（座位留着，回来接着押）' : '回到了牌桌'}`, 'info');
     this.sendState();
   }
 
-  /** 坐在牌桌上的人动了资产（抵押 / 赎回 / 拆房 / 挂牌 / 贷款）→ 给他续上筹钱窗口 */
+  /** 坐在牌桌上的人动了资产（抵押 / 赎回 / 拆房 / 挂牌 / 贷款）→ 给他续上同一条下注倒计时 */
   touchGambleForRaise(playerId) {
     const g = this.pending;
     if (!g || g.type !== 'gamble' || this.phase !== 'playing') return;
     if (g.phase !== 'bet') return;                   // 只有下注阶段才可能是在筹赌本
     if (!this.gambleSeat(playerId)) return;
-    this.refreshGambleTimer(GAMBLE_RAISE_MS);
+    this.refreshGambleTimer(GAMBLE_BET_MS);
   }
 
   /**

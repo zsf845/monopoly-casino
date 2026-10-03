@@ -2067,7 +2067,7 @@ function startBjTicker() {
   stopBjTicker();
   const g = S && S.pending;
   if (!g || g.type !== 'gamble' || !g.deadline) return;
-  const total = g.ms || 30000;
+  const total = g.ms || 90000;
   const tick = () => {
     const fill = document.getElementById('bjTimerFill');
     const txt = document.getElementById('bjTimerText');
@@ -2237,7 +2237,8 @@ function bjClose() { gambleDismissed = true; gambleOpen = false; stopBjTicker();
 
 /**
  * 「回棋盘筹钱」：把 21 点弹窗收起来，回主界面去抵押 / 拆房 / 挂牌 / 贷款。
- * 座位留着、牌桌倒计时放宽（服务端 gambleAway），筹完点右下角「🎡 回牌桌」回来接着押。
+ * 倒计时统一：不另开窗口，浮标上显示的就是当前下注倒计时（90 秒）；
+ * 筹钱动作（抵押 / 拆房 / 挂牌 / 贷款）会服务端续满同一条倒计时。
  * 这不是「离席」——离席是把座位让出去，这一步是临时走开。
  */
 function bjAway() {
