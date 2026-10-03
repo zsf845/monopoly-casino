@@ -727,7 +727,9 @@ class Room {
       const mine = others.filter((i) => this.board[i].owner === p.id).length;
       const theirs = others.filter((i) => this.board[i].owner && this.board[i].owner !== p.id).length;
       if (mine === others.length) return true;
-      if (mine === others.length - 1 && theirs === 0) return true;
+      // 「还差一块」必须**先有一块**才算数 —— 否则双地块组（老城 桂林 / 丽江）在自己一块都没有时
+      // 也会满足 mine === others.length - 1（0 === 0），变成 100% 必买。
+      if (mine > 0 && mine === others.length - 1 && theirs === 0) return true;
       // B. 别人快凑齐了 → 抢下来卡他
       if (theirs === others.length) return p.money >= price + 120;
     }
