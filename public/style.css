@@ -955,11 +955,14 @@ input { font-family: inherit; }
   80% { transform: translateX(-2px); }
 }
 @keyframes pcardFlash { 0% { opacity: 1; } 100% { opacity: 0; } }
+/* 淡番茄色：别用大红块，深色面板上太扎眼 */
 .btn-tomato {
-  background: linear-gradient(180deg, #f4564a, #d92f22); border-color: #b32418; color: #fff;
+  background: linear-gradient(180deg, #ffe4dc, #ffd0c4);
+  border-color: rgba(255, 152, 132, .5);
+  color: #8d2b1b;
 }
-.btn-tomato:hover:not(:disabled) { filter: brightness(1.08); }
-.btn-tomato:disabled { filter: grayscale(.6); opacity: .55; cursor: not-allowed; }
+.btn-tomato:hover:not(:disabled) { filter: brightness(1.04); }
+.btn-tomato:disabled { filter: grayscale(.4); opacity: .6; cursor: not-allowed; }
 /* 面板右上角的番茄按钮组（🍅 ¥10 / 🍅×10 ¥100）：窄而高，不挤走玩家名 */
 .pi-tomato {
   margin-left: auto; align-self: flex-start; flex: 0 0 auto;

@@ -236,6 +236,8 @@ class Room {
         auto: !!p.auto,
         isHost: p.id === this.hostId,
         netWorth: this.netWorth(p),
+        // 🍅 丢番茄的冷却：距离下次能丢还有多少毫秒（0 = 现在就能丢），前端拿它画按钮上的倒计时
+        tomatoCd: Math.max(0, (p.tomatoReadyAt || 0) - Date.now()),
         // 贷款：欠款额 / 已计息次数 / 是否到期 / 现在还能再借多少（0 = 借不了）
         loan: p.loan ? { principal: p.loan.principal, amount: p.loan.amount, terms: p.loan.terms } : null,
         loanLimit: this.borrowLimit(p)
