@@ -266,6 +266,7 @@ $('#btnHelp').onclick = showRules;
 $('#btnMarket').onclick = () => openMarket();
 $('#btnBank').onclick = () => openBank();
 $('#btnAuto').onclick = () => toggleAuto();
+if ($('#btnGM')) $('#btnGM').onclick = () => openGM();
 
 /* ---- 大厅内的玩家列表 ---- */
 function renderLobby() {
@@ -1403,6 +1404,7 @@ function refreshLiveModal() {
   if ($('#modal').classList.contains('hidden')) { liveModal = null; return; }
   const active = document.activeElement;
   if (active && active.id === 'bjAmount') { if (gambleOpen) startBjTicker(); return; }  // 正在输注额，别把数字吞掉
+  if (active && String(active.id || '').indexOf('gm') === 0) return;                     // 🎛 GM 台正在填东西，别打断
   $('#modalCard').innerHTML = liveModal.render();
   if (gambleOpen) startBjTicker();   // 重绘换掉了计时条元素，要重新挂上
 }
@@ -2226,6 +2228,96 @@ function maybeGamble() {
     gambleOpen = true;
   }
   startBjTicker();
+}
+
+/* =========================================================
+   🎛 GM 调试台（GM 版专用）
+   骰子点数 / 传送落点 / 21 点牌序。房间内任何人都能操作，
+   传送与开桌一律作用于「当前回合玩家」。
+   ========================================================= */
+/** 读回当前输入框的值：面板跟着 state 重渲染时，别把玩家正在填的东西冲掉 */
+function gmVal(id, fallback) {
+  const e = document.getElementById(id);
+  return e && e.value !== '' ? e.value : fallback;
+}
+
+function gmHtml() {
+  const g = (S && S.gm) || { dice: null, lock: false, deckCount: 0, deckHead: [] };
+  const cur = S && S.players && S.players[S.turnIndex];
+  const diceTxt = g.dice ? `${g.dice[0]} + ${g.dice[1]}${g.lock ? '（锁定，每把都这样）' : '（下一把生效）'}` : '随机';
+  const deckLeft = g.deckCount ? `剩余 ${g.deckCount} 张：${(g.deckHead || []).join(' ')}` : '随机发牌';
+  return `
+    <div class="gm-wrap">
+      <h3 class="gm-title">🎛 GM 调试台</h3>
+      <div class="gm-note">操作对象：<b>${esc(cur ? cur.name : '—')}</b>（当前回合玩家）</div>
+
+      <div class="gm-sec">
+        <div class="gm-h">① 骰子点数</div>
+        <div class="gm-row">
+          <input id="gmD1" class="gm-inp" type="number" min="1" max="6" value="${gmVal('gmD1', g.dice ? g.dice[0] : 3)}">
+          <span class="gm-plus">+</span>
+          <input id="gmD2" class="gm-inp" type="number" min="1" max="6" value="${gmVal('gmD2', g.dice ? g.dice[1] : 4)}">
+          <button class="btn btn-blue" onclick="gmSetDice()">设定</button>
+        </div>
+        <label class="gm-check"><input id="gmLock" type="checkbox" ${g.lock ? 'checked' : ''}> 锁定（每把都掷这个）</label>
+        <div class="gm-state">当前：<b>${diceTxt}</b></div>
+        <button class="btn btn-ghost btn-sm" onclick="gmClearDice()">恢复随机</button>
+      </div>
+
+      <div class="gm-sec">
+        <div class="gm-h">② 传送落点</div>
+        <div class="gm-row">
+          <input id="gmIdx" class="gm-inp wide" type="number" min="0" max="39" value="${gmVal('gmIdx', 20)}">
+          <button class="btn btn-blue" onclick="gmTp()">传送</button>
+        </div>
+        <div class="gm-chips">
+          <button class="gm-chip" onclick="gmTpTo(20)">🎡 游乐场</button>
+          <button class="gm-chip" onclick="gmTpTo(0)">起点</button>
+          <button class="gm-chip" onclick="gmTpTo(30)">入狱</button>
+          <button class="gm-chip" onclick="gmTpTo(4)">所得税</button>
+          <button class="gm-chip" onclick="gmTpTo(38)">奢侈税</button>
+          <button class="gm-chip" onclick="gmTpTo(2)">机会</button>
+          <button class="gm-chip" onclick="gmTpTo(7)">命运</button>
+        </div>
+        <button class="btn btn-primary btn-sm" onclick="gmTable()">跳过骰子，直接开 21 点牌桌</button>
+      </div>
+
+      <div class="gm-sec">
+        <div class="gm-h">③ 21 点牌序</div>
+        <div class="gm-state">发牌顺序：庄家 2 张 → 各座位 2 张 → 之后按要牌依次发</div>
+        <input id="gmDeck" class="gm-inp wide" placeholder="如 A K 10 5（空格或逗号分隔）" value="${gmVal('gmDeck', '')}">
+        <div class="gm-chips">
+          <button class="gm-chip" onclick="gmDeckPreset('2 3 A K')">玩家黑杰克</button>
+          <button class="gm-chip" onclick="gmDeckPreset('2 3 10 10 5')">玩家爆点</button>
+          <button class="gm-chip" onclick="gmDeckPreset('6 6 10 9 8')">庄家补到爆</button>
+          <button class="gm-chip" onclick="gmDeckPreset('7 7 9 9')">平局 16</button>
+        </div>
+        <div class="gm-row">
+          <button class="btn btn-blue" onclick="gmSetDeck()">应用牌序</button>
+          <button class="btn btn-ghost" onclick="gmClearDeck()">清空</button>
+        </div>
+        <div class="gm-state">${deckLeft}</div>
+      </div>
+    </div>`;
+}
+
+function gmSetDice() {
+  const d1 = Number(document.getElementById('gmD1').value);
+  const d2 = Number(document.getElementById('gmD2').value);
+  const lock = !!(document.getElementById('gmLock') && document.getElementById('gmLock').checked);
+  socket.emit('gm:dice', { d1, d2, lock });
+}
+function gmClearDice() { socket.emit('gm:dice', { d1: null, d2: null }); }
+function gmTp() { socket.emit('gm:tp', Number(document.getElementById('gmIdx').value)); }
+function gmTpTo(i) { socket.emit('gm:tp', i); }
+function gmTable() { socket.emit('gm:table'); }
+function gmSetDeck() { socket.emit('gm:deck', document.getElementById('gmDeck').value); }
+function gmClearDeck() { socket.emit('gm:deck', ''); }
+function gmDeckPreset(v) { const e = document.getElementById('gmDeck'); if (e) e.value = v; }
+
+function openGM() {
+  if (!S || S.phase !== 'playing') { toast('开局之后才能用 GM 调试台'); return; }
+  openModalLive(() => gmHtml(), { cls: 'gm' });
 }
 
 /* ---- 地块详情 ---- */

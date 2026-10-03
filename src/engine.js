@@ -168,6 +168,9 @@ class Room {
     this.deck = [];             // 游乐场 21 点的当前牌堆（不入 serialize，避免向客户端泄露剩余牌）
     this.deckTop = 0;           // 牌堆已抽到第几张
     this.gambleTimer = null;    // 游乐场牌桌倒计时（独立于回合倒计时，牌桌期间回合倒计时挂起）
+    // 🎛 GM 调试台：dice = 指定点数 [d1,d2]（null = 随机）；lock = 是否每次都用它；
+    // deck = 指定的 21 点发牌序列 [{s,r}...]，发一张少一张（用完恢复随机）
+    this.gm = { dice: null, lock: false, deck: null };
     this.createdAt = Date.now();
   }
 
@@ -239,6 +242,12 @@ class Room {
       busy: this.busy,
       difficulty: this.difficulty,
       mode: this.mode,
+      gm: {
+        dice: this.gm.dice,
+        lock: !!this.gm.lock,
+        deckCount: (this.gm.deck || []).length,   // 只给数量，不泄露牌面顺序之外的信息
+        deckHead: (this.gm.deck || []).slice(0, 6).map((c) => `${c.s}${c.r}`),
+      },
       bank: { min: BANK_MIN, rate: BANK_RATE, terms: BANK_TERMS, limitRatio: BANK_LIMIT_RATIO },
       canRollAgain: this.canRollAgain,
       turnDeadline: this.turnDeadline,
@@ -996,6 +1005,24 @@ class Room {
 
   /* ---------------- 掷骰 ---------------- */
 
+  /**
+   * 取一对骰子点数。🎛 GM 台设过点数就用它：
+   * - lock=true  → 每次都掷这个（方便反复测同一落点）
+   * - lock=false → 只生效一次，用完清空回到随机
+   */
+  rollPair() {
+    const g = this.gm;
+    if (g.dice) {
+      const [a, b] = g.dice;
+      if (!g.lock) g.dice = null;
+      return [
+        Math.min(6, Math.max(1, Math.round(a) || 1)),
+        Math.min(6, Math.max(1, Math.round(b) || 1)),
+      ];
+    }
+    return [rnd(6), rnd(6)];
+  }
+
   async rollDice(playerId) {
     this.releaseAuto(playerId);
     if (this.phase !== 'playing' || this.busy) return;
@@ -1013,7 +1040,7 @@ class Room {
     const p = this.getPlayer(playerId);
     if (!p || p.id !== this.currentPlayer()?.id || !p.jail) return;
     this.busy = true;
-    const d1 = rnd(6), d2 = rnd(6);
+    const [d1, d2] = this.rollPair();
     this.dice = [d1, d2];
     this.pending = null;
     this.fx({ type: 'dice', values: [d1, d2], playerId: p.id });
@@ -1055,7 +1082,7 @@ class Room {
   async doRoll(p, isJail) {
     this.busy = true;
     this.canRollAgain = false;
-    const d1 = rnd(6), d2 = rnd(6);
+    const [d1, d2] = this.rollPair();
     this.dice = [d1, d2];
     this.fx({ type: 'dice', values: [d1, d2], playerId: p.id });
     this.log(`🎲 ${p.name} 掷出 ${d1} + ${d2} = ${d1 + d2}`, 'dice');
@@ -1416,6 +1443,8 @@ class Room {
   shuffleDeck() { this.deck = newDeck(); this.deckTop = 0; }
 
   dealCard() {
+    // 🎛 GM 指定了发牌序列就优先发它（发一张少一张），用完自动回到随机牌堆
+    if (this.gm.deck && this.gm.deck.length) return this.gm.deck.shift();
     if (this.deckTop >= this.deck.length) this.shuffleDeck();
     return this.deck[this.deckTop++];
   }
@@ -1731,6 +1760,90 @@ class Room {
     this.finishGamble();
   }
 
+  /* =========================================================
+     🎛 GM 调试台
+     只在 GM 版（本分支）生效：自定义骰子、传送落点、指定 21 点牌序。
+     任何房间内玩家都能操作 —— 这是测试版，故意不做权限校验。
+     ========================================================= */
+
+  /** 设置 / 清除固定点数：d1、d2 为 null 即恢复随机 */
+  gmSetDice(playerId, { d1, d2, lock } = {}) {
+    const p = this.getPlayer(playerId);
+    if (!p) return;
+    if (d1 == null || d2 == null) {
+      this.gm.dice = null;
+      this.gm.lock = false;
+      this.log(`🎛 ${p.name} 取消了固定点数，骰子恢复随机`, 'info');
+    } else {
+      const a = Math.min(6, Math.max(1, Math.round(Number(d1)) || 1));
+      const b = Math.min(6, Math.max(1, Math.round(Number(d2)) || 1));
+      this.gm.dice = [a, b];
+      this.gm.lock = !!lock;
+      this.log(
+        `🎛 ${p.name} 把骰子设为 ${a} + ${b}${this.gm.lock ? '（锁定，每把都这样）' : '（只生效一次）'}`,
+        'action'
+      );
+    }
+    this.sendState();
+  }
+
+  /** 传送：把当前回合玩家直接挪到 idx 格并触发落点结算（不结算途经 GO 的工资）。
+   *  谁点的都行 —— 一律作用于「当前回合玩家」，避免多人联调时互相把棋子挪乱。 */
+  async gmTeleport(playerId, idx) {
+    if (this.phase !== 'playing' || this.busy) return;
+    const cur = this.currentPlayer();
+    const who = this.getPlayer(playerId);
+    const p = cur;
+    if (!p || !who) return;
+    const target = ((Math.round(Number(idx)) || 0) % BOARD.length + BOARD.length) % BOARD.length;
+    this.busy = true;
+    this.pending = null;
+    if (!this.dice[0]) this.dice = [1, 1];   // 让「本回合已掷过骰」成立，之后能正常结束回合
+    p.pos = target;
+    this.fx({ type: 'move', playerId: p.id, to: target });
+    this.log(`🎛 ${who.name} 把 ${p.name} 传送到 ${target} · ${BOARD[target].name}`, 'action');
+    this.sendState();
+    await this.resolveLanding(p, this.dice);
+    this.busy = false;
+    this.sendState();
+    this.finishTurnIfReady(false);
+  }
+
+  /** 直接开一张 21 点牌桌：跳过掷骰，把当前玩家摆到游乐场并开桌 */
+  gmOpenTable(playerId) {
+    if (this.phase !== 'playing') return;
+    const cur = this.currentPlayer();
+    const who = this.getPlayer(playerId);
+    const p = cur;
+    if (!p || !who) return;
+    if (this.pending) return this.io.to(this.id).emit('toast', '先把当前待办处理完');
+    if (this.busy) return;
+    p.pos = 20;
+    if (!this.dice[0]) this.dice = [1, 1];
+    this.log(`🎛 ${who.name} 给 ${p.name} 直接在游乐场开了张 21 点牌桌`, 'action');
+    this.openGamble(p);
+  }
+
+  /** 指定 21 点的发牌序列：'A,K,10' 或 ['A','K','10']；留空 = 恢复随机 */
+  gmSetDeck(playerId, ranks) {
+    const p = this.getPlayer(playerId);
+    if (!p) return;
+    const list = (Array.isArray(ranks) ? ranks : String(ranks || '').split(/[\s,，、]+/))
+      .map((r) => String(r).trim().toUpperCase())
+      .filter(Boolean);
+    if (!list.length) {
+      this.gm.deck = null;
+      this.log(`🎛 ${p.name} 清空了指定牌序，21 点恢复随机发牌`, 'info');
+    } else {
+      const suits = ['♠', '♥', '♦', '♣'];
+      this.gm.deck = list.map((r, i) => ({ r, s: suits[i % 4] }));
+      this.log(
+        `🎛 ${p.name} 把 21 点牌序设为 ${list.join(' ')}（${list.length} 张，发完恢复随机）`,
+        'action'
+      );
+    }
+    this.sendState();
+  }
 
   async applyCard(p, card) {
     switch (card.type) {
