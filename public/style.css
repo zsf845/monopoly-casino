@@ -1134,21 +1134,36 @@ input { font-family: inherit; }
   .brand-dice { font-size: 38px; }
 }
 
-/* 手机竖屏：一排塞不下 7 个入口 —— 干脆明确排成两行
-   第一行「房间 / 第 N 轮」，第二行按钮铺满整行等宽排开（触控目标更大、看得更清） */
-@media (max-width: 700px) {
-  .tb-left { flex: 1 1 auto; }
+/* 手机 / 平板竖屏：左侧「房间 / 第 N 轮」竖排两行，右侧 7 个入口仍保持单行、垂直居中。
+   原来是「按钮铺满第二行、等宽排开」—— 顶栏被顶到 68px，且 390px 下按钮被拉成 48×27 的
+   松散长条（又宽又扁、图标小、间隙大）。改成竖排信息后顶栏回落到 56px，按钮变成 36×36：
+   触控面积持平（1296px²）但形状更适合手指，同时把省下的 12px 还给棋盘。
+   必须限定 orientation: portrait —— 矮横屏要死守单行，见下面的横屏规则。 */
+@media (max-width: 1024px) and (orientation: portrait) {
+  #topbar { flex-wrap: nowrap; align-items: stretch; }
+  .tb-left { flex-direction: column; align-items: flex-start; justify-content: center; gap: 3px; }
+  .tb-right { flex: 0 0 auto; margin-left: auto; align-items: center; gap: 6px; }
+  /* emoji 图标跟着 font-size 缩放；「规则 / 退出」是纯文字按钮，放大后会变宽，单独按回去 */
+  .tb-right .mini-btn {
+    height: 36px; padding: 0 5px; font-size: 14px;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .tb-right #btnHelp, .tb-right #btnQuit { font-size: 11.5px; }
+  .feed-ico { font-size: 14px; }
+}
+
+/* 极窄屏（≤380px）：自然宽度已塞不下 7 个入口 → 退回等宽均分，绝不压到左侧信息 */
+@media (max-width: 380px) and (orientation: portrait) {
   .tb-right {
-    flex: 1 1 100%; margin-left: 0;
+    flex: 1 1 auto; margin-left: 8px; gap: 4px;
     display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr);
   }
-  .tb-right .mini-btn { padding: 7px 0; text-align: center; }
+  .tb-right .mini-btn { padding: 0; }
 }
 
 @media (max-width: 420px) {
   #topbar { min-height: 42px; padding: 4px 8px; }
   .tb-chip { font-size: 10px; padding: 3px 8px; }
-  .tb-right .mini-btn { padding: 6px 0; font-size: 11px; }
   .tile { font-size: 8.4px; }
   #actionBar { min-height: 50px; }
   .ab-msg { font-size: 12px; }
