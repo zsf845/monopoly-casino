@@ -149,6 +149,13 @@ io.on('connection', (socket) => {
   // 对局模式：classic 免费停车 | casino 游乐场 21 点（房主在大厅切换）
   socket.on('room:mode', (mode) => withRoom((room) => room.setMode(joined.playerId, mode)));
 
+  // 🎛 GM 调试台（GM 版专用，房间内任何人都能操作；传送 / 开桌一律作用于当前回合玩家）
+  socket.on('gm:dice', ({ d1, d2, lock } = {}) =>
+    withRoom((room) => room.gmSetDice(joined.playerId, { d1, d2, lock })));
+  socket.on('gm:tp', (idx) => withRoom((room) => room.gmTeleport(joined.playerId, Number(idx))));
+  socket.on('gm:table', () => withRoom((room) => room.gmOpenTable(joined.playerId)));
+  socket.on('gm:deck', (ranks) => withRoom((room) => room.gmSetDeck(joined.playerId, ranks)));
+
   socket.on('build', (idx) => withRoom((room) => room.build(joined.playerId, Number(idx))));
   socket.on('passBuild', () => withRoom((room) => room.passBuild(joined.playerId)));
   socket.on('sellHouse', (idx) => withRoom((room) => room.sellHouse(joined.playerId, Number(idx))));
