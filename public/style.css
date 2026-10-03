@@ -1312,8 +1312,12 @@ input { font-family: inherit; }
 .gm-chip:active { transform: scale(.96); }
 .btn-sm { padding: 8px 12px; font-size: 12.5px; }
 
-/* 顶栏多了一个 🎛 —— 极窄屏（≤380px）8 个入口会被挤成 25px 见方（小于舒适触控区）。
-   GM 版是调试用，观众不差「规则」这一个入口，优先把宽度让给 🎛 和其它常用按钮。 */
+/* 🎛 GM 调试台默认不出现：只有地址栏带 ?gm=1（或本地记住过）才显示入口。
+   线上正常玩看不到，也不占顶栏宽度。 */
+html.gm-off #btnGM { display: none !important; }
+
+/* 顶栏加了 🎛 之后，极窄屏（≤380px）8 个入口会被挤成 25px 见方（小于舒适触控区）。
+   只有真的开了 🎛 才需要让位 —— 没开就让「规则」照常显示。 */
 @media (max-width: 380px) and (orientation: portrait) {
-  #btnHelp { display: none; }
+  html:not(.gm-off) #btnHelp { display: none; }
 }

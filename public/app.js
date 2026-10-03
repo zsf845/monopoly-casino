@@ -2316,6 +2316,7 @@ function gmClearDeck() { socket.emit('gm:deck', ''); }
 function gmDeckPreset(v) { const e = document.getElementById('gmDeck'); if (e) e.value = v; }
 
 function openGM() {
+  if (!window.MP_GM) return;                                  // 🎛 未开启（需 ?gm=1）：调试台完全不可用
   if (!S || S.phase !== 'playing') { toast('开局之后才能用 GM 调试台'); return; }
   openModalLive(() => gmHtml(), { cls: 'gm' });
 }

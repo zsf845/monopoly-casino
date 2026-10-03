@@ -6,6 +6,20 @@
 <title>地产大亨 · 多人联机</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎲</text></svg>" />
 <link rel="stylesheet" href="style.css" />
+<script>
+  /* 🎛 GM 调试台开关：地址栏带 ?gm=1 开启并记住，?gm=0 关闭。默认关闭，正常玩看不到入口。 */
+  (function () {
+    var on = false;
+    try {
+      var q = new URLSearchParams(location.search).get('gm');
+      if (q === '1') { localStorage.setItem('mpGM', '1'); on = true; }
+      else if (q === '0') { localStorage.removeItem('mpGM'); on = false; }
+      else { on = localStorage.getItem('mpGM') === '1'; }
+    } catch (e) { on = /[?&]gm=1\b/.test(location.search); }
+    window.MP_GM = !!on;
+    if (!on) document.documentElement.classList.add('gm-off');
+  })();
+</script>
 </head>
 <body>
 
