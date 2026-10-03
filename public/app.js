@@ -1381,8 +1381,12 @@ function openModal(html, opts = {}) {
   card.className = 'modal-card' + (opts.wide ? ' wide' : '') + (opts.cls ? ' ' + opts.cls : '');
   card.innerHTML = html;
   $('#modal').classList.remove('hidden');
-  // locked：点遮罩不关闭（游乐场 21 点是必办待办，玩家只能「下注/收手/停牌」离开，别让点空白溜走卡住回合）
-  $('#modal').onclick = opts.locked ? null : (e) => { if (e.target.id === 'modal') closeModal(); };
+  // locked：点遮罩不关闭（坐在 21 点牌桌上的人是必办待办，别让点空白溜走把回合卡住）
+  $('#modal').onclick = opts.locked ? null : (e) => {
+    if (e.target.id !== 'modal') return;
+    if (opts.onClose) opts.onClose();
+    closeModal();
+  };
   liveModal = null;                       // 普通弹窗不跟随刷新（由 openModalLive 再挂上）
   bankOpen = false;                       // 有别的弹窗顶上来 → 银行面板算关掉了
   return card;
@@ -1397,7 +1401,10 @@ function openModalLive(render, opts = {}) {
 function refreshLiveModal() {
   if (!liveModal) return;
   if ($('#modal').classList.contains('hidden')) { liveModal = null; return; }
+  const active = document.activeElement;
+  if (active && active.id === 'bjAmount') { if (gambleOpen) startBjTicker(); return; }  // 正在输注额，别把数字吞掉
   $('#modalCard').innerHTML = liveModal.render();
+  if (gambleOpen) startBjTicker();   // 重绘换掉了计时条元素，要重新挂上
 }
 
 /* =========================================================
@@ -2047,94 +2054,178 @@ function bjCard(c, hidden) {
   return `<div class="bj-card${red ? ' red' : ''}"><span class="bj-r">${c.r}</span><span class="bj-s">${c.s}</span></div>`;
 }
 
+/* 牌桌倒计时：与回合倒计时同一套机制 —— 服务端下发绝对 deadline，前端只显示剩余时间 */
+let bjTicker = null;
+function stopBjTicker() { if (bjTicker) { clearInterval(bjTicker); bjTicker = null; } }
+function startBjTicker() {
+  stopBjTicker();
+  const g = S && S.pending;
+  if (!g || g.type !== 'gamble' || !g.deadline) return;
+  const total = g.ms || 30000;
+  const tick = () => {
+    const fill = document.getElementById('bjTimerFill');
+    const txt = document.getElementById('bjTimerText');
+    if (!fill || !txt) { stopBjTicker(); return; }
+    const left = Math.max(0, g.deadline - Date.now());
+    txt.textContent = `${Math.ceil(left / 1000)} 秒`;
+    fill.style.width = Math.max(0, Math.min(100, (left / total) * 100)) + '%';
+    fill.classList.toggle('low', left <= 10000);
+    if (left <= 0) stopBjTicker();
+  };
+  bjTicker = setInterval(tick, 250);
+  tick();
+}
+
+const bjResultText = (r) => ({ win: '赢了', blackjack: '黑杰克', push: '打平', lose: '输了' }[r] || '');
+const bjSigned = (v) => `${v >= 0 ? '+' : ''}${fmt(v)}`;
+
+/** 一个座位的牌面；牌桌是公开的，所有人的牌都摊在桌面上 */
+function bjSeatRow(g, s) {
+  const p = S.players.find((x) => x.id === s.playerId);
+  if (!p) return '';
+  const mine = s.playerId === myId;
+  const v = (s.hand && s.hand.length) ? bjValue(s.hand) : 0;
+  let foot;
+  if (g.phase === 'bet') foot = s.stake == null ? '等待下注' : `已押 ${fmt(s.stake)}`;
+  else if (s.bust) foot = `${v} 点 · 爆牌`;
+  else if (s.result) foot = `${bjResultText(s.result)}　<span class="${s.profit >= 0 ? 'pos' : 'neg'}">${bjSigned(s.profit)}</span>`;
+  else foot = `${v} 点 · ${s.stood ? '已停牌' : '要牌中'}`;
+  return `
+    <div class="bj-seat${mine ? ' mine' : ''}">
+      <div class="bj-seat-head">
+        <span class="bj-who">${p.emoji} ${esc(p.name)}${mine ? ' <span class="bj-tag">我</span>' : ''}${s.playerId === g.ownerId ? ' <span class="bj-tag host">桌主</span>' : ''}</span>
+        <span class="bj-stake">${s.stake == null ? '—' : fmt(s.stake)}</span>
+      </div>
+      <div class="bj-row">${(s.hand || []).map((c) => bjCard(c)).join('') || '<span class="bj-none">未发牌</span>'}</div>
+      <div class="bj-seat-foot">${foot}</div>
+    </div>`;
+}
+
 function gambleHtml() {
   const g = S && S.pending;
   if (!g || g.type !== 'gamble') return '';
   const me = S.players.find((p) => p.id === myId);
   if (!me) return '';
-  const pv = bjValue(g.player);
-  const dv = bjValue(g.dealer);
-  const limit = Math.max(g.minBet || 0, g.limit || 0);
+  const seat = (g.seats || []).find((s) => s.playerId === myId) || null;
+  const seated = !!seat;
+  const isOwner = seat && seat.playerId === g.ownerId;
+  const dv = g.dealerHidden ? 0 : bjValue(g.dealer);
+  const limit = Math.max(0, Math.floor(me.money));   // 上限 = 当前现金，实时
+  const phaseName = g.phase === 'bet' ? '下注' : g.phase === 'play' ? '要牌' : '结算';
 
-  if (g.state === 'bet') {
-    const seen = new Set();
-    const chips = [g.minBet, 50, 100, Math.floor(limit / 2), limit]
-      .filter((v) => v >= g.minBet && v <= limit && !seen.has(v) && seen.add(v));
-    return `
-      <div class="bj-wrap">
-        <h3 class="bj-title">🎡 游乐场 · 21 点</h3>
-        <div class="bj-meta">第 ${g.round + 1} / ${g.maxRounds} 把　·　奖池 ${fmt(S.pot)}　·　现金 ${fmt(me.money)}</div>
-        <div class="bj-range">下注区间 <b>${fmt(g.minBet)} ~ ${fmt(limit)}</b></div>
+  let actions = '';
+  if (g.phase === 'bet') {
+    if (seated) {
+      const chips = [0, 50, 100, 500, limit].filter((v, i, a) => v >= 0 && v <= limit && a.indexOf(v) === i);
+      actions = `
+        <div class="bj-betrow">
+          <input id="bjAmount" class="bj-input" type="number" inputmode="numeric" min="0" max="${limit}"
+                 value="${seat.stake == null ? 0 : seat.stake}" placeholder="0">
+          <button class="btn btn-blue" onclick="bjBet()">确认下注</button>
+        </div>
         <div class="bj-chips">
-          ${chips.map((v) => `<button class="bj-chip" onclick="bjBet(${v})">${fmt(v)}</button>`).join('')}
+          ${chips.map((v) => `<button class="bj-chip" onclick="bjSetAmount(${v})">${fmt(v)}</button>`).join('')}
         </div>
+        <div class="bj-quick">注额自定，上限 ${fmt(limit)} = 当前现金。钱不够可以先<b>抵押 / 贷款 / 卖挂牌</b>筹钱，回来上限就高了</div>
         <div class="mc-actions">
-          <button class="btn btn-ghost" onclick="bjLeave()">收手离开</button>
+          ${isOwner ? '<button class="btn btn-primary" onclick="bjDeal()">开牌</button>' : ''}
+          <button class="btn btn-ghost" onclick="bjLeave()">离席</button>
+        </div>`;
+    } else {
+      actions = `
+        <div class="mc-actions">
+          <button class="btn btn-primary" onclick="bjJoin()">加入牌桌</button>
+          <button class="btn btn-ghost" onclick="bjClose()">关闭</button>
         </div>
+        <div class="bj-quick">发牌后就进不去了 —— 想玩趁现在。加入后注额自己定（0 ~ 全部现金）</div>`;
+    }
+  } else if (g.phase === 'play') {
+    if (seat && !seat.stood && !seat.bust) {
+      actions = `<div class="mc-actions">
+        <button class="btn btn-blue" onclick="bjHit()">要牌</button>
+        <button class="btn btn-primary" onclick="bjStand()">停牌</button>
       </div>`;
+    } else if (seat) {
+      actions = `<div class="bj-quick">已停牌，等其他玩家……</div>`;
+    } else {
+      actions = `<div class="mc-actions"><button class="btn btn-ghost" onclick="bjClose()">关闭</button></div>
+                 <div class="bj-quick">观战中</div>`;
+    }
+  } else {
+    if (isOwner) {
+      actions = `<div class="mc-actions">
+        ${g.round < g.maxRounds ? '<button class="btn btn-primary" onclick="bjNext()">再来一把</button>' : ''}
+        <button class="btn btn-ghost" onclick="bjCloseTable()">散场</button>
+      </div>`;
+    } else {
+      actions = `<div class="mc-actions">
+        ${seat ? '<button class="btn btn-ghost" onclick="bjLeave()">离席</button>' : '<button class="btn btn-ghost" onclick="bjClose()">关闭</button>'}
+      </div>
+      <div class="bj-quick">${g.round < g.maxRounds ? '等桌主决定要不要再来一把' : '本轮已结束'}</div>`;
+    }
   }
 
-  if (g.state === 'play') {
-    return `
-      <div class="bj-wrap">
-        <h3 class="bj-title">🎡 21 点 · 下注 ${fmt(g.stake)}</h3>
-        <div class="bj-dealer">
-          <div class="bj-label">庄家${g.dealerHidden ? '' : ' · ' + dv + ' 点'}</div>
-          <div class="bj-row">${g.dealer.map((c, i) => bjCard(c, g.dealerHidden && i > 0)).join('')}</div>
-        </div>
-        <div class="bj-player">
-          <div class="bj-label">你 · ${pv} 点</div>
-          <div class="bj-row">${g.player.map((c) => bjCard(c)).join('')}</div>
-        </div>
-        <div class="mc-actions">
-          <button class="btn btn-blue" onclick="bjHit()">要牌</button>
-          <button class="btn btn-primary" onclick="bjStand()">停牌</button>
-        </div>
-      </div>`;
-  }
-
-  const resTxt = g.result === 'blackjack' ? '黑杰克！' : g.result === 'win' ? '你赢了' : g.result === 'push' ? '打平' : '庄家赢';
-  const canNext = g.round < g.maxRounds && me.money >= (g.minBet || 0);
   return `
     <div class="bj-wrap">
-      <h3 class="bj-title">${resTxt}</h3>
-      <div class="bj-profit ${g.profit >= 0 ? 'pos' : 'neg'}">${g.profit >= 0 ? '+' : ''}${fmt(g.profit)}</div>
+      <h3 class="bj-title">🎡 游乐场 · 21 点</h3>
+      <div class="bj-meta">
+        第 ${Math.min(g.round + 1, g.maxRounds)} / ${g.maxRounds} 把 · ${phaseName}阶段
+        　·　<span id="bjTimerText">--</span>
+      </div>
+      <div class="bj-timer"><span id="bjTimerFill"></span></div>
       <div class="bj-dealer">
-        <div class="bj-label">庄家 · ${dv} 点</div>
-        <div class="bj-row">${g.dealer.map((c) => bjCard(c)).join('')}</div>
+        <div class="bj-label">庄家${g.dealerHidden ? '（暗牌）' : ' · ' + dv + ' 点'}</div>
+        <div class="bj-row">${(g.dealer || []).map((c, i) => bjCard(c, g.dealerHidden && i > 0)).join('') || '<span class="bj-none">未发牌</span>'}</div>
       </div>
-      <div class="bj-player">
-        <div class="bj-label">你 · ${pv} 点</div>
-        <div class="bj-row">${g.player.map((c) => bjCard(c)).join('')}</div>
+      <div class="bj-seats">
+        ${(g.seats || []).map((s) => bjSeatRow(g, s)).join('')}
       </div>
-      <div class="bj-meta">已玩 ${g.round} / ${g.maxRounds} 把　·　赢 ${g.won} 输 ${g.lost}　·　现金 ${fmt(me.money)}</div>
-      <div class="mc-actions">
-        ${canNext ? '<button class="btn btn-primary" onclick="bjNext()">再来一把</button>' : ''}
-        <button class="btn btn-ghost" onclick="bjLeave()">收手离开</button>
-      </div>
+      <div class="bj-meta">奖池 ${fmt(S.pot)}　·　我的现金 ${fmt(me.money)}</div>
+      ${actions}
     </div>`;
 }
 
-function bjBet(v) { socket.emit('gamble:bet', v); }
+function bjJoin() { socket.emit('gamble:join'); }
+function bjDeal() { socket.emit('gamble:deal'); }
 function bjHit() { socket.emit('gamble:hit'); }
 function bjStand() { socket.emit('gamble:stand'); }
 function bjNext() { socket.emit('gamble:next'); }
 function bjLeave() { socket.emit('gamble:leave'); }
+function bjCloseTable() { socket.emit('gamble:close'); }
+function bjSetAmount(v) {
+  const inp = document.getElementById('bjAmount');
+  if (inp) { inp.value = v; inp.focus(); }
+}
+function bjBet() {
+  const inp = document.getElementById('bjAmount');
+  const v = inp ? Number(inp.value) : 0;
+  socket.emit('gamble:bet', Number.isFinite(v) ? Math.max(0, Math.floor(v)) : 0);
+}
+function bjClose() { gambleDismissed = true; gambleOpen = false; stopBjTicker(); closeModal(); }
 
 let gambleOpen = false;
-/** 状态推送时同步游乐场弹窗：轮到我的 21 点就开，结束 / 换人就关 */
+/** 旁观者关掉过一次就不再反复弹（牌桌散场后重置）；坐在桌上的人躲不掉 —— 那是必办待办 */
+let gambleDismissed = false;
 function maybeGamble() {
   const g = S && S.pending;
-  const on = !!(g && g.type === 'gamble' && g.playerId === myId && S.phase === 'playing');
-  if (on) {
-    if (!gambleOpen || $('#modal').classList.contains('hidden')) {
-      openModalLive(() => gambleHtml(), { cls: 'gamble', locked: true });
-      gambleOpen = true;
-    }
-  } else if (gambleOpen) {
-    gambleOpen = false;
-    closeModal();
+  const on = !!(g && g.type === 'gamble' && S.phase === 'playing');
+  if (!on) {
+    if (gambleOpen) { gambleOpen = false; stopBjTicker(); closeModal(); }
+    gambleDismissed = false;
+    return;
   }
+  const seated = (g.seats || []).some((s) => s.playerId === myId);
+  if (seated) gambleDismissed = false;
+  if (gambleDismissed) return;
+  if (!gambleOpen || $('#modal').classList.contains('hidden')) {
+    openModalLive(() => gambleHtml(), {
+      cls: 'gamble',
+      locked: seated,                                   // 在座 → 点遮罩跑不掉
+      onClose: seated ? null : () => { gambleDismissed = true; },
+    });
+    gambleOpen = true;
+  }
+  startBjTicker();
 }
 
 /* ---- 地块详情 ---- */
@@ -2261,7 +2352,7 @@ function showRules() {
         <h4 class="rule-sec-h">💰 钱、卡片与监狱</h4>
         <ol class="rule-list">
           <li><b>机会 / 命运</b>抽卡；<b>所得税 / 奢侈税</b>进奖池。</li>
-          <li><b>游乐场 🎡</b>：停在左上角可下注玩 <b>21 点</b>，赢的钱从奖池出（不够银行补）、输的进奖池；最多玩 <b>3 把</b>，随时可收手。</li>
+          <li><b>游乐场 🎡</b>：停在左上角开一张 <b>21 点</b>牌桌 —— 注额自己定（<b>0 ~ 全部现金</b>，钱不够可以先抵押 / 贷款筹钱），<b>其他人也能入座同场下注</b>，一副庄家牌对各家分别结算；赢的钱从奖池出（不够银行补）、输的进奖池。一桌最多 <b>3 把</b>，下注阶段发牌后就进不去了。</li>
           <li>进监狱：缴 <b>¥50</b> 保释、用<b>出狱卡</b>、或掷<b>双数</b>出狱；蹲满 3 回合强制缴保释金。在押期间收不到租。</li>
           <li>付不起账时<b>系统不碰你的地</b> —— 租金、税、机会 / 命运卡乃至<b>贷款到期</b>，都一样弹<b>筹钱面板</b>，自己选抵押 / 拆房 / 挂牌，凑够点「<b>付清</b>」。</li>
           <li>欠款期间不能掷骰、不能结束回合；倒计时归零仍未凑齐，系统才代为变卖，还不清就<b>破产出局</b>（资产归债主）。</li>

@@ -1227,3 +1227,51 @@ input { font-family: inherit; }
 .bj-profit { text-align: center; font-size: 26px; font-weight: 800; }
 .bj-profit.pos { color: #7ff0c0; }
 .bj-profit.neg { color: #f3a8a8; }
+
+/* ---- 多人牌桌：座位 / 注额输入 / 牌桌倒计时 ---- */
+.modal-card.gamble { width: min(480px, 94vw); }
+.bj-timer {
+  height: 6px; border-radius: 99px; overflow: hidden;
+  background: rgba(255,255,255,.10); border: 1px solid rgba(255,255,255,.08);
+}
+.bj-timer > span {
+  display: block; height: 100%; width: 100%; border-radius: 99px;
+  background: linear-gradient(90deg, #f5c451, #fb923c);
+  transition: width .25s linear;
+}
+.bj-timer > span.low { background: linear-gradient(90deg, #fb7185, #ef4444); }
+
+.bj-seats { display: flex; flex-direction: column; gap: 8px; }
+.bj-seat {
+  padding: 8px 10px; border-radius: 12px;
+  background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.09);
+}
+.bj-seat.mine {
+  background: rgba(245,196,81,.11); border-color: rgba(245,196,81,.42);
+}
+.bj-seat-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.bj-who { font-size: 13px; font-weight: 700; color: #e7ecf8; }
+.bj-tag {
+  font-size: 10px; font-weight: 800; padding: 1px 6px; border-radius: 99px;
+  background: var(--gold); color: #2a1e04; vertical-align: middle;
+}
+.bj-tag.host { background: #38bdf8; color: #06263a; }
+.bj-stake { font-size: 13px; font-weight: 800; color: var(--gold); }
+.bj-seat-foot { font-size: 11.5px; color: var(--muted); text-align: center; margin-top: 5px; }
+.bj-seat-foot .pos { color: #7ff0c0; }
+.bj-seat-foot .neg { color: #f3a8a8; }
+.bj-none { font-size: 11.5px; color: var(--muted); }
+
+.bj-betrow { display: flex; gap: 8px; align-items: stretch; }
+.bj-input {
+  flex: 1; min-width: 0; padding: 10px 12px; border-radius: 12px;
+  font-size: 16px; font-weight: 800; text-align: center;
+  color: #fff; background: rgba(255,255,255,.07);
+  border: 1px solid rgba(245,196,81,.42); outline: none;
+}
+.bj-input:focus { border-color: var(--gold); background: rgba(245,196,81,.12); }
+.bj-quick {
+  font-size: 11.5px; line-height: 1.6; color: var(--muted);
+  text-align: center; padding: 0 4px;
+}
+.bj-quick b { color: var(--gold); }
