@@ -136,6 +136,16 @@ io.on('connection', (socket) => {
   socket.on('bank:loan', (amount) => withRoom((room) => room.borrowLoan(joined.playerId, Number(amount))));
   socket.on('bank:repay', () => withRoom((room) => room.repayLoan(joined.playerId)));
 
+  // 🎡 游乐场 · 21 点：下注 / 要牌 / 停牌 / 再来一把 / 收手
+  socket.on('gamble:bet', (amount) => withRoom((room) => room.gambleBet(joined.playerId, Number(amount))));
+  socket.on('gamble:hit', () => withRoom((room) => room.gambleHit(joined.playerId)));
+  socket.on('gamble:stand', () => withRoom((room) => room.gambleStand(joined.playerId)));
+  socket.on('gamble:next', () => withRoom((room) => room.gambleNext(joined.playerId)));
+  socket.on('gamble:leave', () => withRoom((room) => room.gambleLeave(joined.playerId)));
+
+  // 对局模式：classic 免费停车 | casino 游乐场 21 点（房主在大厅切换）
+  socket.on('room:mode', (mode) => withRoom((room) => room.setMode(joined.playerId, mode)));
+
   socket.on('build', (idx) => withRoom((room) => room.build(joined.playerId, Number(idx))));
   socket.on('passBuild', () => withRoom((room) => room.passBuild(joined.playerId)));
   socket.on('sellHouse', (idx) => withRoom((room) => room.sellHouse(joined.playerId, Number(idx))));

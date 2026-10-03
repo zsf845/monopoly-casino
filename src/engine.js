@@ -2,6 +2,7 @@
 
 const { BOARD, GROUPS, calcRent, rentOf, ownsFullGroup, groupMembers } = require('./board');
 const { drawChance, drawChest } = require('./cards');
+const { newDeck, handValue, isBlackjack } = require('./blackjack');
 
 const DICE_MS = Number(process.env.MP_DICE_MS || 900);   // 骰子动画时长
 const HOP_MS = Number(process.env.MP_HOP_MS || 165);     // 棋子每格移动耗时
@@ -84,6 +85,27 @@ const BANK_RATE = 1.2;                            // 复利系数（1 × 1.2ⁿ�
 const BANK_TERMS = 5;                             // 计息次数上限：满 5 次即到期强制结清
 const BANK_LIMIT_RATIO = 0.5;                     // 可借上限 = 该玩家总资产 × 50%
 
+/**
+ * 对局模式：第 20 格（左上角）的行为二选一。
+ * - classic：传统「免费停车」——停上去把奖池全数拿走；
+ * - casino ：本分支新增的「游乐场」——停上去下注玩 21 点。
+ * 预留这个开关是为了后续「同一套代码发布两种游玩模式」：大厅由房主选择，
+ * 或者干脆用环境变量 / 部署参数切成两个站点。数值后续可能要调，只动常量即可。
+ */
+const GAME_MODES = ['classic', 'casino'];
+const DEFAULT_MODE = 'casino';
+
+/**
+ * 🎡 游乐场 · 21 点（黑杰克）。
+ * 资金闭环：输的钱进奖池；赢的钱**先从奖池出、不足由银行补足**（混合派彩）。
+ * 庄家 17 点停牌 → 庄家优势约 5~8%，是奖池的稳定增值来源。
+ */
+const GAMBLE_MIN_BET = 20;            // 单注下限
+const GAMBLE_MAX_ROUNDS = 3;          // 单次落点最多玩几把
+const GAMBLE_BET_RATIO = 0.2;         // 单注上限 = 现金 × 20%
+const GAMBLE_POT_RATIO = 0.5;         // 单注上限 = 奖池 × 50%（防一把掏空奖池）
+const GAMBLE_BLACKJACK_PAY = 1.5;     // 黑杰克派彩倍数（3:2）
+
 const AVATARS = ['🐼', '🦊', '🐯', '🐰', '🐨', '🐵', '🦁', '🐸'];
 // 玩家色盘：刻意避开红/绿色系 —— 绿色专供普通房屋(#4ade80)、红色专供旅馆(#f87171)，
 // 否则地皮上的业主色环会和建筑标识撞色。（旧的 #f43f5e 红 / #22c55e 绿 / #84cc16 黄绿已移除）
@@ -134,6 +156,9 @@ class Room {
     this.listings = [];         // 挂牌出售：{ tile, sellerId, price, at }，一块地最多一条
     this.difficulty = DEFAULT_DIFFICULTY;   // 人机难度：'casual' | 'standard'，房主在大厅切换
     this.settlingLoan = false;  // 贷款到期强制结清进行中：挡住重复的 endTurn
+    this.mode = DEFAULT_MODE;   // 对局模式：'classic' 免费停车 | 'casino' 游乐场 21 点
+    this.deck = [];             // 游乐场 21 点的当前牌堆（不入 serialize，避免向客户端泄露剩余牌）
+    this.deckTop = 0;           // 牌堆已抽到第几张
     this.createdAt = Date.now();
   }
 
@@ -204,6 +229,7 @@ class Room {
       pending: this.pending,
       busy: this.busy,
       difficulty: this.difficulty,
+      mode: this.mode,
       bank: { min: BANK_MIN, rate: BANK_RATE, terms: BANK_TERMS, limitRatio: BANK_LIMIT_RATIO },
       canRollAgain: this.canRollAgain,
       turnDeadline: this.turnDeadline,
@@ -549,6 +575,8 @@ class Room {
       if (!this.isManual(cur)) { this.scheduleAutoPlay(); return; }   // 中途掉线 / 开了托管 → 交给自动兜底
       // 正在筹钱 → 由系统代为变卖兜底，而不是把回合连同欠款一起收走
       if (this.pending && this.pending.type === 'debt') { this.forceSettleDebt(cur); return; }
+      // 正在 21 点 → 玩到一半自动停牌（不没收本金），其余状态直接收工
+      if (this.pending && this.pending.type === 'gamble') { this.timeoutGamble(cur); return; }
       // 一次都没掷就想猬：不白白跳过他的回合，先让 AI 替他掷一把，再把剩下的事走完
       if (!this.dice[0]) {
         this.log(`⏳ ${cur.name} 回合超时，系统替他掷了骰子`, 'warn');
@@ -1042,6 +1070,11 @@ class Room {
 
     if (this.pending && this.pending.type === 'buy') this.log(`${p.name} 不买了，结束了回合`, 'info');
     else if (this.pending && this.pending.type === 'build') this.log(`${p.name} 不再加盖，结束了回合`, 'info');
+    else if (this.pending && this.pending.type === 'gamble') {
+      // 21 点玩到一半点「结束回合」= 自动停牌，不能把已下的注凭空吞掉
+      if (this.pending.state === 'play') this.gambleStand(playerId, { auto: true });
+      else this.log(`${p.name} 离开了游乐场，结束了回合`, 'info');
+    }
     else if (this.canRollAgain) this.log(`${p.name} 放弃再掷一次，结束了回合`, 'info');
     else this.log(`${p.name} 结束了回合`, 'info');
 
@@ -1236,22 +1269,242 @@ class Room {
         break;
 
       case 'parking':
-        if (this.pot > 0) {
-          const amount = this.pot;
-          this.pot = 0;
-          p.money += amount;
-          this.fx({ type: 'money', playerId: p.id, amount });
-          this.log(`🅿️ ${p.name} 在免费停车拿走奖池 ¥${amount}！`, 'good');
-          this.notifyDeed('jackpot', p, p.pos, { amount });
-        } else {
-          this.log(`${p.name} 在免费停车休息一下`, 'info');
-        }
+        await this.landParking(p);
         break;
 
       case 'jail':
         this.log(`${p.name} 只是路过监狱，喝杯茶`, 'info');
         break;
     }
+  }
+
+  /* ---------------- 第 20 格：免费停车 / 游乐场 21 点 ---------------- */
+
+  async landParking(p) {
+    if (this.mode === 'classic') {
+      if (this.pot > 0) {
+        const amount = this.pot;
+        this.pot = 0;
+        p.money += amount;
+        this.fx({ type: 'money', playerId: p.id, amount });
+        this.log(`🅿️ ${p.name} 在免费停车拿走奖池 ¥${amount}！`, 'good');
+        this.notifyDeed('jackpot', p, p.pos, { amount });
+      } else {
+        this.log(`${p.name} 在免费停车休息一下`, 'info');
+      }
+      return;
+    }
+    this.openGamble(p);
+  }
+
+  /** 房主在大厅切对局模式（开局后锁定） */
+  setMode(playerId, mode) {
+    if (!GAME_MODES.includes(mode)) return;
+    const p = this.getPlayer(playerId);
+    if (!p || p.id !== this.hostId) return;
+    if (this.phase !== 'lobby') return this.io.to(this.id).emit('toast', '对局开始后不能切换模式');
+    this.mode = mode;
+    this.log(`🎮 对局模式设为「${mode === 'casino' ? '游乐场 · 21 点' : '经典 · 免费停车'}」`, 'info');
+    this.sendState();
+  }
+
+  /** 单注上限：现金 ×20% 与 奖池 ×50%（至少 ¥20）取小 */
+  gambleBetLimit(p) {
+    const byCash = Math.floor(p.money * GAMBLE_BET_RATIO);
+    const byPot = Math.max(GAMBLE_MIN_BET, Math.floor(this.pot * GAMBLE_POT_RATIO));
+    return Math.max(0, Math.min(byCash, byPot));
+  }
+
+  openGamble(p) {
+    // 人机 / 托管中 / 掉线玩家：直接跳过（已拍板——机器人不玩 21 点）
+    if (!this.isManual(p)) {
+      this.log(`${p.name} 路过游乐场，没有下注`, 'info');
+      return;
+    }
+    if (p.money < GAMBLE_MIN_BET) {
+      this.log(`${p.name} 现金不足 ¥${GAMBLE_MIN_BET}，玩不起 21 点`, 'info');
+      return;
+    }
+    this.pending = {
+      type: 'gamble',
+      playerId: p.id,
+      round: 0,                       // 已完成手数
+      maxRounds: GAMBLE_MAX_ROUNDS,
+      minBet: GAMBLE_MIN_BET,
+      limit: this.gambleBetLimit(p),
+      state: 'bet',                   // bet | play | result
+      stake: null,
+      player: [],                     // 玩家手牌 [{s,r}]
+      dealer: [],                     // 庄家手牌（dealerHidden 时只显示第一张）
+      dealerHidden: true,
+      result: null,                   // win | lose | push | blackjack
+      profit: 0,
+      won: 0,                         // 累计赢了几把
+      lost: 0,                        // 累计输了几把
+    };
+    this.ensureTurnTime(PANEL_GRACE_MS);
+    this.log(`🎡 ${p.name} 来到游乐场，可下注玩 21 点（¥${GAMBLE_MIN_BET} ~ ¥${this.pending.limit}，最多 ${GAMBLE_MAX_ROUNDS} 把）`, 'action');
+    this.sendState();
+  }
+
+  shuffleDeck() { this.deck = newDeck(); this.deckTop = 0; }
+
+  dealCard() {
+    if (this.deckTop >= this.deck.length) this.shuffleDeck();
+    return this.deck[this.deckTop++];
+  }
+
+  cardsLabel(cards) { return (cards || []).map((c) => `${c.s}${c.r}`).join(' '); }
+
+  gambleBet(playerId, amount) {
+    this.releaseAuto(playerId);
+    if (this.phase !== 'playing' || this.busy) return;
+    const p = this.getPlayer(playerId);
+    const g = this.pending;
+    if (!p || !g || g.type !== 'gamble' || g.playerId !== playerId || g.state !== 'bet') return;
+    const bet = Math.floor(Number(amount) || 0);
+    const limit = this.gambleBetLimit(p);
+    if (bet < GAMBLE_MIN_BET || bet > limit) {
+      return this.io.to(this.id).emit('toast', `下注需在 ¥${GAMBLE_MIN_BET} ~ ¥${Math.max(GAMBLE_MIN_BET, limit)} 之间`);
+    }
+    if (p.money < bet) return this.io.to(this.id).emit('toast', '现金不足，无法下注');
+
+    p.money -= bet;
+    g.stake = bet;
+    this.shuffleDeck();
+    g.player = [this.dealCard(), this.dealCard()];
+    g.dealer = [this.dealCard(), this.dealCard()];
+    g.dealerHidden = true;
+    g.state = 'play';
+    g.result = null;
+    g.profit = 0;
+
+    this.fx({ type: 'money', playerId: p.id, amount: -bet });
+    this.log(`🎡 ${p.name} 下注 ¥${bet}，拿到 ${this.cardsLabel(g.player)}`, 'action');
+    this.ensureTurnTime(PANEL_GRACE_MS);
+    this.sendState();
+  }
+
+  gambleHit(playerId) {
+    this.releaseAuto(playerId);
+    if (this.phase !== 'playing' || this.busy) return;
+    const p = this.getPlayer(playerId);
+    const g = this.pending;
+    if (!p || !g || g.type !== 'gamble' || g.playerId !== playerId || g.state !== 'play') return;
+    g.player.push(this.dealCard());
+    if (handValue(g.player) > 21) {
+      g.dealerHidden = false;
+      this.resolveGambleHand(p, g, { bust: true });
+    } else {
+      this.ensureTurnTime(PANEL_GRACE_MS);
+      this.sendState();
+    }
+  }
+
+  gambleStand(playerId, opts = {}) {
+    if (!opts.auto) this.releaseAuto(playerId);
+    const p = this.getPlayer(playerId);
+    const g = this.pending;
+    if (!p || !g || g.type !== 'gamble' || g.playerId !== playerId || g.state !== 'play') return;
+    g.dealerHidden = false;
+    while (handValue(g.dealer) < 17) g.dealer.push(this.dealCard());
+    this.resolveGambleHand(p, g);
+  }
+
+  /** 一手牌结算：输赢判定 + 资金进出（本金返还 / 盈利从奖池出、不足银行补） */
+  resolveGambleHand(p, g, opts = {}) {
+    const pv = handValue(g.player);
+    const dv = handValue(g.dealer);
+    let result;
+    if (opts.bust) result = 'lose';
+    else if (isBlackjack(g.player) && !isBlackjack(g.dealer)) result = 'blackjack';
+    else if (dv > 21) result = 'win';
+    else if (pv > dv) result = 'win';
+    else if (pv === dv) result = 'push';
+    else result = 'lose';
+
+    let profit = 0;
+    if (result === 'blackjack') profit = Math.round(g.stake * GAMBLE_BLACKJACK_PAY);
+    else if (result === 'win') profit = g.stake;
+    else if (result === 'push') profit = 0;
+    else profit = -g.stake;
+
+    if (result === 'push') {
+      p.money += g.stake;
+      this.fx({ type: 'money', playerId: p.id, amount: g.stake });
+    } else if (result === 'win' || result === 'blackjack') {
+      p.money += g.stake + profit;
+      this.fx({ type: 'money', playerId: p.id, amount: g.stake + profit });
+      this.payoutFromPot(profit);     // 盈利：先掏奖池，不足由银行补
+    } else {
+      this.pot += g.stake;            // 输：本金进奖池
+      this.fx({ type: 'pot', value: this.pot });
+    }
+
+    g.result = result;
+    g.profit = profit;
+    g.round++;
+    if (result === 'win' || result === 'blackjack') g.won++;
+    else if (result === 'lose') g.lost++;
+    g.state = 'result';
+
+    const resLabel = { win: '赢了', blackjack: '黑杰克', push: '打平', lose: '输了' }[result];
+    this.log(`🎡 ${p.name} 21 点${resLabel}：${this.cardsLabel(g.player)}（${pv}） vs 庄家 ${this.cardsLabel(g.dealer)}（${dv}），${profit >= 0 ? '+' : ''}¥${profit}`, result === 'lose' ? 'warn' : 'good');
+    this.notifyDeed('gamble', p, 20, { result, profit, stake: g.stake });
+    this.sendState();
+  }
+
+  /** 派彩优先从奖池出，不足部分由银行补足（混合派彩，钱凭空造的那部分会有日志） */
+  payoutFromPot(amount) {
+    const fromPot = Math.min(this.pot, amount);
+    this.pot -= fromPot;
+    const fromBank = amount - fromPot;
+    this.fx({ type: 'pot', value: this.pot });
+    if (fromBank > 0) this.log(`🏦 奖池不足 ¥${fromBank}，由银行补足派彩`, 'info');
+  }
+
+  /** 再来一把：结算后进入下一手的下注态；到上限或现金不足则直接收手 */
+  gambleNext(playerId) {
+    this.releaseAuto(playerId);
+    const p = this.getPlayer(playerId);
+    const g = this.pending;
+    if (!p || !g || g.type !== 'gamble' || g.playerId !== playerId || g.state !== 'result') return;
+    if (g.round >= g.maxRounds || p.money < GAMBLE_MIN_BET) return this.finishGamble(p);
+    g.state = 'bet';
+    g.stake = null; g.player = []; g.dealer = [];
+    g.dealerHidden = true; g.result = null; g.profit = 0;
+    g.limit = this.gambleBetLimit(p);
+    this.ensureTurnTime(PANEL_GRACE_MS);
+    this.sendState();
+  }
+
+  /** 收手 / 离场：只能在下注态或结算态主动离开；玩到一半离场 = 自动停牌 */
+  gambleLeave(playerId) {
+    this.releaseAuto(playerId);
+    const p = this.getPlayer(playerId);
+    const g = this.pending;
+    if (!p || !g || g.type !== 'gamble' || g.playerId !== playerId) return;
+    if (g.state === 'play') return this.gambleStand(playerId, { auto: true });
+    this.finishGamble(p);
+  }
+
+  finishGamble(p) {
+    this.pending = null;
+    if (p) this.log(`${p.name} 离开了游乐场`, 'info');
+    this.sendState();
+    this.finishTurnIfReady(false);
+  }
+
+  /** 回合超时兜底：玩到一半自动停牌（不没收本金），其余状态直接收工 */
+  timeoutGamble(p) {
+    const g = this.pending;
+    if (!g || g.type !== 'gamble' || g.playerId !== p.id) return this.endTurn();
+    if (g.state === 'play') {
+      this.log(`⏳ ${p.name} 回合超时，自动停牌`, 'warn');
+      this.gambleStand(p.id, { auto: true });
+    }
+    this.turnDeadline = null;
+    this.endTurn();
   }
 
   async applyCard(p, card) {
@@ -1400,7 +1653,7 @@ class Room {
     const entry = {
       toKind,
       toId: toKind === 'player' ? to.id : null,
-      toName: toKind === 'player' ? to.name : (toKind === 'pot' ? '免费停车奖池' : '银行'),
+      toName: toKind === 'player' ? to.name : (toKind === 'pot' ? '游乐场奖池' : '银行'),
       toEmoji: toKind === 'player' ? (to.emoji || '') : '',
       amount,
     };

@@ -1189,3 +1189,41 @@ input { font-family: inherit; }
   .pcard { width: auto; }
   #sidePanel { height: 88vh; }
 }
+
+/* =========================================================
+   🎡 游乐场 · 21 点（黑杰克）
+   ========================================================= */
+.an-gamble .ln-band { background: #f472b6; }
+.an-gamble { border-color: rgba(244,114,182,.36); }
+
+.modal-card.gamble { width: min(420px, 92vw); }
+.bj-wrap { display: flex; flex-direction: column; gap: 10px; }
+.bj-title { font-size: 18px; font-weight: 800; text-align: center; }
+.bj-meta { font-size: 12px; color: var(--muted); text-align: center; }
+.bj-range { font-size: 12.5px; color: var(--text); text-align: center; }
+.bj-range b { color: var(--gold); }
+.bj-chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin: 4px 0 2px; }
+.bj-chip {
+  padding: 9px 14px; border-radius: 12px; font-size: 14px; font-weight: 700;
+  color: #2a1e04; background: linear-gradient(135deg, #ffd977, #eda930);
+  border: 1px solid rgba(255,255,255,.25); cursor: pointer;
+}
+.bj-chip:active { transform: scale(.97); }
+.bj-dealer, .bj-player { text-align: center; }
+.bj-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.bj-row { display: flex; justify-content: center; gap: 6px; flex-wrap: wrap; }
+.bj-card {
+  width: 46px; height: 62px; border-radius: 7px; background: #fff; color: #1a2340;
+  display: flex; flex-direction: column; align-items: flex-start;
+  padding: 4px 5px; box-shadow: 0 2px 5px rgba(0,0,0,.4);
+}
+.bj-card .bj-r { font-size: 15px; font-weight: 800; line-height: 1; }
+.bj-card .bj-s { font-size: 14px; line-height: 1; margin-top: 2px; }
+.bj-card.red { color: #d33a4a; }
+.bj-card.back {
+  background: repeating-linear-gradient(45deg, #2c3a5c, #2c3a5c 4px, #24304e 4px, #24304e 8px);
+  border: 1px solid rgba(255,255,255,.18);
+}
+.bj-profit { text-align: center; font-size: 26px; font-weight: 800; }
+.bj-profit.pos { color: #7ff0c0; }
+.bj-profit.neg { color: #f3a8a8; }
