@@ -1,0 +1,15 @@
+{
+  "name": "monopoly-online",
+  "version": "1.0.0",
+  "private": true,
+  "description": "多人联机大富翁（地产大亨）网页版",
+  "main": "server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "socket.io": "^4.7.5"
+  }
+}

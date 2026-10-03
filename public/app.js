@@ -1,0 +1,2418 @@
+'use strict';
+
+/* =========================================================
+   地产大亨 · 客户端
+   ========================================================= */
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
+
+const HOP_MS = 165;
+const AVATARS = ['🐼', '🦊', '🐯', '🐰', '🐨', '🐵', '🦁', '🐸'];
+// 与服务端 engine.js 保持一致：避开红/绿（红=旅馆、绿=房屋）
+const COLORS = ['#6366f1', '#3b82f6', '#06b6d4', '#f59e0b', '#a855f7', '#d946ef', '#ec4899', '#94a3b8'];
+
+const socket = io({ reconnectionDelay: 600, reconnectionDelayMax: 4000 });
+
+let BOARD = [];
+let GROUPS = {};
+let S = null;            // 服务器权威状态
+let myId = null;
+let myToken = localStorage.getItem('mpg_token') || null;
+// 上次所在的房间号：切后台被系统回收、刷新页面、重开浏览器后，靠它自动回到牌桌
+let roomId = localStorage.getItem('mpg_room') || null;
+let joinedOnce = false;
+let everConnected = false;      // 区分「页面刚加载就自动回房」和「网络断了又接上」
+let resuming = false;           // 回房请求进行中，避免 connect / visibilitychange 重复发
+let joinedSocketId = null;      // 已经在这条 socket 连接上回过房（换个 id 就得重新 join）
+let soundOn = localStorage.getItem('mpg_sound') !== '0';
+let bankOpen = false;     // 🏦 银行面板开着吗（状态刷新时用它决定要不要重绘）
+let bankDraft = null;     // 银行输入框草稿，重绘时不丢玩家已经填的数字
+
+const tileEls = [];
+const tokenEls = {};
+const vpos = {};          // 视觉位置（用于动画）
+const animating = new Set();
+let boardBuilt = false;
+let chatUnread = 0;
+let activeTab = 'log';
+
+/* =========================================================
+   小工具
+   ========================================================= */
+const fmt = (n) => '¥' + Number(n || 0).toLocaleString('zh-CN');
+const el = (tag, cls, html) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (html != null) e.innerHTML = html;
+  return e;
+};
+
+function toast(text, kind = '', ms = 2200) {
+  const t = el('div', 'toast ' + kind, text);
+  $('#toasts').appendChild(t);
+  setTimeout(() => {
+    t.classList.add('fadeout');
+    setTimeout(() => t.remove(), 320);
+  }, ms);
+}
+
+/* ---- 音效（WebAudio 合成，无外部资源） ---- */
+let actx = null;
+function beep(freq, dur = 0.09, type = 'sine', gain = 0.05) {
+  if (!soundOn) return;
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = actx.createOscillator();
+    const g = actx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(freq, actx.currentTime);
+    g.gain.setValueAtTime(gain, actx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime + dur);
+    o.connect(g).connect(actx.destination);
+    o.start();
+    o.stop(actx.currentTime + dur);
+  } catch (e) { /* ignore */ }
+}
+const sfx = {
+  dice: () => { beep(320, 0.06, 'square', 0.04); setTimeout(() => beep(480, 0.07, 'square', 0.04), 110); },
+  hop: () => beep(680, 0.045, 'triangle', 0.028),
+  coin: () => { beep(880, 0.07, 'sine', 0.05); setTimeout(() => beep(1320, 0.1, 'sine', 0.04), 70); },
+  pay: () => { beep(420, 0.09, 'sawtooth', 0.035); setTimeout(() => beep(300, 0.12, 'sawtooth', 0.03), 90); },
+  buy: () => { [523, 659, 784].forEach((f, i) => setTimeout(() => beep(f, 0.12, 'sine', 0.045), i * 80)); },
+  build: () => { [392, 523, 659, 880].forEach((f, i) => setTimeout(() => beep(f, 0.13, 'triangle', 0.05), i * 70)); },
+  bad: () => { beep(200, 0.18, 'sawtooth', 0.045); },
+  notice: () => { [660, 990].forEach((f, i) => setTimeout(() => beep(f, 0.1, 'triangle', 0.042), i * 95)); },
+  win: () => { [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => beep(f, 0.22, 'sine', 0.05), i * 130)); }
+};
+
+/* =========================================================
+   大厅
+   ========================================================= */
+let pickedAvatar = AVATARS[Math.floor(Math.random() * AVATARS.length)];
+
+function initLobby() {
+  const picker = $('#avatarPick');
+  picker.innerHTML = '';
+  AVATARS.forEach((a, i) => {
+    const b = el('button', a === pickedAvatar ? 'on' : '', a);
+    b.onclick = () => {
+      pickedAvatar = a;
+      $$('#avatarPick button').forEach((x) => x.classList.remove('on'));
+      b.classList.add('on');
+      beep(600, 0.05, 'sine', 0.03);
+    };
+    picker.appendChild(b);
+  });
+
+  $('#nameInput').value = localStorage.getItem('mpg_name') || '';
+  const urlRoom = new URLSearchParams(location.search).get('room');
+  if (urlRoom) $('#codeInput').value = urlRoom.toUpperCase();
+  updateResumeBtn();
+}
+
+/* =========================================================
+   上一局存档 / 自动回房
+   以前只有「页面没关、socket 自己重连上」才回得去：一旦切到后台被系统回收、
+   或者手动刷新了页面，roomId 和 token 只存在内存里，回来就只剩一个首页，
+   连牌桌的门都找不到。现在把房间号也存进 localStorage，并给首页一个入口。
+   ========================================================= */
+
+function rememberRoom(rid) {
+  if (!rid) return;
+  roomId = rid;
+  try { localStorage.setItem('mpg_room', String(rid)); } catch (e) { /* 隐私模式下忽略 */ }
+  updateResumeBtn();
+}
+
+function forgetRoom() {
+  roomId = null;
+  try { localStorage.removeItem('mpg_room'); } catch (e) { /* ignore */ }
+  updateResumeBtn();
+}
+
+/** 首页「继续上一局」按钮：只有手里确实存着一局时才露面 */
+function updateResumeBtn() {
+  const btn = $('#btnResume');
+  if (!btn) return;
+  const rid = roomId || localStorage.getItem('mpg_room');
+  btn.classList.toggle('hidden', !rid);
+  const sub = $('#resumeSub');
+  if (sub && rid) sub.textContent = `房间 ${rid} · 回到刚才的牌桌，不用重新加入`;
+}
+
+/** 有存档就自动回到原来的房间；房间已散场则清掉存档，免得首页挂着一条回不去的入口 */
+function tryResumeRoom(firstLoad) {
+  // 服务端只认最近一次 bind 的 socketId，所以【换了一条连接就必须重新 join 一次】，
+  // 不能因为「内存里还留着 S」就以为已经在牌桌上（那正是切后台回来收不到状态的原因）
+  if (resuming || !socket.connected) return;
+  if (joinedSocketId && joinedSocketId === socket.id) return;
+  const rid = roomId || localStorage.getItem('mpg_room');
+  const tk = myToken || localStorage.getItem('mpg_token');
+  if (!rid || !tk) return;
+  resuming = true;
+  socket.emit('room:join', { roomId: rid, token: tk, name: myName(), emoji: pickedAvatar }, (res) => {
+    resuming = false;
+    if (res && !res.error) {
+      joinedSocketId = socket.id;
+      return toast(firstLoad ? '已回到上一局' : '已重新连接', 'good');
+    }
+    forgetRoom();
+    if (!firstLoad) toast('原来的房间已经结束了', 'bad');
+  });
+}
+
+function myName() {
+  const v = ($('#nameInput').value || '').trim();
+  return v || '玩家' + Math.floor(Math.random() * 900 + 100);
+}
+
+$('#btnCreate').onclick = () => {
+  localStorage.setItem('mpg_name', myName());
+  socket.emit('room:create', { name: myName(), emoji: pickedAvatar, token: myToken }, (res) => {
+    if (res && res.error) return toast(res.error, 'bad');
+    afterEnter(res);
+  });
+};
+
+$('#btnJoin').onclick = () => {
+  const code = ($('#codeInput').value || '').trim().toUpperCase();
+  if (code.length < 4) return toast('请输入 4 位房间号', 'bad');
+  localStorage.setItem('mpg_name', myName());
+  socket.emit('room:join', { roomId: code, name: myName(), emoji: pickedAvatar, token: myToken }, (res) => {
+    if (res && res.error) return toast(res.error, 'bad');
+    afterEnter(res);
+  });
+};
+
+$('#codeInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#btnJoin').click(); });
+$('#nameInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#btnCreate').click(); });
+
+function afterEnter(res) {
+  if (!res) return;
+  myToken = res.token;
+  localStorage.setItem('mpg_token', myToken);
+  roomId = res.roomId;
+  joinedOnce = true;
+  rememberRoom(res.roomId);
+  $('#lobbyHome').classList.add('hidden');
+  $('#lobbyRoom').classList.remove('hidden');
+  beep(700, 0.09, 'sine', 0.04);
+}
+
+/* 首页「继续上一局」：手动回到存档里的牌桌（自动回房失败时的兜底入口） */
+$('#btnResume').onclick = () => {
+  const rid = roomId || localStorage.getItem('mpg_room');
+  const tk = myToken || localStorage.getItem('mpg_token');
+  if (!rid || !tk) return toast('没有可以继续的对局', 'bad');
+  if (!socket.connected) socket.connect();
+  localStorage.setItem('mpg_name', myName());
+  socket.emit('room:join', { roomId: rid, token: tk, name: myName(), emoji: pickedAvatar }, (res) => {
+    if (res && res.error) { forgetRoom(); return toast(res.error, 'bad'); }
+    afterEnter(res);
+  });
+};
+
+$('#btnCopyCode').onclick = () => {
+  const url = `${location.origin}${location.pathname}?room=${roomId}`;
+  navigator.clipboard?.writeText(url).then(
+    () => toast('已复制邀请链接，发给朋友吧', 'good'),
+    () => toast('房间号：' + roomId, 'gold')
+  );
+};
+
+$('#btnLeaveRoom').onclick = () => {
+  forgetRoom();                       // 先清存档再跳走，否则刷新后会被自动拉回房间
+  socket.emit('room:leave');
+  location.href = location.pathname;
+};
+
+$('#btnReady').onclick = () => {
+  const me = S && S.players.find((p) => p.id === myId);
+  socket.emit('player:ready', !(me && me.ready));
+};
+
+$('#btnStart').onclick = () => socket.emit('game:start');
+$('#btnAddBot').onclick = () => {
+  socket.emit('room:addBot');
+  beep(520, 0.08, 'sine', 0.04);
+};
+
+// 人机难度（大厅二选一）：房主能点，其他人只读
+$('#diffPick').querySelectorAll('[data-diff]').forEach((b) => {
+  b.onclick = () => {
+    if (!S || S.hostId !== myId) return;
+    socket.emit('room:difficulty', b.dataset.diff);
+    beep(460, 0.06, 'sine', 0.03);
+  };
+});
+$('#btnQuit').onclick = () => {
+  if (confirm('确定要退出本局吗？')) {
+    forgetRoom();                     // 主动退出 = 不用再回来，存档一并清掉
+    socket.emit('room:leave');
+    location.href = location.pathname;
+  }
+};
+
+$('#btnSound').onclick = () => {
+  soundOn = !soundOn;
+  localStorage.setItem('mpg_sound', soundOn ? '1' : '0');
+  $('#btnSound').textContent = soundOn ? '🔊' : '🔇';
+};
+$('#btnSound').textContent = soundOn ? '🔊' : '🔇';
+
+$('#btnHelp').onclick = showRules;
+$('#btnMarket').onclick = () => openMarket();
+$('#btnBank').onclick = () => openBank();
+$('#btnAuto').onclick = () => toggleAuto();
+
+/* ---- 大厅内的玩家列表 ---- */
+function renderLobby() {
+  if (!S) return;
+  $('#roomCode').textContent = S.id;
+  const alive = S.players.filter((p) => !p.left);
+  $('#roomCount').textContent = alive.length;
+  const list = $('#roomPlayers');
+  list.innerHTML = '';
+  alive.forEach((p) => {
+    const row = el('div', 'room-player' + (p.isBot ? ' is-bot' : ''));
+    row.innerHTML = `
+      <div class="rp-av" style="box-shadow:0 0 0 2px ${p.color}">${p.emoji}</div>
+      <div class="rp-name">${esc(p.name)}${p.id === myId ? ' <span class="muted">(你)</span>' : ''}</div>
+      ${p.isBot ? '<span class="rp-tag bot">🤖 人机</span>' : ''}
+      ${p.isHost ? '<span class="rp-tag host">房主</span>' : ''}
+      ${p.isBot ? '' : (p.ready ? '<span class="rp-tag ready">已准备</span>' : '<span class="rp-tag">未准备</span>')}
+      ${p.id !== myId && S.hostId === myId ? `<button class="mini-btn danger" data-kick="${p.id}">${p.isBot ? '移除' : '踢出'}</button>` : ''}
+    `;
+    list.appendChild(row);
+  });
+  list.querySelectorAll('[data-kick]').forEach((b) => {
+    b.onclick = () => socket.emit('player:kick', b.dataset.kick);
+  });
+
+  const count = alive.length;
+  const bots = alive.filter((p) => p.isBot).length;
+  const humans = count - bots;
+  const me = S.players.find((p) => p.id === myId);
+  const isHost = S.hostId === myId;
+  $('#btnStart').classList.toggle('hidden', !isHost);
+  $('#btnReady').classList.toggle('hidden', isHost);
+  $('#btnAddBot').classList.toggle('hidden', !isHost);
+  $('#btnAddBot').disabled = count >= S.maxPlayers;
+
+  // 人机难度：大厅里所有人都看得到，只有房主能改（开局后锁定）
+  const diff = S.difficulty === 'casual' ? 'casual' : 'standard';
+  const diffPick = $('#diffPick');
+  diffPick.classList.remove('hidden');
+  diffPick.classList.toggle('readonly', !isHost);
+  diffPick.querySelectorAll('[data-diff]').forEach((b) => {
+    b.classList.toggle('on', b.dataset.diff === diff);
+    b.disabled = !isHost;
+  });
+  $('#diffHint').textContent = diff === 'casual'
+    ? '人机让着玩：不抢地、不加盖'
+    : '人机会抢关键地、会加盖';
+  $('#btnReady').textContent = me && me.ready ? '取消准备' : '准备';
+  $('#btnStart').disabled = count < 2;
+
+  if (isHost) {
+    if (count < 2) {
+      $('#roomHint').innerHTML = humans === 1
+        ? '一个人也能玩 —— 点「+ 添加人机」马上开局'
+        : '至少需要 2 名玩家才能开始';
+    } else {
+      $('#roomHint').textContent = `人齐了，随时可以开始（真人 ${humans} · 人机 ${bots}）`;
+    }
+  } else {
+    $('#roomHint').textContent = '等待房主开始游戏';
+  }
+  $('#readyHint').textContent = `${count}/8 人在房间`;
+}
+
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+/* =========================================================
+   棋盘渲染
+   ========================================================= */
+function gridPos(i) {
+  if (i <= 10) return { row: 11, col: 11 - i };
+  if (i <= 20) return { row: 21 - i, col: 1 };
+  if (i <= 30) return { row: 1, col: i - 19 };
+  return { row: i - 29, col: 11 };
+}
+
+/** 该格在棋盘的哪条边上（决定色带朝向） */
+function sideOf(i) {
+  if (i <= 9) return 'bottom';
+  if (i <= 19) return 'left';
+  if (i <= 29) return 'top';
+  return 'right';
+}
+
+const TILE_META = {
+  go: { icon: '🏁', corner: true },
+  jail: { icon: '🔒', corner: true },
+  parking: { icon: '🅿️', corner: true },
+  gotojail: { icon: '🚔', corner: true },
+  tax: { icon: '🧾' },
+  chance: { icon: '🎴', special: true },
+  chest: { icon: '📦', special: true },
+  railroad: { icon: '🚄' },
+  utility: { icon: '💡' }
+};
+
+/* ---- 建筑等级 / 租金（与服务端 board.js 的 rent 表一致） ---- */
+const LEVEL_NAME = ['无建筑', '1 栋房', '2 栋房', '3 栋房', '4 栋房', '旅馆'];
+const MAX_LEVEL = 5;
+
+/** 某地块当前的过路费：集齐整个街区时，所有档位（含旅馆）都翻倍 */
+function rentAt(tile, cell, ownerId) {
+  if (!tile || !tile.rent) return 0;
+  const lv = Math.min(cell && cell.houses ? cell.houses : 0, MAX_LEVEL);
+  return tile.rent[lv] * (ownsWholeGroup(tile, ownerId) ? 2 : 1);
+}
+
+/** 这个街区的全部地块是否都归 ownerId 所有（无主 / 没传 owner 一律 false） */
+function ownsWholeGroup(tile, ownerId) {
+  if (!tile || !tile.group || !ownerId) return false;
+  return BOARD.filter((t) => t.group === tile.group).every((t) => (S.board[t.i] || {}).owner === ownerId);
+}
+
+function buildBoard() {  const wrap = $('#tiles');
+  wrap.innerHTML = '';
+  tileEls.length = 0;
+
+  BOARD.forEach((t) => {
+    const { row, col } = gridPos(t.i);
+    const meta = TILE_META[t.type] || {};
+    const e = el('div', 'tile' + (meta.corner ? ' corner' : '') + (meta.special ? ' special' : ''));
+    e.style.gridRow = row;
+    e.style.gridColumn = col;
+    e.dataset.i = t.i;
+    if (!meta.corner) e.dataset.side = sideOf(t.i);
+
+    let inner = '';
+    const band = (bg) => `<div class="t-band" style="background:${bg}"></div>`;
+    // 4 字及以上的名字在窄屏格子里会自动缩小字号
+    const nm = (s) => `<div class="t-name${String(s).length >= 4 ? ' long' : ''}">${s}</div>`;
+
+    if (t.type === 'property') {
+      inner += band(t.color);
+      inner += `<div class="t-body">${nm(t.short)}<div class="t-price">${t.price}</div></div>`;
+    } else if (t.type === 'railroad') {
+      inner += band('linear-gradient(90deg,#475569,#94a3b8)');
+      inner += `<div class="t-body">${nm(t.short)}<div class="t-price">${t.price}</div></div>`;
+    } else if (t.type === 'utility') {
+      inner += band('linear-gradient(90deg,#0ea5e9,#67e8f9)');
+      inner += `<div class="t-body">${nm(t.short)}<div class="t-price">${t.price}</div></div>`;
+    } else if (t.type === 'tax') {
+      inner += `<div class="t-body"><div class="t-icon">${meta.icon}</div>${nm(t.short)}<div class="t-price">-${t.amount}</div></div>`;
+    } else if (meta.corner) {
+      inner += `<div class="t-body"><div class="t-icon">${meta.icon}</div>${nm(t.short)}</div>`;
+    } else {
+      inner += `<div class="t-body"><div class="t-icon">${meta.icon}</div>${nm(t.short)}</div>`;
+    }
+    e.innerHTML = inner;
+    e.onclick = () => openTileInfo(t.i);
+    wrap.appendChild(e);
+    tileEls[t.i] = e;
+  });
+  boardBuilt = true;
+  requestAnimationFrame(() => positionTokens());
+}
+
+function updateBoard() {
+  if (!boardBuilt || !S) return;
+  S.board.forEach((cell, i) => {
+    const e = tileEls[i];
+    if (!e) return;
+    const owner = cell.owner ? S.players.find((p) => p.id === cell.owner) : null;
+    if (owner) {
+      e.classList.add('owned');
+      e.style.setProperty('--oc', owner.color);
+    } else {
+      e.classList.remove('owned');
+      e.style.removeProperty('--oc');
+    }
+    e.classList.toggle('mortgaged', !!cell.mortgaged);
+    e.classList.toggle('listed', !!listingOf(i));
+
+    // 建筑
+    const old = e.querySelector('.houses');
+    if (old) old.remove();
+    if (cell.houses > 0) {
+      const h = el('div', 'houses');
+      if (cell.houses === 5) {
+        h.innerHTML = '<i class="hotel"></i>';
+      } else {
+        h.innerHTML = Array.from({ length: cell.houses }, () => '<i></i>').join('');
+      }
+      e.appendChild(h);
+    }
+  });
+
+  // 高亮当前待处理的地块（购买 / 加盖）
+  $$('#tiles .tile.hl').forEach((x) => x.classList.remove('hl'));
+  if (S.pending && (S.pending.type === 'buy' || S.pending.type === 'build') && S.pending.playerId === myId) {
+    tileEls[S.pending.tile]?.classList.add('hl');
+  }
+}
+
+/* ---- 棋子 ---- */
+function syncTokens() {
+  if (!S) return;
+  S.players.forEach((p) => {
+    if (p.left || p.bankrupt) {
+      if (tokenEls[p.id]) { tokenEls[p.id].style.display = 'none'; }
+      return;
+    }
+    let e = tokenEls[p.id];
+    if (!e) {
+      e = el('div', 'token', p.emoji);
+      e.dataset.pid = p.id;
+      $('#tokenLayer').appendChild(e);
+      tokenEls[p.id] = e;
+    }
+    e.style.display = '';
+    e.textContent = p.emoji;
+    e.style.setProperty('--tc', p.color);
+    e.classList.toggle('jailed', p.jail);
+    if (!animating.has(p.id)) vpos[p.id] = p.pos;
+  });
+  const cur = S.players[S.turnIndex];
+  Object.entries(tokenEls).forEach(([pid, e]) => {
+    e.classList.toggle('turn', !!cur && cur.id === pid && S.phase === 'playing');
+  });
+  positionTokens();
+}
+
+function positionTokens() {
+  if (!S || !boardBuilt) return;
+  const boardRect = $('#board').getBoundingClientRect();
+  const byTile = {};
+  S.players.forEach((p) => {
+    if (p.left || p.bankrupt) return;
+    const idx = vpos[p.id] != null ? vpos[p.id] : p.pos;
+    (byTile[idx] = byTile[idx] || []).push(p);
+  });
+
+  Object.entries(byTile).forEach(([tileIdx, list]) => {
+    const tile = tileEls[tileIdx];
+    if (!tile) return;
+    const r = tile.getBoundingClientRect();
+    const cx = r.left - boardRect.left + r.width / 2;
+    const cy = r.top - boardRect.top + r.height / 2;
+    const n = list.length;
+    const cols = n <= 1 ? 1 : 2;
+    const rows = Math.ceil(n / cols);
+    const off = Math.min(10, r.width * 0.24);
+    list.forEach((p, k) => {
+      const e = tokenEls[p.id];
+      if (!e) return;
+      const col = k % cols;
+      const row = Math.floor(k / cols);
+      const dx = (col - (cols - 1) / 2) * off * 2;
+      const dy = (row - (rows - 1) / 2) * off * 2;
+      e.style.transform = `translate(${cx + dx}px, ${cy + dy}px)`;
+    });
+  });
+}
+
+async function animateMove(playerId, path, teleport) {
+  animating.add(playerId);
+  const e = tokenEls[playerId];
+  if (e) e.classList.add('moving');
+  if (teleport) {
+    vpos[playerId] = path[path.length - 1];
+    positionTokens();
+    await sleep(340);
+  } else {
+    for (const idx of path) {
+      vpos[playerId] = idx;
+      positionTokens();
+      sfx.hop();
+      await sleep(HOP_MS);
+    }
+  }
+  if (e) e.classList.remove('moving');
+  positionTokens();
+  animating.delete(playerId);
+}
+
+/* =========================================================
+   玩家面板
+   ========================================================= */
+function renderPlayers() {
+  if (!S) return;
+  const max = Math.max(1, ...S.players.map((p) => p.money));
+  const list = $('#playersList');
+  list.innerHTML = '';
+
+  S.players.forEach((p, idx) => {
+    const cur = idx === S.turnIndex && S.phase === 'playing';
+    const card = el('div', 'pcard' + (cur ? ' active' : '') + (p.bankrupt ? ' bankrupt' : '') + (!p.connected ? ' offline' : ''));
+    const props = S.board.map((c, i) => ({ c, i })).filter((x) => x.c.owner === p.id);
+
+    const chips = props.map(({ c, i }) => {
+      const t = BOARD[i];
+      let badge = '';
+      let hcls = '';
+      if (c.houses === 5) { badge = ' 🏨'; hcls = ' has-hotel'; }
+      else if (c.houses > 0) { badge = ' ' + '🏠'.repeat(c.houses); hcls = ' has-house'; }
+      return `<div class="prop-chip${c.mortgaged ? ' mort' : ''}${hcls}" style="--pc:${t.color || '#64748b'}" title="${t.short}">${t.short}${badge}</div>`;
+    }).join('');
+
+    // 窄屏用 emoji 角标替代一整排标签，卡片才能压到一行高
+    const marks = [
+      p.isBot ? '🤖' : (p.auto && !p.bankrupt ? '🛡' : ''),
+      p.jail ? '🔒' : '',
+      p.loan ? '🏦' : '',
+      (!p.isBot && !p.auto && !p.connected && !p.left) ? '💤' : ''
+    ].filter(Boolean).join('');
+
+    card.innerHTML = `
+      <div class="pc-head">
+        <div class="pc-av" style="box-shadow:0 0 0 2px ${p.color}">${p.emoji}</div>
+        <div class="pc-name">
+          <b><i class="pc-marks">${marks}</i>${esc(p.name)}${p.id === myId ? ' ·你' : ''}</b>
+          <span>总资产 ${fmt(p.netWorth)}</span>
+        </div>
+        <div class="pc-money">${p.bankrupt ? '出局' : fmt(p.money)}</div>
+      </div>
+      <div class="pc-bar"><i style="width:${p.bankrupt ? 0 : Math.max(4, (p.money / max) * 100)}%;background:linear-gradient(90deg,${p.color},${p.color}aa)"></i></div>
+      ${props.length ? `<div class="pc-props">${chips}</div>` : '<div class="pc-props empty">暂无地产</div>'}
+      <div class="pc-tags">
+        ${cur ? '<span class="tag" style="background:rgba(245,196,81,.2);color:#f5c451">行动中</span>' : ''}
+        ${p.isBot ? '<span class="tag bot">🤖 人机</span>' : ''}
+        ${p.jail ? `<span class="tag jail">监狱 ${p.jailTurns}/3</span>` : ''}
+        ${p.jailCards > 0 ? `<span class="tag card">出狱卡 ×${p.jailCards}</span>` : ''}
+        ${p.loan ? `<span class="tag loan" title="银行贷款，还清前不能再借">🏦 欠 ${fmt(p.loan.amount)}</span>` : ''}
+        ${p.isHost ? '<span class="tag">房主</span>' : ''}
+        ${!p.isBot && p.auto && !p.bankrupt ? '<span class="tag managed">🛡 托管中</span>' : ''}
+        ${!p.isBot && !p.connected && !p.left ? '<span class="tag jail">💤 掉线</span>' : ''}
+      </div>
+    `;
+    card.title = '查看资产明细';
+    card.onclick = () => openPlayerInfo(p.id);
+    list.appendChild(card);
+  });
+
+  // 卡条横向溢出时才提示可滑动
+  requestAnimationFrame(() => {
+    const pl = $('#playersList');
+    if (pl) $('#playersPanel').classList.toggle('scrollable', pl.scrollWidth > pl.clientWidth + 2);
+  });
+}
+
+/* ---- 单个玩家的资产明细（手机上点玩家卡弹出） ---- */
+/* =========================================================
+   资产：抵押 / 赎回 / 拆房（玩家信息面板里操作）
+   ========================================================= */
+
+/** 抵押能拿到多少：地皮原价的半价 */
+const mortgageValue = (t) => Math.floor(t.price / 2);
+/**
+ * 赎回要付多少：半价 + 10% 手续费（防止「随手抵押、回头原价赎回」变成无息贷款）。
+ * 用整数运算：`price * 0.55` 在 price=100 时会因浮点误差算出 56，正确值是 55。
+ */
+const redeemCost = (t) => Math.ceil((t.price * 11) / 20);
+/** 拆一级回收多少：建筑费的一半 */
+const demolishRefund = (t) => Math.floor(GROUPS[t.group].houseCost / 2);
+
+/** 只有「自己的面板 + 自己的回合 + 对局进行中」才允许动资产 */
+function canManageAssets(p) {
+  if (!S || !p || S.phase !== 'playing' || p.bankrupt) return false;
+  if (p.id !== myId) return false;
+  const cur = S.players[S.turnIndex];
+  return !!cur && cur.id === myId && !cur.bankrupt;
+}
+
+/** 与服务端 mortgage() 的守卫保持一致，仅用于交互提示 */
+function mortgageBlockReason(idx) {
+  const t = BOARD[idx], cell = S.board[idx];
+  if (!t || !cell || cell.mortgaged) return '已抵押';
+  if (cell.houses > 0) return '先拆掉这块地上的建筑';
+  if (t.group && BOARD.filter((x) => x.group === t.group).some((x) => (S.board[x.i] || {}).houses > 0)) {
+    return '同街区还有建筑，得先拆完';
+  }
+  return null;
+}
+
+/** 与服务端 sellHouse() 的守卫保持一致，仅用于交互提示 */
+function demolishBlockReason(idx) {
+  const t = BOARD[idx], cell = S.board[idx];
+  if (!t || !cell || t.type !== 'property' || cell.houses <= 0) return '没有可拆的建筑';
+  const counts = BOARD.filter((x) => x.group === t.group).map((x) => (S.board[x.i] || {}).houses || 0);
+  if (cell.houses < Math.max(...counts)) return '要均衡拆：先拆同街区楼层高的';
+  return null;
+}
+
+function openPlayerInfo(id) {
+  if (!S) return;
+  openModalLive(() => playerInfoHtml(id));
+}
+
+function playerInfoHtml(id) {
+  if (!S) return '';
+  const p = S.players.find((x) => x.id === id);
+  if (!p) return '<p class="mc-sub">玩家已离开房间</p>';
+
+  const props = S.board.map((c, i) => ({ c, i })).filter((x) => x.c.owner === p.id);
+  const canManage = canManageAssets(p);
+  const groups = {};
+  props.forEach(({ c, i }) => {
+    const t = BOARD[i];
+    const key = t.group || (t.type === 'railroad' ? '_rr' : '_ut');
+    const label = t.group ? GROUPS[t.group].label : (t.type === 'railroad' ? '铁路' : '公用事业');
+    const color = t.group ? GROUPS[t.group].color : '#64748b';
+    (groups[key] = groups[key] || { label, color, items: [] }).items.push({ c, t, i });
+  });
+
+  const rows = Object.values(groups).map((g) => {
+    const items = g.items.map(({ c, t, i }) => {
+      const badge = c.houses === 5 ? ' 🏨' : c.houses > 0 ? ' ' + '🏠'.repeat(c.houses) : '';
+      const listed = !!listingOf(i);
+      const clickable = canManage || listed;      // 别人挂出来的地也能点开，直接在详情里买下
+      const cls = `pi-prop${c.mortgaged ? ' mort' : ''}${clickable ? ' can' : ''}${listed ? ' listed' : ''}`;
+      const style = `border-left-color:${g.color}`;
+      const body = `${esc(t.short)}${badge}${listed ? ' 🏷' : ''}`;
+      return clickable
+        ? `<button type="button" class="${cls}" style="${style}" onclick="openAssetManage('${p.id}',${i})">${body}</button>`
+        : `<span class="${cls}" style="${style}">${body}</span>`;
+    }).join('');
+    return `<div class="pi-group">
+      <div class="pi-glabel"><i style="background:${g.color}"></i>${g.label}<span>${g.items.length} 块</span></div>
+      <div class="pi-list">${items}</div>
+    </div>`;
+  }).join('');
+
+  const status = [
+    p.isBot ? '🤖 人机' : '',
+    p.isHost ? '房主' : '',
+    p.jail ? `🔒 监狱 ${p.jailTurns}/3` : '',
+    p.jailCards > 0 ? `🎟 出狱卡 ×${p.jailCards}` : '',
+    p.bankrupt ? '💀 已出局' : '',
+    (!p.isBot && !p.connected && !p.left) ? '💤 托管中' : ''
+  ].filter(Boolean).join(' · ') || '正常';
+
+  // 变现参考：拆光建筑再全抵押，最多能拿到多少
+  const cashable = props.reduce((sum, { c, i }) => {
+    const t = BOARD[i];
+    let v = 0;
+    if (t.type === 'property') v += demolishRefund(t) * c.houses;
+    if (!c.mortgaged) v += mortgageValue(t);
+    return sum + v;
+  }, 0);
+  const mortgagedCount = props.filter((x) => x.c.mortgaged).length;
+
+  return `
+    <div class="pi-head">
+      <div class="pi-av" style="box-shadow:0 0 0 2.5px ${p.color}">${p.emoji}</div>
+      <div style="min-width:0">
+        <h3 class="mc-title" style="margin:0 0 3px">${esc(p.name)}${p.id === myId ? ' <span class="muted">(你)</span>' : ''}</h3>
+        <p class="mc-sub" style="margin:0">${status}</p>
+      </div>
+    </div>
+    <div class="mc-rows" style="margin:14px 0 12px">
+      <div class="mc-row"><span>现金</span><b>${fmt(p.money)}</b></div>
+      <div class="mc-row"><span>总资产</span><b>${fmt(p.netWorth)}</b></div>
+      ${p.loan ? `<div class="mc-row"><span>🏦 银行贷款（已从总资产扣除）</span><b class="bad">-${fmt(p.loan.amount)}</b></div>` : ''}
+      <div class="mc-row"><span>持有地产</span><b>${props.length} 块${mortgagedCount ? ` · 抵押中 ${mortgagedCount}` : ''}</b></div>
+      ${canManage && props.length ? `<div class="mc-row"><span>全部变现可得</span><b class="up">${fmt(cashable)}</b></div>` : ''}
+    </div>
+    ${canManage && props.length ? '<p class="mc-sub pi-tip">👆 点任意一块地，就能<b>抵押换钱</b>、<b>赎回</b>、<b>拆房</b>或<b>挂牌出售</b></p>' : ''}
+    ${!canManage && props.some((x) => listingOf(x.i)) ? '<p class="mc-sub pi-tip">🏷 带此标记的地正在挂牌出售，点开可以直接买下</p>' : ''}
+    ${props.length ? `<div class="pi-groups">${rows}</div>` : '<p class="mc-sub">还没有任何地产</p>'}
+    <div class="mc-actions" style="margin-top:16px">
+      ${p.id === myId && !p.bankrupt ? '<button class="btn btn-blue" onclick="openBank()">🏦 银行</button>' : ''}
+      <button class="btn btn-primary" onclick="closeModal()">知道了</button>
+    </div>
+  `;
+}
+
+/** 单块地的资产管理页 */
+function openAssetManage(playerId, idx) {
+  openModalLive(() => assetManageHtml(playerId, idx));
+}
+
+function assetManageHtml(playerId, idx) {
+  if (!S) return '';
+  const p = S.players.find((x) => x.id === playerId);
+  const t = BOARD[idx];
+  const cell = S.board[idx];
+  if (!p || !t || !cell) return '<p class="mc-sub">数据已变化，请重新打开</p>';
+
+  // 挂牌期间被别人买走 → 这一页的产权前提已经不成立
+  if (cell.owner !== playerId) {
+    const now = S.players.find((x) => x.id === cell.owner);
+    return `<h3 class="mc-title">${esc(t.name)}</h3>
+      <p class="mc-sub">这块地已经易主${now ? `，现在属于 ${now.emoji} ${esc(now.name)}` : ''}。</p>
+      <div class="mc-actions" style="margin-top:16px">
+        <button class="btn btn-primary" onclick="closeModal()">关闭</button>
+      </div>`;
+  }
+
+  const canManage = canManageAssets(p);
+  const lv = cell.houses;
+  const isProp = t.type === 'property';
+  const label = t.group ? GROUPS[t.group].label : (t.type === 'railroad' ? '铁路' : '公用事业');
+  const color = t.group ? GROUPS[t.group].color : '#64748b';
+  // 街区进度 + 整组加成：过路费必须走 rentAt（集齐整组后所有档位都是双倍），
+  // 以前这里直接取 t.rent[lv]，会少掉加成，看着就像「集齐了也没翻倍」。
+  const groupMem = isProp ? BOARD.filter((x) => x.group === t.group) : [];
+  const groupOwned = groupMem.filter((x) => (S.board[x.i] || {}).owner === cell.owner).length;
+  const groupFull = !!cell.owner && groupMem.length > 0 && groupOwned === groupMem.length;
+  const rentNow = isProp ? rentAt(t, cell, cell.owner) : null;
+
+  const rowsHtml = [
+    `<div class="mc-row"><span>${isProp ? '所属街区' : '类型'}</span><b>${label}</b></div>`,
+    isProp ? `<div class="mc-row"><span>街区进度</span><b>${groupOwned}/${groupMem.length}${groupFull ? '　<span class="up">已集齐</span>' : ''}</b></div>` : '',
+    isProp ? `<div class="mc-row"><span>当前等级</span><b>${LEVEL_NAME[lv]}</b></div>` : '',
+    isProp ? `<div class="mc-row"><span>当前过路费</span><b>${fmt(rentNow)}</b></div>` : '',
+    groupFull
+      ? `<div class="mc-row"><span>街区加成</span><b class="up">整组在手 · 所有档位过路费 ×2</b></div>`
+      : '',
+    `<div class="mc-row muted-row"><span>地皮原价</span><b>${fmt(t.price)}</b></div>`,
+    `<div class="mc-row${cell.mortgaged ? '' : ' muted-row'}"><span>抵押可得（半价）</span><b>${fmt(mortgageValue(t))}</b></div>`,
+    `<div class="mc-row${cell.mortgaged ? '' : ' muted-row'}"><span>赎回需付（半价 +10%）</span><b>${fmt(redeemCost(t))}</b></div>`
+  ].filter(Boolean).join('');
+
+  const acts = [];
+  if (canManage) {
+    if (isProp && cell.houses > 0) {
+      acts.push(actBtn(`🔨 拆一级 +${fmt(demolishRefund(t))}`, 'btn-ghost', `mgSell('${p.id}',${idx})`, demolishBlockReason(idx)));
+    }
+    if (!cell.mortgaged) {
+      acts.push(actBtn(`🏦 抵押 +${fmt(mortgageValue(t))}`, 'btn-good', `mgMortgage('${p.id}',${idx})`, mortgageBlockReason(idx)));
+    } else {
+      const cost = redeemCost(t);
+      const why = p.money < cost ? `现金不足（还差 ${fmt(cost - p.money)}）` : null;
+      acts.push(actBtn(`↩ 赎回 -${fmt(cost)}`, 'btn-blue', `mgUnmortgage('${p.id}',${idx})`, why));
+    }
+  }
+
+  const state1 = cell.mortgaged ? '<b class="am-mort">抵押中</b>（这块地收不到过路费）' : (lv === 0 ? '正常，未抵押' : `正常，${LEVEL_NAME[lv]}`);
+
+  /* ---- 交易市场：卖家挂牌区 / 买家买入区 ---- */
+  const listing = listingOf(idx);
+  const isMine = cell.owner === myId;
+  let sellHtml = '';
+  if (isMine && canManage) {
+    if (listing) {
+      const vs = priceVsBase(listing.price, t.price);
+      sellHtml = `<div class="am-sell">
+        <div class="am-sell-head">🏷 正在挂牌出售</div>
+        <div class="am-sell-now">标价 <b>${fmt(listing.price)}</b><span class="mk-tag ${vs.cls}">${vs.text}</span></div>
+        <p class="am-note">${vs.human}随时可能被买走，不用等你的回合。</p>
+        <div class="am-act">
+          <button class="btn btn-ghost" onclick="mgListCancel(${idx})">撤下挂牌</button>
+          <button class="btn btn-blue" onclick="openListingForm('${p.id}',${idx})">修改标价</button>
+        </div>
+      </div>`;
+    } else {
+      const why = cell.mortgaged ? '抵押中的地产要先赎回才能出售'
+        : (isProp && lv > 0) ? '先把这块地上的建筑拆完才能出售' : null;
+      sellHtml = `<div class="am-sell">
+        <div class="am-sell-head">🏷 挂牌出售</div>
+        <p class="am-note">自己定价挂出去，随时可能被买走。<b>人机只按不高于原价收购。</b></p>
+        <div class="am-act">
+          <button class="btn btn-good"${why ? ' disabled' : ''} onclick="openListingForm('${p.id}',${idx})">🏷 挂牌出售</button>
+        </div>
+        ${why ? `<span class="am-why">${why}</span>` : ''}
+      </div>`;
+    }
+  } else if (listing && listing.sellerId === cell.owner) {
+    const vs = priceVsBase(listing.price, t.price);
+    if (isMine) {
+      sellHtml = `<div class="am-sell">
+        <div class="am-sell-head">🏷 正在挂牌出售</div>
+        <div class="am-sell-now">标价 <b>${fmt(listing.price)}</b><span class="mk-tag ${vs.cls}">${vs.text}</span></div>
+        <p class="am-note">卖家可随时撤单或改价。</p>
+      </div>`;
+    } else {
+      const me = S.players.find((x) => x.id === myId);
+      const rich = !!me && me.money >= listing.price;
+      const sale = !!me && !me.bankrupt && S.phase === 'playing';
+      sellHtml = `<div class="am-sell">
+        <div class="am-sell-head">🏷 正在挂牌出售</div>
+        <div class="am-sell-now">标价 <b>${fmt(listing.price)}</b><span class="mk-tag ${vs.cls}">${vs.text}</span></div>
+        <div class="am-act">
+          <button class="btn btn-good"${rich && sale ? '' : ' disabled'} onclick="mgListBuy(${idx})">买下这块地</button>
+        </div>
+        ${!sale ? '<span class="am-why">对局已结束</span>'
+          : rich ? '<span class="am-why ok">你的现金 ' + fmt(me.money) + '，买下后剩 ' + fmt(me.money - listing.price) + '</span>'
+          : `<span class="am-why">现金不足（还差 ${fmt(listing.price - me.money)}）</span>`}
+      </div>`;
+    }
+  }
+
+  return `
+    <div class="am-head">
+      <div class="am-band" style="background:${color}"></div>
+      <div style="min-width:0">
+        <h3 class="mc-title" style="margin:0 0 3px">${esc(t.name)}</h3>
+        <p class="mc-sub" style="margin:0">${esc(p.name)} 的资产 · ${state1}</p>
+      </div>
+    </div>
+    <div class="mc-rows" style="margin:14px 0 0">${rowsHtml}</div>
+    ${sellHtml}
+    ${canManage
+      ? `<div class="am-acts">${acts.join('')}</div>
+         <p class="am-note">
+           · <b>抵押</b>拿半价，赎回付半价 +10%。<br>
+           · <b>拆房</b>每级回收一半建筑费；拆掉的房子要再停到这块地才能重建。<br>
+           · 抵押中收不到过路费；有房子的地要先拆完才能抵押。
+         </p>`
+      : `<p class="am-note">${isMine ? '只有轮到自己回合时，才能操作自己的资产。' : '这是其他玩家的资产，无法直接操作。'}</p>`}
+    <div class="mc-actions" style="margin-top:16px">
+      <button class="btn btn-ghost" onclick="openPlayerInfo('${p.id}')">← 返回资产列表</button>
+      <button class="btn btn-primary" onclick="closeModal()">关闭</button>
+    </div>
+  `;
+}
+
+/** 生成一个资产操作按钮；why 非空时按钮禁用并把原因写在下面（手机上 hover 提示看不到） */
+function actBtn(text, kind, onclick, why) {
+  return `<div class="am-act">
+    <button class="btn ${kind}"${why ? ' disabled' : ''} onclick="${onclick}">${text}</button>
+    ${why ? `<span class="am-why">${why}</span>` : ''}
+  </div>`;
+}
+
+function mgSell(playerId, idx) { socket.emit('sellHouse', idx); }
+function mgMortgage(playerId, idx) { socket.emit('mortgage', idx); }
+function mgUnmortgage(playerId, idx) { socket.emit('unmortgage', idx); }
+window.openPlayerInfo = openPlayerInfo;
+window.openAssetManage = openAssetManage;
+window.mgSell = mgSell;
+window.mgMortgage = mgMortgage;
+window.mgUnmortgage = mgUnmortgage;
+
+/* =========================================================
+   操作栏
+   ========================================================= */
+
+/** 回合倒计时：服务端下发绝对 deadline，前端只负责显示剩余时间 */
+let turnTicker = null;
+function stopTurnTicker() {
+  if (turnTicker) { clearInterval(turnTicker); turnTicker = null; }
+}
+function startTurnTicker() {
+  stopTurnTicker();
+  if (!S || !S.turnDeadline) return;
+  const total = S.turnMs || 60000;
+  const deadline = S.turnDeadline;
+  const tick = () => {
+    const fill = document.getElementById('turnTimerFill');
+    const txt = document.getElementById('turnTimerText');
+    if (!fill || !txt) { stopTurnTicker(); return; }   // 面板已消失
+    const left = Math.max(0, deadline - Date.now());
+    txt.textContent = `剩余 ${Math.ceil(left / 1000)} 秒`;
+    fill.style.width = Math.max(0, Math.min(100, (left / total) * 100)) + '%';
+    fill.classList.toggle('low', left <= 15000);
+    if (left <= 0) stopTurnTicker();
+  };
+  turnTicker = setInterval(tick, 250);
+  tick();
+}
+
+function renderActionBar() {
+  const bar = $('#actionBar');
+  stopTurnTicker();
+  if (!S) return;
+  bar.innerHTML = '';
+  const cur = S.players[S.turnIndex];
+  const me = S.players.find((p) => p.id === myId);
+  const myTurn = cur && cur.id === myId && S.phase === 'playing';
+  bar.classList.toggle('myturn', !!myTurn);
+
+  const msg = (html, cls = '') => {
+    const d = el('div', 'ab-msg ' + cls, html);
+    bar.appendChild(d);
+    return d;
+  };
+
+  /* 回合工具栏：倒计时 + 延时 + 结束回合 —— 只要轮到我，就一直摆在操作栏里 */
+  const extSec = Math.round((S.turnExtendMs || 30000) / 1000);
+  const turnTools = (opts = {}) => {
+    // 倒计时 + 延时：轮到我时服务端一定会下发 deadline
+    if (S.turnDeadline) {
+      const box = el('div', 'ab-turn');
+      box.innerHTML =
+        `<span class="ab-timer-txt" id="turnTimerText">剩余 -- 秒</span>` +
+        `<span class="ab-timer-bar"><span id="turnTimerFill"></span></span>`;
+      bar.appendChild(box);
+
+      const ext = el('button', 'btn btn-blue ab-ext', '延时');
+      ext.title = `把本回合倒计时往后推 ${extSec} 秒，可以反复点`;
+      ext.onclick = () => socket.emit('turn:extend');
+      bar.appendChild(ext);
+      startTurnTicker();
+    }
+
+    if (opts.hideEnd) return;    // 欠款期间不给「结束回合」，先把账结清
+
+    // 结束回合：必须掷过骰子才解禁（没掷就结束，等于白亏一个回合）
+    const rolled = !!S.dice[0];
+    const end = el('button', 'btn btn-primary', '结束回合');
+    if (rolled) {
+      end.title = '随时都能结束本回合';
+    } else {
+      end.disabled = true;
+      end.title = '先掷一次骰子，才能结束回合';
+    }
+    end.onclick = () => socket.emit('turn:end');
+    bar.appendChild(end);
+  };
+
+  if (S.phase === 'ended') {
+    const alive = S.players.filter((p) => !p.bankrupt && !p.left);
+    msg(`🏆 本局结束${alive[0] ? '，赢家：<b>' + esc(alive[0].name) + '</b>' : ''}`);
+    if (S.hostId === myId) {
+      const b = el('button', 'btn btn-primary', '再来一局');
+      b.onclick = () => socket.emit('game:restart');
+      bar.appendChild(b);
+    }
+    return;
+  }
+
+  // 托管中：操作栏变成一张「AI 正在替你打」的牌子，随时可以接管
+  if (me && me.auto && !me.bankrupt) {
+    msg('🤖 <b>托管中</b>，AI 替你掷骰、买地、加盖', 'ab-auto');
+    const b = el('button', 'btn btn-primary', '接管');
+    b.onclick = () => socket.emit('auto', false);
+    bar.appendChild(b);
+    return;
+  }
+
+  if (S.busy) {
+    msg('<span class="pulse-dot"></span> 结算中…');
+    return;
+  }
+
+  if (!myTurn) {
+    const debt = S.pending && S.pending.type === 'debt';
+    msg(`<span class="pulse-dot"></span> 等待 <b>${esc(cur?.emoji || '')} ${esc(cur?.name || '')}</b> ${debt ? '筹钱…' : '行动…'}`);
+    if (debt) msg('<span class="muted">· ta 现金不足，正在抵押 / 卖地凑钱</span>');
+    if (me && me.bankrupt) msg('<span class="muted">· 你已出局，可以观战</span>');
+    return;
+  }
+
+  /* ---------------- 下面都是「我的回合」 ---------------- */
+
+  // 现金不足付不起账 → 筹钱面板：抵押 / 拆房 / 挂牌都你自己点，付清前系统一根手指都不碰你的地
+  if (S.pending && S.pending.type === 'debt') {
+    const d = S.pending;
+    const lack = Math.max(0, d.owe - me.money);
+    const who = d.ows.length === 1
+      ? `${d.ows[0].toEmoji || ''} ${esc(d.ows[0].toName)}`
+      : d.ows.map((o) => esc(o.toName)).join('、');
+
+    const box = el('div', 'ab-msg ab-debt');
+    box.innerHTML =
+      `<span class="ab-title">💸 现金不足 · 欠 ${who} <b class="ab-lack">${fmt(d.owe)}</b></span>` +
+      `<span class="ab-meta">你有 <b>${fmt(me.money)}</b>　还差 <b class="ab-lack">${fmt(lack)}</b></span>`;
+    bar.appendChild(box);
+
+    // 名下地产：一块地一个筹码，点一下立刻变现（有房的拆一级、没房的可抵押）
+    const mine = S.board.map((c, i) => ({ c, i })).filter((x) => x.c.owner === myId);
+    if (mine.length) {
+      const strip = el('div', 'ab-chips');
+      mine.forEach(({ c, i }) => {
+        const t = BOARD[i];
+        let label, why, fire;
+        if (c.houses > 0) {
+          label = `🔨 ${t.short} +${fmt(demolishRefund(t))}`;
+          why = demolishBlockReason(i);
+          fire = () => socket.emit('sellHouse', i);
+        } else if (!c.mortgaged) {
+          label = `🏦 ${t.short} +${fmt(mortgageValue(t))}`;
+          why = mortgageBlockReason(i);
+          fire = () => socket.emit('mortgage', i);
+        } else {
+          label = `🏦 ${t.short} 已抵押`;
+          why = '这块地已经押给银行了';
+        }
+        const chip = el('button', 'ab-chip' + (fire && !why ? '' : ' off'), label);
+        if (fire && !why) chip.onclick = fire;
+        else chip.title = why || '这块地暂时变不出钱';
+        strip.appendChild(chip);
+      });
+      bar.appendChild(strip);
+    } else {
+      msg('<span class="muted">名下没有地产可动 —— 只能宣告破产了</span>');
+    }
+
+    const raise = el('button', 'btn btn-blue', '⚡ 一键凑钱');
+    raise.title = '先抵押空置的地、不够再拆房，凑够欠款就停手';
+    raise.onclick = () => socket.emit('debt:raise');
+    bar.appendChild(raise);
+
+    const sell = el('button', 'btn btn-ghost', '🏷 挂牌卖地');
+    sell.title = '自己定价挂出去，人机按原价接、真人也能抢 —— 能拿全价，但地就没了';
+    sell.onclick = () => openDebtListing();
+    bar.appendChild(sell);
+
+    // 🏦 银行的用武之地：先借一笔把账付掉，房子和街区就不用被拆散
+    const minLoan = (S.bank || {}).min || 100;
+    const loanBtn = el('button', 'btn btn-blue', me.loan ? `🏦 已欠 ${fmt(me.loan.amount)}` : '🏦 借款救急');
+    if (me.loan) loanBtn.title = `上一笔还欠 ¥${me.loan.amount}，还清后才能再借（点开可还款）`;
+    else if ((me.loanLimit || 0) < minLoan) {
+      loanBtn.disabled = true;
+      loanBtn.title = '总资产不足，暂时借不到钱';
+    } else loanBtn.title = `最多可借 ¥${me.loanLimit}，每回合末计息 20%，5 回合后强制结清`;
+    loanBtn.onclick = () => openBank();
+    bar.appendChild(loanBtn);
+
+    const pay = el('button', 'btn btn-good', lack > 0 ? `付清 · 还差 ${fmt(lack)}` : `✅ 付清 ${fmt(d.owe)}`);
+    pay.disabled = lack > 0;
+    pay.onclick = () => { sfx.buy(); socket.emit('debt:pay'); };
+    bar.appendChild(pay);
+
+    // 破产是重操作：第一下只「上膛」，第二下才真的发出
+    let armed = false;
+    const bk = el('button', 'btn btn-ghost ab-bankrupt', '💀 宣告破产');
+    bk.title = '实在凑不齐才用；确认后立刻出局，名下地产全归债主';
+    bk.onclick = () => {
+      if (!armed) {
+        armed = true;
+        bk.classList.add('armed');
+        bk.textContent = '再点一次确认破产';
+        return;
+      }
+      socket.emit('debt:bankrupt');
+    };
+    bar.appendChild(bk);
+
+    turnTools({ hideEnd: true });
+    return;
+  }
+
+  // 落在无主地皮上 → 买下 / 放弃。买不起时也能看到面板：先抵押筹钱，回来再买
+  if (S.pending && S.pending.type === 'buy') {
+    const b = S.pending;
+    const lack = b.price - me.money;
+    const broke = lack > 0;
+    msg(
+      `<b>${esc(b.name)}</b> 售价 <b>${fmt(b.price)}</b>　你有 ${fmt(me.money)}` +
+      (broke ? `　<b class="ab-lack">还差 ${fmt(lack)}</b>` : '')
+    );
+    const buy = el('button', 'btn btn-good', broke ? `买不起 · 差 ${fmt(lack)}` : `买下 ${fmt(b.price)}`);
+    buy.disabled = broke;
+    buy.onclick = () => { sfx.buy(); socket.emit('game:buy'); };
+    bar.appendChild(buy);
+
+    if (broke) {
+      const raise = el('button', 'btn btn-blue', '🏦 抵押筹钱');
+      raise.title = '打开自己的资产面板，把地皮抵押给银行换现金，回来就能买';
+      raise.onclick = () => openPlayerInfo(myId);
+      bar.appendChild(raise);
+    } else {
+      const pass = el('button', 'btn btn-ghost', '放弃');
+      pass.onclick = () => socket.emit('game:pass');
+      bar.appendChild(pass);
+    }
+    turnTools();
+    return;
+  }
+
+  // 落在自己的地皮上 → 可以加盖房子 / 升级旅馆
+  // 钱不够 / 同街区不均衡也照样弹这张面板：按钮置灰 + 写清差多少 + 给个抵押筹钱的入口。
+  // 以前这两种情况是直接跳过回合的，玩家会以为「回到自己地皮没反应」是 bug。
+  if (S.pending && S.pending.type === 'build') {
+    const idx = S.pending.tile;
+    const t = BOARD[idx];
+    const cell = S.board[idx] || { houses: 0 };
+    const lv = cell.houses;
+    const cost = GROUPS[t.group].houseCost;
+    // 集齐整组时所有档位翻倍，面板上的「过路费 A → B」必须跟着翻
+    const fullGroup = ownsWholeGroup(t, myId);
+    const rentNow = rentAt(t, cell, myId);
+    const rentNext = (t.rent[lv + 1] || 0) * (fullGroup ? 2 : 1);
+    const nextName = lv + 1 === 5 ? '旅馆' : '房子';
+
+    const reason = S.pending.reason || null;
+    const lack = cost - me.money;
+    const broke = reason === 'money' || (!reason && lack > 0);
+    const balance = reason === 'balance';
+    // 不均衡时替玩家算出「该先给哪一块盖」，光说「要均衡」没人知道点哪
+    let firstShort = null;
+    if (balance && t.group) {
+      const members = BOARD.filter((x) => x.group === t.group).map((x) => x.i);
+      const hs = members.map((i) => ((S.board[i] || {}).houses) || 0);
+      const minH = Math.min(...hs);
+      const pick = members[hs.indexOf(minH)];
+      if (pick != null && pick !== idx) firstShort = BOARD[pick].short;
+    }
+
+    const left = Math.max(0, ((S.pending && S.pending.max) || 2) - ((S.pending && S.pending.used) || 0));
+    const box = el('div', 'ab-msg ab-build');
+    box.innerHTML =
+      `<span class="ab-title">🏗 <b>${esc(t.name)}</b> 加盖${nextName}</span>` +
+      `<span class="ab-meta">${LEVEL_NAME[lv]} → <b>${LEVEL_NAME[lv + 1]}</b></span>` +
+      `<span class="ab-meta">过路费 ${fmt(rentNow)} → <b class="up">${fmt(rentNext)}</b></span>` +
+      `<span class="ab-meta">花费 <b>${fmt(cost)}</b>　余额 ${fmt(me.money)}` +
+        (broke ? `　<b class="ab-lack">还差 ${fmt(lack)}</b>` : '') + `</span>` +
+      `<span class="ab-meta ab-limit">本次还可盖 ${left} 栋</span>` +
+      (balance
+        ? `<span class="ab-meta ab-lack">同街区要均衡推进${firstShort ? `：先给「${esc(firstShort)}」加盖` : ''}</span>`
+        : '');
+    bar.appendChild(box);
+
+    const b = el('button', 'btn btn-good',
+      broke ? `盖不起 · 差 ${fmt(lack)}` : lv === 4 ? `升级旅馆 ${fmt(cost)}` : `加盖房子 ${fmt(cost)}`);
+    b.disabled = broke || balance;
+    b.onclick = () => { sfx.build(); socket.emit('build', idx); };
+    bar.appendChild(b);
+
+    if (broke) {
+      const raise = el('button', 'btn btn-blue', '🏦 抵押筹钱');
+      raise.title = '打开自己的资产面板，把地皮抵押给银行换现金，回来再点加盖';
+      raise.onclick = () => openPlayerInfo(myId);
+      bar.appendChild(raise);
+    }
+
+    const pass = el('button', 'btn btn-ghost', balance ? '知道了' : '不建了');
+    pass.onclick = () => socket.emit('passBuild');
+    bar.appendChild(pass);
+    turnTools();
+    return;
+  }
+
+  if (S.pending && S.pending.type === 'jail') {
+    msg('🔒 你在监狱中，选择出狱方式');
+    if (me.jailCards > 0) {
+      const b = el('button', 'btn btn-ghost', `使用出狱卡 ×${me.jailCards}`);
+      b.onclick = () => socket.emit('jail:card');
+      bar.appendChild(b);
+    }
+    const pay = el('button', 'btn btn-blue', `缴纳保释金 ${fmt(50)}`);
+    pay.disabled = me.money < 50;
+    pay.onclick = () => socket.emit('jail:pay');
+    bar.appendChild(pay);
+    const roll = el('button', 'btn btn-primary', '掷骰求双');
+    roll.onclick = () => socket.emit('jail:roll');
+    bar.appendChild(roll);
+    turnTools();
+    return;
+  }
+
+  const canExtra = !!S.canRollAgain;
+  const rolled = !!S.dice[0];
+  // 一回合只掷一次：掷过骰子又没掷出双数 → 本回合不能再掷，按钮必须置灰，
+  // 亮着会让人以为还能再掷一次（掷了也会被服务端静默丢弃）。
+  const roll = el('button', 'roll-btn', canExtra ? '🎲 再掷一次' : rolled ? '🎲 本回合已掷' : '🎲 掷骰子');
+  if (rolled && !canExtra) {
+    roll.disabled = true;
+    roll.title = '本回合已经掷过骰子了，只有掷出双数才能再掷一次';
+  }
+  roll.onclick = () => {
+    if (S.dice[0]) {
+      $('#die1').classList.add('empty');
+      $('#die2').classList.add('empty');
+    }
+    socket.emit('game:roll');
+  };
+  bar.appendChild(roll);
+  msg(
+    '<span class="muted">' +
+    (rolled
+      ? (canExtra
+        ? '掷出双数，可以再掷一次；也可以直接点「结束回合」'
+        : '本回合已掷过，只有掷出双数才能再掷一次；做完别的事点「结束回合」')
+      : '轮到你了 · 掷骰前进（重复走到自己的地皮才能加盖，一次最多 2 栋）') +
+    '</span>'
+  );
+  turnTools();
+}
+
+/* =========================================================
+   战报 / 聊天
+   ========================================================= */
+function renderLog() {
+  if (!S) return;
+  const pane = $('#logList');
+  const atBottom = pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 40;
+  pane.innerHTML = S.logs.map((l) => {
+    const t = new Date(l.t).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
+    return `<div class="log-item ${l.kind}"><span class="lt">${t}</span>${esc(l.text)}</div>`;
+  }).join('');
+  if (atBottom) pane.scrollTop = pane.scrollHeight;
+}
+
+function renderChat() {
+  if (!S) return;
+  const pane = $('#chatList');
+  const atBottom = pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 40;
+  pane.innerHTML = S.chats.map((c) => `
+    <div class="chat-item${c.id === myId ? ' mine' : ''}">
+      <span class="cn" style="color:${c.color}">${c.emoji} ${esc(c.name)}</span>${esc(c.text)}
+    </div>`).join('');
+  if (atBottom) pane.scrollTop = pane.scrollHeight;
+}
+
+function switchTab(name) {
+  activeTab = name;
+  $$('.tab').forEach((x) => x.classList.toggle('active', x.dataset.tab === name));
+  $('#logPane').classList.toggle('hidden', name !== 'log');
+  $('#chatPane').classList.toggle('hidden', name !== 'chat');
+  if (name === 'chat') {
+    chatUnread = 0;
+    $('#chatDot').classList.add('hidden');
+    updateFeedDot();
+    renderChat();
+  }
+}
+$$('.tab').forEach((t) => { t.onclick = () => switchTab(t.dataset.tab); });
+
+/* ---- 战报 / 聊天抽屉（窄屏用，把这块挪出布局流给棋盘腾地方） ---- */
+const isNarrow = () => window.matchMedia('(max-width: 1024px)').matches;
+const feedOpen = () => $('#sidePanel').classList.contains('open');
+
+function updateFeedDot() {
+  $('#feedDot').classList.toggle('hidden', chatUnread === 0);
+}
+function openFeed() {
+  $('#sidePanel').classList.add('open');
+  $('#drawerMask').classList.remove('hidden');
+  requestAnimationFrame(() => { renderLog(); if (activeTab === 'chat') renderChat(); });
+}
+function closeFeed() {
+  $('#sidePanel').classList.remove('open');
+  $('#drawerMask').classList.add('hidden');
+}
+$('#btnFeed').onclick = () => {
+  if (!isNarrow()) return;          // 宽屏侧栏本来就常驻，不需要抽屉
+  if (feedOpen()) return closeFeed();
+  if (chatUnread > 0) switchTab('chat');
+  openFeed();
+  beep(640, 0.05, 'sine', 0.03);
+};
+$('#btnCloseFeed').onclick = closeFeed;
+$('#drawerMask').onclick = closeFeed;
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && feedOpen()) closeFeed(); });
+
+$('#chatForm').onsubmit = (e) => {
+  e.preventDefault();
+  const v = $('#chatInput').value.trim();
+  if (!v) return;
+  socket.emit('chat', v);
+  $('#chatInput').value = '';
+};
+
+/* =========================================================
+   骰子
+   ========================================================= */
+const PIP_MAP = { 1: [4], 2: [0, 8], 3: [0, 4, 8], 4: [0, 2, 6, 8], 5: [0, 2, 4, 6, 8], 6: [0, 2, 3, 5, 6, 8] };
+
+function initDice() {
+  ['#die1', '#die2'].forEach((s) => {
+    const d = $(s);
+    d.innerHTML = Array.from({ length: 9 }, () => '<i></i>').join('');
+    d.classList.add('empty');
+  });
+}
+
+function setDie(sel, val) {
+  const d = $(sel);
+  d.classList.remove('empty', 'rolling');
+  const pips = PIP_MAP[val] || [];
+  [...d.children].forEach((c, i) => c.classList.toggle('on', pips.includes(i)));
+}
+
+async function rollDiceAnim(values) {
+  sfx.dice();
+  ['#die1', '#die2'].forEach((s) => {
+    const d = $(s);
+    d.classList.remove('empty');
+    d.classList.add('rolling');
+    const i = Math.floor(Math.random() * 6) + 1;
+    const pips = PIP_MAP[i];
+    [...d.children].forEach((c, k) => c.classList.toggle('on', pips.includes(k)));
+  });
+  await sleep(520);
+  setDie('#die1', values[0]);
+  setDie('#die2', values[1]);
+  const d1 = $('#die1'), d2 = $('#die2');
+  d1.classList.remove('rolling'); d2.classList.remove('rolling');
+}
+
+/* =========================================================
+   飘字 / 卡牌 / 弹窗
+   ========================================================= */
+function floatMoney(playerId, amount) {
+  const e = tokenEls[playerId];
+  if (!e) return;
+  const r = e.getBoundingClientRect();
+  const f = el('div', 'float-money ' + (amount >= 0 ? 'plus' : 'minus'), (amount >= 0 ? '+' : '-') + fmt(Math.abs(amount)).slice(1) + '');
+  f.textContent = (amount >= 0 ? '+' : '−') + '¥' + Math.abs(amount).toLocaleString('zh-CN');
+  f.style.left = r.left + r.width / 2 + 'px';
+  f.style.top = r.top + 'px';
+  $('#fxLayer').appendChild(f);
+  setTimeout(() => f.remove(), 1600);
+}
+
+async function showCardPopup(deck, text) {
+  const isChance = deck === 'chance';
+  const pop = el('div', 'card-popup');
+  pop.innerHTML = `
+    <div class="cp-deck">${isChance ? 'CHANCE' : 'COMMUNITY CHEST'}</div>
+    <div class="cp-icon">${isChance ? '🎴' : '📦'}</div>
+    <div class="cp-title">${isChance ? '机会' : '命运'}</div>
+    <div class="cp-text">${esc(text)}</div>
+  `;
+  document.body.appendChild(pop);
+  beep(isChance ? 760 : 620, 0.16, 'sine', 0.045);
+  await sleep(1400);
+  pop.classList.add('out');
+  setTimeout(() => pop.remove(), 360);
+}
+
+/* 当前弹窗的「重绘函数」：收到新 state 后自动重画内容。
+   抵押 / 拆房这类操作往往要连着点好几下，靠关掉重开会很难用。 */
+let liveModal = null;
+
+function openModal(html, opts = {}) {
+  const card = $('#modalCard');
+  card.className = 'modal-card' + (opts.wide ? ' wide' : '') + (opts.cls ? ' ' + opts.cls : '');
+  card.innerHTML = html;
+  $('#modal').classList.remove('hidden');
+  $('#modal').onclick = (e) => { if (e.target.id === 'modal') closeModal(); };
+  liveModal = null;                       // 普通弹窗不跟随刷新（由 openModalLive 再挂上）
+  bankOpen = false;                       // 有别的弹窗顶上来 → 银行面板算关掉了
+  return card;
+}
+function closeModal() { $('#modal').classList.add('hidden'); liveModal = null; bankOpen = false; }
+
+/** 打开一个会跟着 state 自动重绘的弹窗 */
+function openModalLive(render, opts = {}) {
+  openModal(render(), opts);
+  liveModal = { render };
+}
+function refreshLiveModal() {
+  if (!liveModal) return;
+  if ($('#modal').classList.contains('hidden')) { liveModal = null; return; }
+  $('#modalCard').innerHTML = liveModal.render();
+}
+
+/* =========================================================
+   🏦 银行（常驻按钮）：贷款 / 还款
+   规则全部由服务端算（金额、上限、到期日都以 S.players[].loan 为准），
+   前端只负责把「借多少 → 到期要还多少」提前摆给玩家看。
+   ========================================================= */
+
+const BANK_FALLBACK = { min: 100, rate: 1.2, terms: 5, limitRatio: 0.5 };
+
+const bankCfg = () => (S && S.bank) || BANK_FALLBACK;
+const bankMe = () => (S ? S.players.find((p) => p.id === myId) : null);
+/** 计息 n 次后的欠款 —— 与引擎同一套算法（向上取整），别用整数除法省事 */
+const bankAfter = (amount, n) => Math.ceil(amount * Math.pow(bankCfg().rate, n));
+const bankPct = () => Math.round((bankCfg().rate - 1) * 100);
+
+/** 顶栏银行角标：自己有欠款就亮一个点 */
+function renderBankDot() {
+  const me = bankMe();
+  const loan = me && me.loan ? me.loan : null;
+  const dot = $('#bankDot');
+  if (dot) dot.classList.toggle('hidden', !loan);
+  const btn = $('#btnBank');
+  if (btn) btn.title = loan ? `银行 · 欠款 ${fmt(loan.amount)}` : '银行';
+}
+
+function openBank() {
+  if (!S) return;
+  bankDraft = null;
+  openModal(bankHtml());
+  bankOpen = true;          // 必须在 openModal 之后（openModal 会把标记清掉）
+}
+
+/** 服务端推送新状态时刷新面板；用户正在输入就先别动，免得把数字吞掉 */
+function refreshBankIfOpen() {
+  if (!bankOpen) return;
+  const card = $('#modalCard');
+  if (!card || $('#modal').classList.contains('hidden')) { bankOpen = false; return; }
+  const active = document.activeElement;
+  if (active && active.id === 'bankAmount') return;
+  card.innerHTML = bankHtml();
+}
+
+/** 「借 X 会变成什么」的预览，输入时实时更新 */
+function bankPreviewHtml(v) {
+  const B = bankCfg();
+  const n = Math.floor(Number(v));
+  if (!Number.isFinite(n) || n < B.min) {
+    return `<span class="muted">单笔最低 ${fmt(B.min)}</span>`;
+  }
+  const mult = Math.pow(B.rate, B.terms);
+  return `到期需还 <b class="bad">${fmt(Math.ceil(n * mult))}</b>` +
+    `（第 1 回合末 ${fmt(bankAfter(n, 1))} · ${mult.toFixed(2)} 倍）`;
+}
+
+window.setBankDraft = (v) => {
+  bankDraft = v;
+  const out = document.getElementById('bankPreview');
+  if (out) out.innerHTML = bankPreviewHtml(v);
+};
+
+/** 快捷档位：同时改草稿和输入框，预览跟着刷新 */
+window.pickBankAmount = (v) => {
+  const inp = document.getElementById('bankAmount');
+  if (inp) inp.value = v;
+  window.setBankDraft(v);
+};
+
+function bankBorrow() {
+  const raw = bankDraft != null && bankDraft !== ''
+    ? bankDraft
+    : (($('#bankAmount') || {}).value);
+  const v = Math.floor(Number(raw));
+  if (!Number.isFinite(v) || v <= 0) return toast('先填一个借款金额', 'bad');
+  if (sfx && sfx.buy) sfx.buy();
+  socket.emit('bank:loan', v);
+}
+
+function bankRepay() {
+  bankDraft = null;
+  if (sfx && sfx.coin) sfx.coin();
+  socket.emit('bank:repay');
+}
+window.bankBorrow = bankBorrow;
+window.bankRepay = bankRepay;
+
+function bankHtml() {
+  if (!S) return '';
+  const B = bankCfg();
+  const me = bankMe();
+  if (!me) return '<p class="mc-sub">数据已变化，请重新打开</p>';
+
+  const head = `
+    <h3 class="mc-title" style="margin:0 0 5px">🏦 银行</h3>
+    <p class="mc-sub" style="margin:0">贷款每回合末计息 <b>${bankPct()}%</b>（复利 ×${B.rate}），
+      ${B.terms} 回合后强制结清；<b>上一笔没还清就不能再借</b>。</p>`;
+
+  if (me.bankrupt) {
+    return `${head}
+      <p class="mc-sub" style="margin-top:12px">你已经出局了，银行不再受理。</p>
+      <div class="mc-actions"><button class="btn btn-primary" onclick="closeModal()">知道了</button></div>`;
+  }
+
+  /* ---- 有欠款：只显示账单 + 还款 ---- */
+  const loan = me.loan;
+  if (loan) {
+    const left = Math.max(0, B.terms - loan.terms);
+    const due = bankAfter(loan.amount, left);
+    const lack = Math.max(0, loan.amount - me.money);
+    const urgent = left <= 1;
+    return `${head}
+      <div class="mc-rows" style="margin:14px 0 12px">
+        <div class="mc-row"><span>本金</span><b>${fmt(loan.principal)}</b></div>
+        <div class="mc-row mc-row-debt"><span>当前欠款</span><b class="bad">${fmt(loan.amount)}</b></div>
+        <div class="mc-row"><span>已计息</span><b>${loan.terms}/${B.terms} 次</b></div>
+        <div class="mc-row"><span>再来一个回合末</span><b class="bad">${fmt(bankAfter(loan.amount, 1))}</b></div>
+        <div class="mc-row${urgent ? ' mc-row-debt' : ''}">
+          <span>到期需还 · 还剩 ${left} 回合</span><b class="bad">${fmt(due)}</b>
+        </div>
+        <div class="mc-row"><span>你手上的现金</span><b>${fmt(me.money)}</b></div>
+      </div>
+      <p class="mc-sub">${urgent
+        ? '⏰ 下一次回合结束就是强制结清日：届时现金不够，系统会替你抵押、拆房，<b>仍不够就直接破产</b>（名下地产收归银行、不会转给对手）。'
+        : '提前还清没有罚息，随时都能还 —— 每多撑一个回合就多 20%，越早还越便宜。'}</p>
+      <div class="mc-actions">
+        <button class="btn btn-good" onclick="bankRepay()"${lack > 0 ? ' disabled' : ''}>
+          ${lack > 0 ? `还清 · 还差 ${fmt(lack)}` : `✅ 还清 ${fmt(loan.amount)}`}
+        </button>
+        <button class="btn btn-ghost" onclick="closeModal()">稍后再说</button>
+      </div>`;
+  }
+
+  /* ---- 无欠款：借款表单 ---- */
+  const limit = me.loanLimit || 0;
+  const canBorrow = limit >= B.min;
+  const draft = bankDraft != null && bankDraft !== '' && Number.isFinite(Math.floor(Number(bankDraft)))
+    ? Math.max(B.min, Math.min(limit, Math.floor(Number(bankDraft))))
+    : limit;
+
+  const quick = [];
+  const addQuick = (label, val) => {
+    const v = Math.floor(val);
+    if (v >= B.min && v <= limit && !quick.some((q) => q.v === v)) quick.push({ label, v });
+  };
+  addQuick(`借满 ${fmt(limit)}`, limit);
+  addQuick(`一半 ${fmt(limit / 2)}`, limit / 2);
+  addQuick(`最低 ${fmt(B.min)}`, B.min);
+
+  return `${head}
+    <div class="mc-rows" style="margin:14px 0 12px">
+      <div class="mc-row"><span>你的总资产</span><b>${fmt(me.netWorth)}</b></div>
+      <div class="mc-row"><span>可借区间</span><b>${canBorrow ? `${fmt(B.min)} ~ ${fmt(limit)}` : '——'}</b></div>
+      <div class="mc-row"><span>上限算法</span><b>总资产 × ${Math.round(B.limitRatio * 100)}%</b></div>
+    </div>
+    ${canBorrow ? `
+      <div class="field" style="margin-bottom:10px">
+        <label>借多少？</label>
+        <input id="bankAmount" type="number" min="${B.min}" max="${limit}" step="50"
+               value="${draft}" oninput="setBankDraft(this.value)" />
+      </div>
+      <div class="ab-chips" style="margin-bottom:10px">
+        ${quick.map((q) => `<button type="button" class="ab-chip" onclick="pickBankAmount(${q.v})">${q.label}</button>`).join('')}
+      </div>
+      <p class="mc-sub" id="bankPreview">${bankPreviewHtml(draft)}</p>
+      <p class="mc-sub">⚠️ 强制结清时若现金不够，系统会自动抵押、拆房，仍不够就直接破产。</p>
+      <div class="mc-actions">
+        <button class="btn btn-blue" onclick="bankBorrow()">🏦 借入</button>
+        <button class="btn btn-ghost" onclick="closeModal()">先不借</button>
+      </div>
+    ` : `
+      <p class="mc-sub">总资产还太少（可借上限要至少 ${fmt(B.min)}），暂时借不到钱。</p>
+      <div class="mc-actions"><button class="btn btn-primary" onclick="closeModal()">知道了</button></div>
+    `}`;
+}
+
+/* =========================================================
+   交易市场（卖家自定义标价的一口价挂牌）
+   ========================================================= */
+
+/** 某块地上的挂牌（没有则 null） */
+function listingOf(idx) {
+  return S && S.listings ? S.listings.find((l) => l.tile === idx) : null;
+}
+
+/** 标价相对原价的位置，用来决定标签颜色和「人机会不会接」的提示 */
+function priceVsBase(price, base) {
+  const d = price - base;
+  return {
+    d,
+    cls: d > 0 ? 'up' : d < 0 ? 'down' : 'same',
+    text: d > 0 ? `高于原价 ¥${d}` : d < 0 ? `低于原价 ¥${-d}` : '等于原价',
+    human: d > 0 ? '标价高于原价，人机不会收购，只能等真人玩家接手。'
+      : d === 0 ? '正好与原价持平，人机会按原价收购。'
+      : `比原价便宜 ¥${-d}，人机会来抢。`
+  };
+}
+
+/** 顶栏托管按钮：托管中高亮 + 呼吸点 */
+function renderAutoBtn() {
+  const btn = $('#btnAuto');
+  if (!btn) return;
+  const me = S && S.players.find((p) => p.id === myId);
+  const on = !!(me && me.auto && !me.bankrupt);
+  btn.classList.toggle('on', on);
+  btn.title = on ? '托管中 · 点一下接管' : '一键托管：交给 AI 替你打';
+  btn.innerHTML = on ? '🤖<span class="auto-ping"></span>' : '🤖';
+}
+
+function toggleAuto() {
+  const me = S && S.players.find((p) => p.id === myId);
+  if (!me || me.bankrupt || me.left) return;
+  socket.emit('auto', !me.auto);
+}
+
+/** 顶栏市场角标：有人在卖就亮一个点 */
+function renderMarketDot() {
+  const n = S && S.listings ? S.listings.length : 0;
+  const dot = $('#marketDot');
+  if (dot) dot.classList.toggle('hidden', n === 0);
+  const btn = $('#btnMarket');
+  if (btn) btn.title = n ? `交易市场 · ${n} 块在售` : '交易市场';
+}
+
+function openMarket() {
+  if (!S) return;
+  openModalLive(() => marketHtml(), { wide: true });
+}
+
+function marketHtml() {
+  if (!S) return '';
+  const list = (S.listings || []).slice().sort((a, b) => a.price - b.price);
+  const me = S.players.find((p) => p.id === myId);
+
+  const rows = list.map((l) => {
+    const t = BOARD[l.tile];
+    const seller = S.players.find((p) => p.id === l.sellerId);
+    if (!t || !seller) return '';
+    const cell = S.board[l.tile] || { houses: 0 };
+    const vs = priceVsBase(l.price, t.price);
+    const mine = l.sellerId === myId;
+    const rich = !!me && me.money >= l.price;
+    const color = t.color || (t.group ? GROUPS[t.group].color : '#64748b');
+    const badge = cell.houses === 5 ? ' 🏨' : cell.houses > 0 ? ' ' + '🏠'.repeat(cell.houses) : '';
+    return `<div class="mk-row">
+      <div class="mk-band" style="background:${color}"></div>
+      <div class="mk-main">
+        <div class="mk-name">${esc(t.name)}${badge}</div>
+        <div class="mk-sub">卖家 ${seller.emoji} ${esc(seller.name)}${mine ? '（你）' : ''} · 原价 ${fmt(t.price)}</div>
+      </div>
+      <div class="mk-price"><b>${fmt(l.price)}</b><span class="mk-tag ${vs.cls}">${vs.text}</span></div>
+      <div class="mk-act">${
+        mine
+          ? `<button class="btn btn-ghost" onclick="mgListCancel(${l.tile})">撤下</button>`
+          : `<button class="btn btn-good"${rich ? '' : ' disabled'} onclick="mgListBuy(${l.tile})">买下</button>`
+      }</div>
+    </div>`;
+  }).join('');
+
+  return `
+    <h3 class="mc-title">🏷 交易市场</h3>
+    <p class="mc-sub">所有人正在出售的地产 · 点「买下」立刻成交</p>
+    ${list.length ? `<div class="mk-list">${rows}</div>` : '<p class="mc-sub mk-empty">现在还没有任何人在出售地产</p>'}
+    <p class="am-note" style="margin-top:12px">
+      · 卖家自己定价，谁先点「买下」谁得，<b>不用等自己回合</b>。<br>
+      · <b>人机只按不高于原价收购</b>；只有无建筑、无抵押的地能挂牌。
+    </p>
+    <p class="mc-sub">想卖地：点开<b>自己</b>的地 →「🏷 挂牌出售」。</p>
+    <div class="mc-actions" style="margin-top:16px">
+      <button class="btn btn-primary" onclick="closeModal()">关闭</button>
+    </div>
+  `;
+}
+
+/**
+ * 挂单设价。这里刻意用普通弹窗而不是跟随刷新的弹窗：
+ * 别人一行动就会触发 state 重绘，输入框会被 innerHTML 冲掉。
+ */
+function openListingForm(playerId, idx) {
+  const t = BOARD[idx];
+  const cell = S.board[idx];
+  if (!t || !cell) return;
+  const listing = listingOf(idx);
+  const start = listing ? listing.price : t.price;
+  openModal(`
+    <h3 class="mc-title">🏷 ${listing ? '修改标价' : '挂牌出售'}</h3>
+    <p class="mc-sub">${esc(t.name)} · 地皮原价 ${fmt(t.price)}</p>
+    <div class="lp-box">
+      <label class="lp-label">你打算卖多少钱？</label>
+      <div class="lp-input-row">
+        <span class="lp-yen">¥</span>
+        <input id="lpPrice" type="number" inputmode="numeric" min="1" max="99999" value="${start}" data-base="${t.price}" />
+      </div>
+      <div class="lp-quick">
+        <button type="button" class="mini-btn" onclick="lpSet(${t.price})">原价 ${fmt(t.price)}</button>
+        <button type="button" class="mini-btn" onclick="lpSet(${Math.round(t.price * 0.8)})">8 折</button>
+        <button type="button" class="mini-btn" onclick="lpSet(${Math.round(t.price * 0.5)})">半价</button>
+        <button type="button" class="mini-btn" onclick="lpSet(${Math.round(t.price * 1.5)})">加价 50%</button>
+      </div>
+      <p class="am-note lp-note" id="lpNote"></p>
+    </div>
+    <div class="mc-actions" style="margin-top:16px">
+      <button class="btn btn-primary" onclick="lpConfirm(${idx})">${listing ? '更新标价' : '确认挂牌'}</button>
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+    </div>
+  `);
+  lpNote();
+  const input = $('#lpPrice');
+  if (input) {
+    input.oninput = () => lpNote();
+    input.focus();
+    input.select && input.select();
+  }
+}
+
+/** 输入过程中的实时提示：这个价人机会不会接 */
+function lpNote() {
+  const input = $('#lpPrice');
+  const note = $('#lpNote');
+  if (!input || !note) return;
+  const base = Number(input.dataset.base) || 0;
+  const v = Math.round(Number(input.value));
+  if (!Number.isFinite(v) || v <= 0) {
+    note.textContent = '标价要大于 0';
+    note.className = 'am-note lp-note bad';
+    return;
+  }
+  if (v > 99999) {
+    note.textContent = '标价最高 ¥99999';
+    note.className = 'am-note lp-note bad';
+    return;
+  }
+  const vs = priceVsBase(v, base);
+  note.textContent = vs.human;
+  note.className = 'am-note lp-note ' + (vs.d > 0 ? 'warn' : 'good');
+}
+
+function lpSet(v) {
+  const input = $('#lpPrice');
+  if (!input) return;
+  input.value = v;
+  lpNote();
+}
+
+function lpConfirm(idx) {
+  const input = $('#lpPrice');
+  if (!input) return;
+  const v = Math.round(Number(input.value));
+  if (!Number.isFinite(v) || v <= 0) return toast('标价要大于 0', 'bad');
+  if (v > 99999) return toast('标价最高 ¥99999', 'bad');
+  socket.emit('listing:create', { idx, price: v });
+  closeModal();
+}
+
+function mgListBuy(idx) { socket.emit('listing:buy', idx); }
+function mgListCancel(idx) { socket.emit('listing:cancel', idx); }
+
+/** 筹钱面板里的「挂牌卖地」：只有一块可挂就直接开定价框，多块先让你挑一块 */
+function openDebtListing() {
+  if (!S) return;
+  const list = S.board.map((c, i) => ({ c, i })).filter((x) => (
+    x.c.owner === myId && !x.c.mortgaged &&
+    !(BOARD[x.i].type === 'property' && x.c.houses > 0)
+  ));
+  if (!list.length) return toast('没有可挂牌的地：得先把建筑拆完、并把抵押的赎回', 'bad');
+  if (list.length === 1) return openListingForm(myId, list[0].i);
+  openModal(`
+    <h3 class="mc-title">🏷 挂牌卖地</h3>
+    <p class="mc-sub">挑一块挂出去。<b>人机只按不高于原价收购</b>，定太高容易砸手里。</p>
+    <div class="debt-list">
+      ${list.map(({ i }) => {
+        const t = BOARD[i];
+        return `<button class="debt-row" onclick="debtListPick(${i})">` +
+          `<span class="dr-name">${esc(t.name)}</span>` +
+          `<span class="dr-val">原价 ${fmt(t.price)}</span>` +
+        `</button>`;
+      }).join('')}
+    </div>
+    <div class="mc-actions" style="margin-top:16px">
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+    </div>
+  `);
+}
+window.openDebtListing = openDebtListing;
+window.debtListPick = (idx) => openListingForm(myId, Number(idx));
+
+/* ---- 顶部气泡（挂牌公告 + 操作气泡）----------------------------------------
+   两类信息从同一个顶部队列滑入、自动飘走，都不遮棋盘、不夺焦点：
+   1. 挂牌公告（别人挂地）：8 秒，带「买下」按钮，最多并存 2 张，改价 = 换新卡；
+      卖家不收到自己的公告，免得刚点完挂牌又被自己提醒一次。
+   2. 操作气泡（买地 / 抵押 / 赎回 / 加盖 / 拆除）：5 秒，纯播报，最多并存 3 张。
+   ------------------------------------------------------------------------ */
+const NOTICE_MS = 8000;      // 挂牌公告停留多久
+const ACTION_MS = 5000;      // 操作气泡停留多久（比挂牌稍微短一点）
+const NOTICE_MAX = 2;        // 同时最多几张挂牌公告
+const ACTION_MAX = 3;        // 同时最多几张操作气泡
+const notices = [];          // { key, kind:'listing'|'action', info, el, timer }
+
+function closeNotice(key) {
+  const i = notices.findIndex((n) => n.key === key);
+  if (i < 0) return;
+  const [n] = notices.splice(i, 1);
+  clearTimeout(n.timer);
+  n.el.classList.add('out');
+  setTimeout(() => n.el.remove(), 280);
+  syncNoticeLayer();
+}
+
+function clearNotices() {
+  notices.splice(0).forEach((n) => { clearTimeout(n.timer); n.el.remove(); });
+  syncNoticeLayer();
+}
+
+/** 塞进顶部队列：同一类超过上限就把最老的那张挤掉 */
+function pushNotice(n) {
+  notices.push(n);
+  $('#listingNotices').appendChild(n.el);
+  const same = (k) => notices.filter((x) => x.kind === k);
+  const cap = n.kind === 'listing' ? NOTICE_MAX : ACTION_MAX;
+  while (same(n.kind).length > cap) closeNotice(same(n.kind)[0].key);
+  syncNoticeLayer();
+}
+
+function syncNoticeLayer() {
+  const box = $('#listingNotices');
+  if (!box) return;
+  box.classList.toggle('hidden', notices.length === 0);
+  document.body.classList.toggle('has-notice', notices.length > 0);
+  // 量一下公告区实际高度，让 toast 队列整体让位（offsetHeight 不受滑入动画的 transform 影响）
+  const h = notices.length ? box.offsetHeight + 8 : 0;
+  document.body.style.setProperty('--notice-h', h + 'px');
+}
+
+/** 买下按钮的可用态要跟着最新 state 走：别人一行动，我的现金可能就变了 */
+function paintNoticeBuy(n) {
+  const b = n.el.querySelector('.ln-buy');
+  if (!b) return;
+  const me = S && S.players.find((p) => p.id === myId);
+  const have = me ? me.money : 0;
+  const price = n.info.price;
+  if (have >= price) {
+    b.disabled = false;
+    b.textContent = `买下 ${fmt(price)}`;
+    b.title = '立刻按标价买下这块地';
+  } else {
+    b.disabled = true;
+    b.textContent = `还差 ${fmt(price - have)}`;
+    b.title = `现金不足，还差 ${fmt(price - have)}`;
+  }
+}
+
+function refreshNotices() { notices.forEach(paintNoticeBuy); }
+
+function showListingNotice(info) {
+  if (!info || !S || info.sellerId === myId) return;      // 自己挂的不用提醒自己
+  if (S.phase !== 'playing' || !$('#game') || $('#game').classList.contains('hidden')) return;
+  const t = BOARD[info.tile];
+  if (!t) return;
+
+  const key = 'L' + info.tile;
+  closeNotice(key);                                        // 改价：换新卡，重新计时
+  const vs = priceVsBase(info.price, info.base);
+  const color = t.color || (t.group ? GROUPS[t.group].color : '#64748b');
+
+  const card = el('div', 'ln-card');
+  card.innerHTML = `
+    <span class="ln-band" style="background:${color}"></span>
+    <div class="ln-top"><span class="ln-tag">🏷 有人挂牌出售</span>${info.again ? '<span class="ln-again">改了价</span>' : ''}</div>
+    <div class="ln-name">${esc(t.name)}</div>
+    <div class="ln-sub">${info.sellerEmoji || '👤'} ${esc(info.sellerName)} · 标价 <b>${fmt(info.price)}</b></div>
+    <div class="ln-vs mk-tag ${vs.cls}">${vs.text}</div>
+    <div class="ln-acts">
+      <button class="btn btn-ghost ln-go">看看市场</button>
+      <button class="btn btn-good ln-buy"></button>
+    </div>
+    <button class="ln-x" aria-label="关闭">✕</button>
+  `;
+
+  const n = { key, kind: 'listing', info, el: card, timer: setTimeout(() => closeNotice(key), NOTICE_MS) };
+  card.querySelector('.ln-go').onclick = () => { closeNotice(key); openMarket(); };
+  card.querySelector('.ln-buy').onclick = () => { socket.emit('listing:buy', info.tile); closeNotice(key); };
+  card.querySelector('.ln-x').onclick = () => closeNotice(key);
+
+  paintNoticeBuy(n);
+  pushNotice(n);
+  sfx.notice();
+}
+
+/* ---- 操作气泡 --------------------------------------------------------------
+   全房间都能看到「谁把哪块地怎么了、谁出事了」，比翻战报直观；5 秒后自己飘走。
+   两种形态共用同一个队列：
+   - 地块卡：事件挂在一块地上（买地 / 收租 / 缴税 / 集齐街区…）→ 左侧地块色带，点开那块地；
+   - 玩家卡：事件只跟人有关（进监狱 / 出狱 / 破产 / 变卖）→ 左侧玩家色带，点开他的资产。
+   ------------------------------------------------------------------------ */
+const DEED_STYLE = {
+  buy: { tag: '🏠 买下地皮', cls: 'an-buy' },
+  trade: { tag: '🤝 成交买地', cls: 'an-trade' },
+  mortgage: { tag: '🏦 抵押地产', cls: 'an-mortgage' },
+  redeem: { tag: '🔓 赎回地产', cls: 'an-redeem' },
+  build: { tag: '🏗 加盖建筑', cls: 'an-build' },
+  demolish: { tag: '🔨 拆除建筑', cls: 'an-demolish' },
+  rent: { tag: '💰 支付租金', cls: 'an-rent' },
+  tax: { tag: '🧾 缴纳税款', cls: 'an-tax' },
+  jackpot: { tag: '🅿️ 摸空奖池', cls: 'an-jackpot' },
+  monopoly: { tag: '👑 集齐街区', cls: 'an-monopoly' },
+  jail: { tag: '🚔 送进监狱', cls: 'an-jail' },
+  jailout: { tag: '🎉 重获自由', cls: 'an-jailout' },
+  bankrupt: { tag: '💀 破产出局', cls: 'an-bankrupt' },
+  liquidate: { tag: '⚠️ 变卖资产', cls: 'an-liquidate' },
+  loan: { tag: '🏦 银行贷款', cls: 'an-mortgage' },
+  loanInterest: { tag: '📈 贷款计息', cls: 'an-tax' },
+  loanRepaid: { tag: '✅ 还清贷款', cls: 'an-redeem' },
+};
+
+/* 进监狱的三种由头 */
+const JAIL_WHY = {
+  tile: '走到「去监狱」格，被直接押进牢里',
+  triple: '连掷三次双数，被押进监狱',
+  card: '命运卡抽中「进监狱」',
+};
+
+let deedSeq = 0;
+
+function showActionNotice(n) {
+  if (!n || !S) return;
+  if (n.tile != null && !BOARD[n.tile]) return;
+  if (S.phase !== 'playing' || !$('#game') || $('#game').classList.contains('hidden')) return;
+
+  const st = DEED_STYLE[n.kind] || { tag: '📣 动态', cls: 'an-info' };
+  const mine = n.playerId === myId;
+  const who = `${n.emoji || '👤'} <b>${mine ? '你' : esc(n.name)}</b>`;
+  const lv = (v) => LEVEL_NAME[Math.max(0, Math.min(5, v))] || '';
+
+  let tag = st.tag;
+  let sub = '';
+  if (n.kind === 'buy') {
+    sub = `花费 <b>${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
+  } else if (n.kind === 'trade') {
+    sub = `<b>${fmt(n.amount)}</b> 从 ${n.sellerEmoji || '👤'} ${esc(n.sellerName || '')} 手上买下　余额 ${fmt(n.money)}`;
+  } else if (n.kind === 'mortgage') {
+    sub = `抵押换现金 <b>+${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
+  } else if (n.kind === 'redeem') {
+    sub = `赎回支付 <b>-${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
+  } else if (n.kind === 'loan') {
+    sub = `借入 <b>+${fmt(n.amount)}</b>　${n.terms} 回合后需还 <b>${fmt(n.due)}</b>　余额 ${fmt(n.money)}`;
+  } else if (n.kind === 'loanInterest') {
+    sub = `计息 <b>+${fmt(n.amount)}</b>（第 ${n.terms}/${n.termsMax} 次）　现欠 <b>${fmt(n.owe)}</b>`;
+  } else if (n.kind === 'loanRepaid') {
+    sub = `还清 <b>-${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
+  } else if (n.kind === 'build') {
+    if (n.hotel) tag = '🏨 升级旅馆';
+    sub = `${lv(n.levelFrom)} → <b>${lv(n.levelTo)}</b>　花费 <b>${fmt(n.amount)}</b>` +
+      (n.rentTo ? `　过路费 ${fmt(n.rentFrom)} → <b>${fmt(n.rentTo)}</b>` : '');
+  } else if (n.kind === 'demolish') {
+    sub = `${lv(n.levelFrom)} → <b>${lv(n.levelTo)}</b>　回收 <b>+${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
+  } else if (n.kind === 'rent') {
+    sub = `这块地是 ${n.ownerEmoji || '👤'} ${esc(n.ownerName || '')} 的　` +
+      `付出 <b>-${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
+  } else if (n.kind === 'tax') {
+    sub = `${esc(n.taxName || '税款')} <b>-${fmt(n.amount)}</b>　已进免费停车奖池　余额 ${fmt(n.money)}`;
+  } else if (n.kind === 'jackpot') {
+    sub = `摸空整个奖池 <b>+${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
+  } else if (n.kind === 'monopoly') {
+    sub = `集齐「<b>${esc(n.group || '')}</b>」整条街区　所有档位过路费翻倍（含旅馆）`;
+  } else if (n.kind === 'jail') {
+    sub = JAIL_WHY[n.reason] || JAIL_WHY.tile;
+  } else if (n.kind === 'jailout') {
+    if (n.how === 'double') sub = `掷出双数成功出狱，前进 ${n.steps || 0} 格`;
+    else if (n.how === 'forced') sub = `关满三回合，强制缴纳保释金 <b>${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
+    else if (n.how === 'card') sub = '使用免费出狱卡，走出监狱';
+    else sub = `缴纳保释金 <b>${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
+  } else if (n.kind === 'bankrupt') {
+    sub = n.toName
+      ? `资产全部转给 ${n.toEmoji || '👤'} <b>${esc(n.toName)}</b>　余款 ${fmt(n.cash)}`
+      : `名下资产收归银行　余款 ${fmt(n.cash)}`;
+    if (n.liquidated) sub += `　（已变卖 ${n.liquidated} 处仍未还清）`;
+  } else if (n.kind === 'liquidate') {
+    sub = `变卖 <b>${n.count}</b> 处资产筹得 <b>${fmt(n.gain)}</b>　余额 ${fmt(n.money)}`;
+  }
+
+  const key = 'A' + (++deedSeq);
+  const playerCard = n.tile == null;
+  const card = el('div', 'ln-card an-card ' + st.cls + (playerCard ? ' an-player' : ''));
+
+  if (playerCard) {
+    card.title = '点一下看这位玩家的资产';
+    card.innerHTML = `
+      <span class="ln-band" style="background:${n.color || '#64748b'}"></span>
+      <div class="ln-top"><span class="ln-tag">${tag}</span></div>
+      <div class="ln-name an-pname">${who}</div>
+      <div class="ln-sub">${sub}</div>
+      <button class="ln-x" aria-label="关闭">✕</button>
+    `;
+    card.onclick = (e) => { if (!e.target.classList.contains('ln-x')) openPlayerInfo(n.playerId); };
+  } else {
+    card.title = '点一下看这块地';
+    card.innerHTML = `
+      <span class="ln-band"${n.groupColor ? ` style="background:${n.groupColor}"` : ''}></span>
+      <div class="ln-top"><span class="ln-tag">${tag}</span><span class="an-who">${who}</span></div>
+      <div class="ln-name">${esc(n.tileName || BOARD[n.tile].name)}</div>
+      <div class="ln-sub">${sub}</div>
+      <button class="ln-x" aria-label="关闭">✕</button>
+    `;
+    card.onclick = (e) => { if (!e.target.classList.contains('ln-x')) openTileInfo(n.tile); };
+  }
+  card.querySelector('.ln-x').onclick = () => closeNotice(key);
+
+  pushNotice({ key, kind: 'action', info: n, el: card, timer: setTimeout(() => closeNotice(key), ACTION_MS) });
+}
+
+window.openMarket = openMarket;
+window.openListingForm = openListingForm;
+window.lpSet = lpSet;
+window.lpNote = lpNote;
+window.lpConfirm = lpConfirm;
+window.mgListBuy = mgListBuy;
+window.mgListCancel = mgListCancel;
+window.renderAutoBtn = renderAutoBtn;
+window.toggleAuto = toggleAuto;
+
+/* ---- 地块详情 ---- */
+function openTileInfo(i) {
+  if (!S) return;
+  const t = BOARD[i];
+  const cell = S.board[i];
+  const owner = cell.owner ? S.players.find((p) => p.id === cell.owner) : null;
+  const isMine = owner && owner.id === myId;
+  const myTurn = S.players[S.turnIndex] && S.players[S.turnIndex].id === myId;
+
+  let head = '';
+  let rows = '';
+
+  const fullName = t.name || t.short;
+
+  if (t.type === 'property' || t.type === 'railroad' || t.type === 'utility') {
+    head = `<div class="mc-band" style="background:${t.color}"></div>
+      <h3 class="mc-title">${fullName}${cell.houses === 5 ? ' 🏨' : cell.houses > 0 ? ' ' + '🏠'.repeat(cell.houses) : ''}</h3>
+      <p class="mc-sub">${t.group ? GROUPS[t.group].label + ' 街区 · 每级建筑 ' + fmt(GROUPS[t.group].houseCost) : '公共设施'}</p>`;
+
+    if (t.type === 'property') {
+      const names = ['无建筑', '1 栋房', '2 栋房', '3 栋房', '4 栋房', '旅馆'];
+      // 集齐整组后所有档位都翻倍：这张租金表要跟着翻，
+      // 否则会和上面那行「当前过路费」自相矛盾，看起来就像「集齐了却没翻倍」
+      const mem = BOARD.filter((x) => x.group === t.group);
+      const owned = mem.filter((x) => (S.board[x.i] || {}).owner === cell.owner).length;
+      const full = !!cell.owner && owned === mem.length;
+      rows += `<div class="mc-row muted-row"><span>地价</span><b>${fmt(t.price)}</b></div>`;
+      if (owner) {
+        rows += `<div class="mc-row"><span>当前过路费</span><b class="up">${fmt(rentAt(t, cell, owner.id))}</b></div>`;
+      }
+      rows += `<div class="mc-row"><span>街区进度</span><b>${owned}/${mem.length}${full ? '　<span class="up">已集齐</span>' : ''}</b></div>`;
+      // 和玩家信息面板里的同一行保持一致：集齐整组时，下面六档每一行都会标「整组 ×2」，
+      // 这里必须有一句话解释那个 ×2 从哪来，否则玩家只看到一堆倍数、不知道原因
+      if (full) {
+        rows += `<div class="mc-row"><span>街区加成</span><b class="up">整组在手 · 所有档位过路费 ×2</b></div>`;
+      }
+      t.rent.forEach((r, k) => {
+        const cls = k === cell.houses ? ' mc-row-now' : (k === cell.houses + 1 ? ' mc-row-next' : '');
+        const tail = k === cell.houses ? '　← 当前' : (k === cell.houses + 1 ? '　← 建完' : '');
+        const shown = full ? r * 2 : r;
+        const tag = full ? '　整组 ×2' : '';
+        rows += `<div class="mc-row${cls}"><span>${names[k]}${tag}${tail}</span><b>${fmt(shown)}</b></div>`;
+      });
+    } else if (t.type === 'railroad') {
+      [25, 50, 100, 200].forEach((r, k) => {
+        rows += `<div class="mc-row"><span>持有 ${k + 1} 条铁路</span><b>${fmt(r)}</b></div>`;
+      });
+    } else {
+      rows += `<div class="mc-row"><span>持有 1 家公用事业</span><b>骰子点数 ×4</b></div>`;
+      rows += `<div class="mc-row"><span>持有 2 家公用事业</span><b>骰子点数 ×10</b></div>`;
+    }
+    rows += `<div class="mc-row"><span>持有人</span><b>${owner ? owner.emoji + ' ' + esc(owner.name) : '银行（可购买）'}</b></div>`;
+    if (cell.mortgaged) rows += `<div class="mc-row"><span>状态</span><b style="color:#ffb3c0">已抵押</b></div>`;
+  } else {
+    const meta = TILE_META[t.type] || {};
+    head = `<h3 class="mc-title">${meta.icon || ''} ${fullName}</h3>
+      <p class="mc-sub">${t.desc || (t.type === 'tax' ? '需缴纳 ' + fmt(t.amount) : '')}</p>`;
+  }
+
+  const card = openModal(`
+    ${head}
+    <div class="mc-rows">${rows}</div>
+    <div class="mc-actions">
+      <div id="tileActions" style="display:flex;gap:9px;flex-wrap:wrap;width:100%"></div>
+      <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
+    </div>
+  `);
+
+  // 产权操作
+  const act = card.querySelector('#tileActions');
+  if (isMine && myTurn && S.phase === 'playing' && (t.type === 'property' || t.type === 'railroad' || t.type === 'utility')) {
+    // 加盖不再从详情弹窗提供：只有重复走到自己的地皮时，操作栏才会给这一次机会
+    if (t.type === 'property' && cell.houses > 0) {
+      const b = el('button', 'btn btn-ghost', `拆一级 +${fmt(demolishRefund(t))}`);
+      b.onclick = () => { socket.emit('sellHouse', i); closeModal(); };
+      act.appendChild(b);
+    }
+    if (!cell.mortgaged) {
+      const b = el('button', 'btn btn-ghost', `抵押 +${fmt(mortgageValue(t))}`);
+      b.onclick = () => { socket.emit('mortgage', i); closeModal(); };
+      act.appendChild(b);
+    } else {
+      const b = el('button', 'btn btn-blue', `赎回 -${fmt(redeemCost(t))}`);
+      b.onclick = () => { socket.emit('unmortgage', i); closeModal(); };
+      act.appendChild(b);
+    }
+  }
+}
+
+window.closeModal = closeModal;
+
+function showRules() {
+  openModal(`
+    <div class="rules-head">
+      <h3 class="mc-title">📖 玩法说明</h3>
+      <p class="mc-sub">上下滑动看全部 · 共 6 组</p>
+    </div>
+    <div class="rules-body">
+      <section class="rule-sec">
+        <h4 class="rule-sec-h">🎲 回合与掷骰</h4>
+        <ol class="rule-list">
+          <li>轮流掷骰前进：无主地可<b>买下</b>，别人的地要<b>付租</b>。</li>
+          <li>一回合只掷一次，掷出<b>双数</b>可再掷（连三次双数进监狱）。掷完非双数，掷骰键<b>变灰</b>。</li>
+          <li>掷过骰才能点「<b>结束回合</b>」，没掷过时它是灰的。</li>
+          <li>回合 <b>60 秒</b>：超时系统替你掷一次再交回合；不够就点「<b>延时</b>」（+30 秒，可反复）。</li>
+        </ol>
+      </section>
+
+      <section class="rule-sec">
+        <h4 class="rule-sec-h">🏠 地产与建筑</h4>
+        <ol class="rule-list">
+          <li>经过起点、或正好停在起点，都领 <b>¥200</b>。</li>
+          <li><b>钱不够也不会被跳过</b>：买地、加盖照样弹面板，可点「<b>🏦 抵押筹钱</b>」当场换现金。</li>
+          <li>只有<b>重复走到自己的地</b>才能加盖，<b>一次落点最多 2 栋</b>；满 <b>4 栋</b>后升级为<b>旅馆 🏨</b>。</li>
+          <li>集齐街区后加盖要<b>均衡推进</b>（先给楼少的那块盖）。</li>
+          <li>集齐同街区（同色）全部地块 → 该街区<b>所有档位过路费 ×2</b>（含房子与旅馆）。</li>
+          <li>抵押拿<b>半价</b>、赎回付<b>半价 +10%</b>、拆房回收<b>一半</b>建筑费。抵押中收不到租；拆掉的房子要再停到这块地才能重建。</li>
+        </ol>
+      </section>
+
+      <section class="rule-sec">
+        <h4 class="rule-sec-h">💰 钱、卡片与监狱</h4>
+        <ol class="rule-list">
+          <li><b>机会 / 命运</b>抽卡；<b>所得税 / 奢侈税</b>进奖池，停在<b>免费停车</b>可全数拿走。</li>
+          <li>进监狱：缴 <b>¥50</b> 保释、用<b>出狱卡</b>、或掷<b>双数</b>出狱；蹲满 3 回合强制缴保释金。在押期间收不到租。</li>
+          <li>付不起账时<b>系统不碰你的地</b> —— 弹<b>筹钱面板</b>，自己选抵押 / 拆房 / 挂牌，凑够点「<b>付清</b>」。</li>
+          <li>欠款期间不能掷骰、不能结束回合；倒计时归零仍未凑齐，系统才代为变卖，还不清就<b>破产出局</b>（资产归债主）。</li>
+          <li>活到最后的人就是<b>地产大亨</b>！</li>
+        </ol>
+      </section>
+
+      <section class="rule-sec">
+        <h4 class="rule-sec-h">🏷 交易市场</h4>
+        <ol class="rule-list">
+          <li>点<b>自己</b>的地 →「<b>🏷 挂牌出售</b>」自己定价；顶栏 <b>🏷 市场</b> 看谁在卖。</li>
+          <li>一口价<b>先到先得</b>，<b>不用等自己回合</b>；卖家可随时撤单或改价。</li>
+          <li><b>人机只按不高于原价收购</b>；只有无建筑、无抵押的地能挂牌。</li>
+        </ol>
+      </section>
+
+      <section class="rule-sec">
+        <h4 class="rule-sec-h">🤖 托管与人机</h4>
+        <ol class="rule-list">
+          <li>点顶栏 <b>🤖</b> 一键托管：AI 替你掷骰、买地、加盖、赎回；点「<b>接管</b>」或随手点一下操作即收回。</li>
+          <li><b>掉线 / 切后台</b>给 <b>20 秒</b>缓冲，超时才临时接管；人一回来立刻交回，倒计时也补回来。</li>
+          <li>房间号记在这台设备上：切后台、刷新、重开浏览器都会自动回到原局，也可点首页「<b>▶ 继续上一局</b>」。</li>
+          <li>房主可在大厅「<b>＋ 添加人机</b>」并选<b>难度</b>：<b>休闲</b>不抢地、不加盖（陪新手玩）；<b>标准</b>会抢关键地、会加盖（性格分激进 / 均衡 / 保守）。一个人也能开局。</li>
+        </ol>
+      </section>
+      <section class="rule-sec">
+        <h4 class="rule-sec-h">🏦 银行贷款</h4>
+        <ol class="rule-list">
+          <li>点顶栏 <b>🏦 银行</b> 就能借：<b>¥100 起</b>，上限是<b>总资产的 50%</b>，金额自定。</li>
+          <li>每当<b>你自己的回合结束</b>，欠款 <b>×1.2</b>（+20% 复利）；<b>满 5 个回合强制结清</b>，届时现金不够系统会替你抵押、拆房，仍不够就<b>破产</b>（地产收归银行）。</li>
+          <li>还清前不能再借，提前还款无罚息；「总资产」显示的是<b>扣除欠款后</b>的数字。</li>
+        </ol>
+      </section>
+    </div>
+    <div class="mc-actions">
+      <button class="btn btn-primary" onclick="closeModal()">知道了</button>
+    </div>
+  `, { wide: true, cls: 'rules' });
+}
+
+/* =========================================================
+   Socket 事件
+   ========================================================= */
+socket.on('disconnect', (reason) => {
+  if (reason === 'io client disconnect') return;   // 自己主动断开（退出房间 / 跳转）就别吵了
+  if (S) toast('连接断了，正在自动重连…', 'bad');
+});
+
+socket.on('connect', () => {
+  // 断线重连 / 页面被系统回收后重开：只要有存档就自动回到原来的牌桌
+  const first = !everConnected;
+  everConnected = true;
+  joinedSocketId = null;      // 换了新连接，之前那次 join 已经不作数了
+  tryResumeRoom(first);
+});
+
+// 从后台切回来时补一次连接检查：移动端在后台会冻结定时器，socket 可能还没发现自己断了
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (!socket.connected) { socket.connect(); return; }   // 连上后会触发 connect → 自动回房
+  tryResumeRoom(false);                                  // 连着但还停在首页 → 再试一次回房
+});
+
+socket.on('meta', ({ board, groups }) => {
+  BOARD = board;
+  GROUPS = groups;
+});
+
+socket.on('joined', ({ roomId: rid, playerId, token }) => {
+  myId = playerId;
+  myToken = token;
+  joinedOnce = true;
+  joinedSocketId = socket.id;
+  rememberRoom(rid);
+  localStorage.setItem('mpg_token', token);
+});
+
+let lastAuto = false;      // 上一帧的托管状态，用来提示「已开启 / 已接管」
+
+socket.on('state', (state) => {
+  const prevPhase = S && S.phase;
+  S = state;
+  if (state.id) rememberRoom(state.id);      // 任何一次状态同步都顺手把房间号存档
+
+  if (state.phase === 'lobby') {
+    $('#game').classList.add('hidden');
+    $('#lobby').classList.remove('hidden');
+    $('#lobbyHome').classList.add('hidden');
+    $('#lobbyRoom').classList.remove('hidden');
+    renderLobby();
+    return;
+  }
+
+  $('#lobby').classList.add('hidden');
+  $('#game').classList.remove('hidden');
+  if (!boardBuilt) { buildBoard(); }
+  requestAnimationFrame(() => { fitBoard(); positionTokens(); });
+
+  $('#tbRoom').textContent = '房间 ' + state.id;
+  $('#tbRound').textContent = '第 ' + state.round + ' 轮';
+  $('#potValue').textContent = fmt(state.pot);
+
+  const cur = state.players[state.turnIndex];
+  $('#centerSub').textContent = state.phase === 'playing'
+    ? (cur ? `轮到 ${cur.emoji} ${cur.name}` : '')
+    : '游戏结束';
+  if (state.phase === 'ended') {
+    const alive = state.players.filter((p) => !p.bankrupt && !p.left);
+    if (alive[0]) $('#centerSub').textContent = `🏆 ${alive[0].name} 获胜`;
+  }
+
+  updateBoard();
+  syncTokens();
+
+  const meNow = state.players.find((p) => p.id === myId);
+  const autoNow = !!(meNow && meNow.auto);
+  if (autoNow !== lastAuto) {
+    toast(autoNow ? '🤖 已开启托管，AI 会替你行动' : '🎮 已接管，恢复手动操作', autoNow ? 'gold' : 'good');
+    lastAuto = autoNow;
+  }
+
+  renderPlayers();
+  renderActionBar();
+  renderMarketDot();
+  renderBankDot();
+  renderAutoBtn();
+  renderLog();
+  renderChat();
+  refreshLiveModal();
+  refreshBankIfOpen();
+  refreshNotices();
+
+  if (state.phase !== 'playing') clearNotices();      // 终局 / 回大厅：挂牌公告一并清掉
+  if (prevPhase === 'playing' && state.phase === 'ended') showWinner();
+  if (prevPhase !== 'playing' && state.phase === 'playing') {
+    toast('游戏开始，祝你好运！', 'gold');
+    beep(880, 0.14, 'sine', 0.05);
+  }
+});
+
+socket.on('log', (entry) => {
+  if (entry.kind === 'good') sfx.coin();
+  else if (entry.kind === 'bad') sfx.bad();
+});
+
+socket.on('chat', (msg) => {
+  // 服务端不会为聊天单独推一次 state，所以本地先落一条，保证「自己发的立刻上屏、别人发的在聊天区可见时立刻上屏」
+  if (S && Array.isArray(S.chats) && !S.chats.some((x) => x.t === msg.t && x.id === msg.id)) S.chats.push(msg);
+  // 聊天区真的在眼前时才算已读
+  const visible = activeTab === 'chat' && (!isNarrow() || feedOpen());
+  if (msg.id === myId || visible) return renderChat();
+  chatUnread++;
+  $('#chatDot').classList.remove('hidden');
+  updateFeedDot();
+});
+
+socket.on('toast', (text) => toast(text, 'bad'));
+
+// 有人挂牌出售（或改价）→ 顶部弹一条公告，谁能抢谁抢
+socket.on('listing:new', (info) => showListingNotice(info));
+
+// 有人买地 / 抵押 / 赎回 / 加盖 / 拆除 → 顶部弹一条操作气泡（5 秒自动飘走）
+socket.on('notice', (n) => showActionNotice(n));
+
+socket.on('game:start', () => {
+  boardBuilt = false;
+  $('#tiles').innerHTML = '';
+  $('#tokenLayer').innerHTML = '';
+  Object.keys(tokenEls).forEach((k) => delete tokenEls[k]);
+  buildBoard();
+  requestAnimationFrame(positionTokens);
+  sfx.win();
+});
+
+socket.on('turn', ({ playerId }) => {
+  const me = S && S.players.find((p) => p.id === myId);
+  if (playerId === me?.id) beep(760, 0.12, 'sine', 0.05);
+  Object.entries(tokenEls).forEach(([pid, e]) => e.classList.toggle('turn', pid === playerId));
+});
+
+socket.on('game:over', ({ id, name }) => {
+  if (id === myId) sfx.win();
+  setTimeout(showWinner, 400);
+});
+
+function showWinner() {
+  if (!S) return;
+  if (!$('#modal').classList.contains('hidden')) return; // 避免重复弹出
+  const alive = S.players.filter((p) => !p.bankrupt && !p.left);
+  const w = alive[0];
+  if (!w) return;
+  openModal(`
+    <div class="winner-wrap">
+      <div class="winner-emoji">${w.emoji}</div>
+      <div class="winner-name">${esc(w.name)}</div>
+      <p class="mc-sub">成为最后的地产大亨</p>
+      <div class="mc-rows" style="text-align:left">
+        <div class="mc-row"><span>最终资产</span><b>${fmt(w.netWorth)}</b></div>
+        <div class="mc-row"><span>持有地产</span><b>${S.board.filter((c) => c.owner === w.id).length} 块</b></div>
+      </div>
+      <div class="mc-actions">
+        ${S.hostId === myId ? '<button class="btn btn-primary" onclick="closeModal();window.__restart()">再来一局</button>' : ''}
+        <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
+      </div>
+    </div>
+  `);
+}
+window.__restart = () => socket.emit('game:restart');
+
+/* =========================================================
+   特效事件
+   ========================================================= */
+socket.on('fx', async (p) => {
+  switch (p.type) {
+    case 'dice':
+      await rollDiceAnim(p.values);
+      break;
+    case 'move':
+      await animateMove(p.playerId, p.path, p.teleport);
+      break;
+    case 'money':
+      floatMoney(p.playerId, p.amount);
+      if (p.amount > 0) sfx.coin(); else sfx.pay();
+      break;
+    case 'bought':
+      sfx.buy();
+      break;
+    case 'card':
+      showCardPopup(p.deck, p.text);
+      break;
+    case 'extraRoll':
+      toast('掷出双数，再掷一次！', 'gold');
+      break;
+    case 'bankrupt':
+      toast('有玩家破产出局', 'bad');
+      $('#board').classList.add('shake');
+      setTimeout(() => $('#board').classList.remove('shake'), 520);
+      break;
+    case 'pot':
+      $('#potValue').textContent = fmt(p.value);
+      break;
+    case 'toast':
+      toast(p.text, p.kind || '');
+      break;
+    case 'shake':
+      $('#board').classList.add('shake');
+      setTimeout(() => $('#board').classList.remove('shake'), 520);
+      break;
+  }
+});
+
+/* =========================================================
+   尺寸自适应
+   ========================================================= */
+function fitBoard() {
+  const wrap = $('#boardWrap');
+  const board = $('#board');
+  if (!wrap || !board || $('#game').classList.contains('hidden')) return;
+  const w = wrap.clientWidth;
+  const h = wrap.clientHeight;
+  if (w <= 0 || h <= 0) return;
+  const size = Math.floor(Math.min(w, h));
+  board.style.width = size + 'px';
+  board.style.height = size + 'px';
+  requestAnimationFrame(positionTokens);
+}
+
+window.addEventListener('resize', () => { fitBoard(); });
+new ResizeObserver(() => fitBoard()).observe($('#boardWrap'));
+
+/* =========================================================
+   启动
+   ========================================================= */
+initLobby();
+initDice();
+fitBoard();
+setTimeout(fitBoard, 120);
+// 极端情况：脚本跑起来时 socket 已经连着（页面从缓存直出）→ connect 事件早就过去了
+if (socket.connected) { everConnected = true; tryResumeRoom(true); }

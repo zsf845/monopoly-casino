@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<title>地产大亨 · 多人联机</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎲</text></svg>" />
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+<!-- ========== 大厅 ========== -->
+<div id="lobby" class="screen">
+  <div class="lobby-bg"></div>
+
+  <div id="lobbyHome" class="lobby-card">
+    <div class="brand">
+      <div class="brand-dice">🎲</div>
+      <h1>地产大亨</h1>
+      <p class="brand-sub">MULTIPLAYER MONOPOLY · 多人联机版</p>
+    </div>
+
+    <div class="field">
+      <label>你的昵称</label>
+      <input id="nameInput" maxlength="10" placeholder="给自己起个名字" autocomplete="off" />
+    </div>
+
+    <div class="field">
+      <label>选择一个形象</label>
+      <div id="avatarPick" class="avatar-pick"></div>
+    </div>
+
+    <div class="lobby-actions">
+      <button id="btnResume" class="btn btn-good btn-lg hidden">
+        <span>▶ 继续上一局</span>
+        <span class="btn-sub" id="resumeSub">回到刚才的牌桌</span>
+      </button>
+      <button id="btnCreate" class="btn btn-primary btn-lg">
+        <span>创建房间</span>
+        <span class="btn-sub">成为房主，等朋友进来</span>
+      </button>
+      <div class="join-row">
+        <input id="codeInput" maxlength="4" placeholder="房间号" autocomplete="off" />
+        <button id="btnJoin" class="btn btn-ghost">加入</button>
+      </div>
+    </div>
+    <p class="hint">把链接发给朋友即可一起玩 · 最多 8 人 · 人不够可以加人机</p>
+  </div>
+
+  <div id="lobbyRoom" class="lobby-card hidden">
+    <div class="room-head">
+      <div>
+        <p class="room-label">房间号</p>
+        <div class="room-code-row">
+          <span id="roomCode" class="room-code">----</span>
+          <button id="btnCopyCode" class="mini-btn" title="复制房间号">复制</button>
+        </div>
+      </div>
+      <button id="btnLeaveRoom" class="mini-btn danger">离开</button>
+    </div>
+
+    <div class="room-players-head">
+      <span>玩家 <b id="roomCount">0</b>/8</span>
+      <span id="readyHint" class="muted">等待房主开始</span>
+    </div>
+    <div id="roomPlayers" class="room-players"></div>
+
+    <div id="diffPick" class="diff-pick hidden">
+      <div class="diff-head">
+        <span class="diff-label">人机难度</span>
+        <span id="diffHint" class="diff-hint">休闲档人机不抢地、不加盖</span>
+      </div>
+      <div class="diff-seg">
+        <button type="button" class="diff-opt" data-diff="casual">
+          <span>休闲</span>
+          <span class="diff-sub">让着玩，不抢地</span>
+        </button>
+        <button type="button" class="diff-opt" data-diff="standard">
+          <span>标准</span>
+          <span class="diff-sub">会抢地、会加盖</span>
+        </button>
+      </div>
+    </div>
+
+    <button id="btnAddBot" class="btn btn-bot hidden">
+      <span>🤖 ＋ 添加人机</span>
+      <span class="btn-sub">随时补一个 AI 对手，人不够也能开局</span>
+    </button>
+
+    <div class="lobby-actions">
+      <button id="btnReady" class="btn btn-ghost">准备</button>
+      <button id="btnStart" class="btn btn-primary">开始游戏</button>
+    </div>
+    <p class="hint" id="roomHint">至少需要 2 名玩家才能开始</p>
+  </div>
+</div>
+
+<!-- ========== 游戏 ========== -->
+<div id="game" class="screen hidden">
+  <header id="topbar">
+    <div class="tb-left">
+      <span class="tb-logo">🎲 地产大亨</span>
+      <span class="tb-chip" id="tbRoom">房间 ----</span>
+      <span class="tb-chip" id="tbRound">第 1 轮</span>
+    </div>
+    <div class="tb-right">
+      <button class="mini-btn" id="btnFeed" title="战报 / 聊天">
+        <span class="feed-ico">💬</span>
+        <span id="feedDot" class="feed-dot hidden"></span>
+      </button>
+      <button class="mini-btn" id="btnMarket" title="交易市场">
+        <span>🏷</span>
+        <span id="marketDot" class="feed-dot hidden"></span>
+      </button>
+      <button class="mini-btn" id="btnBank" title="银行">
+        <span>🏦</span>
+        <span id="bankDot" class="feed-dot hidden"></span>
+      </button>
+      <button class="mini-btn" id="btnAuto" title="一键托管">🤖</button>
+      <button class="mini-btn" id="btnSound" title="音效">🔊</button>
+      <button class="mini-btn" id="btnHelp" title="玩法说明">规则</button>
+      <button class="mini-btn danger" id="btnQuit">退出</button>
+    </div>
+  </header>
+
+  <div id="layout">
+    <!-- 玩家列表 -->
+    <aside id="playersPanel" class="panel">
+      <div class="panel-title">玩家资产</div>
+      <div id="playersList"></div>
+    </aside>
+
+    <!-- 棋盘 -->
+    <main id="boardCol">
+      <div id="boardWrap">
+        <div id="board">
+          <div id="boardCenter">
+            <div class="center-inner">
+              <div class="center-logo">
+                <div class="logo-badge">🎲</div>
+                <div class="logo-text">地产大亨</div>
+                <div class="logo-sub" id="centerSub">等待开始</div>
+              </div>
+              <div class="dice-area" id="diceArea">
+                <div class="die" id="die1"></div>
+                <div class="die" id="die2"></div>
+              </div>
+              <div class="pot-line">
+                <span>🅿️ 免费停车奖池</span>
+                <b id="potValue">¥0</b>
+              </div>
+            </div>
+          </div>
+          <div id="tiles"></div>
+          <div id="tokenLayer"></div>
+        </div>
+      </div>
+
+      <div id="actionBar"></div>
+    </main>
+
+    <!-- 侧栏：日志 / 聊天 -->
+    <aside id="sidePanel" class="panel">
+      <div class="tabbar">
+        <button class="tab active" data-tab="log">战报</button>
+        <button class="tab" data-tab="chat">聊天<span id="chatDot" class="dot hidden"></span></button>
+        <button id="btnCloseFeed" class="tab-close" title="收起">收起 ⌄</button>
+      </div>
+      <div id="logPane" class="pane">
+        <div id="logList" class="scroll"></div>
+      </div>
+      <div id="chatPane" class="pane hidden">
+        <div id="chatList" class="scroll"></div>
+        <form id="chatForm" class="chat-form">
+          <input id="chatInput" maxlength="200" placeholder="说点什么…" autocomplete="off" />
+          <button class="mini-btn primary" type="submit">发送</button>
+        </form>
+      </div>
+    </aside>
+  </div>
+
+  <!-- 抽屉遮罩：#game 是 position:fixed，自成层叠上下文；
+       遮罩必须留在 #game 内部，才能与 #sidePanel 比 z-index。
+       若放到 body 下，它的 z-index 会盖住整个 #game —— 抽屉既发暗发糊，又点不动。 -->
+  <div id="drawerMask" class="drawer-mask hidden"></div>
+</div>
+
+<!-- 通用弹窗 -->
+<div id="modal" class="modal hidden">
+  <div class="modal-card" id="modalCard"></div>
+</div>
+
+<!-- 挂牌公告：别人挂牌出售时弹在顶部 -->
+<div id="listingNotices" class="listing-notices hidden"></div>
+
+<div id="toasts" class="toasts"></div>
+
+<!-- 飘字 -->
+<div id="fxLayer" class="fx-layer"></div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

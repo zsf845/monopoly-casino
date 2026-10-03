@@ -1,0 +1,2116 @@
+'use strict';
+
+const { BOARD, GROUPS, calcRent, rentOf, ownsFullGroup, groupMembers } = require('./board');
+const { drawChance, drawChest } = require('./cards');
+
+const DICE_MS = Number(process.env.MP_DICE_MS || 900);   // 骰子动画时长
+const HOP_MS = Number(process.env.MP_HOP_MS || 165);     // 棋子每格移动耗时
+const CARD_MS = Number(process.env.MP_CARD_MS || 1500);  // 抽到机会/命运后停留时长（让玩家看清卡面）
+const MAX_PLAYERS = 8;
+const START_MONEY = 1500;
+const JAIL_BAIL = 50;
+const AUTO_PLAY_DELAY = Number(process.env.MP_AUTO_MS || 20000); // 掉线兜底托管的等待时间
+const MANAGED_DELAY = Number(process.env.MP_MANAGED_MS || 900);   // 主动开启托管后，AI 每步出手的间隔
+const BUILD_OFFER_MS = Number(process.env.MP_BUILD_MS || 90000); // 落点加盖提示的等待上限（避免卡住回合）
+const BUILD_PER_LANDING = 2;                             // 一次落点最多连盖几栋（含升级旅馆的那一级）
+const TURN_MS = Number(process.env.MP_TURN_MS || 60000);         // 真人回合倒计时：到点自动交回合
+const TURN_EXTEND_MS = Number(process.env.MP_TURN_EXTEND_MS || 30000); // 点一次「延时」往后推多久（可反复点）
+// 买地 / 加盖面板弹出时的「补时」：保证面板至少还剩这么多时间，别刚弹出来就超时
+const PANEL_GRACE_MS = Number(process.env.MP_PANEL_GRACE_MS || 60000);
+const LISTING_MAX = 99999;                                // 挂牌标价上限（防手滑多打几个 0）
+const BOT_DELAY_MIN = Number(process.env.MP_BOT_MIN || 700);   // 机器人思考下限
+const BOT_DELAY_MAX = Number(process.env.MP_BOT_MAX || 1500);  // 机器人思考上限
+
+/**
+ * 人机难度档。房主在大厅二选一，开局后锁定。
+ * - standard：当前线上版，三种性格按 `botTrait` 表各有倾向，会抢关键地块。
+ * - casual  ：所有机器人共用一套「手忙脚乱」参数（见 CASUAL_TRAIT），不按性格细分。
+ */
+const DIFFICULTIES = ['casual', 'standard'];
+const DEFAULT_DIFFICULTY = 'standard';
+
+/**
+ * 休闲档参数：少买、留足现金、有钱也不加盖，并且**关掉「抢关键地块」的策略规则**
+ * （见 wantsBuy 里的 t.strategic 分支）。
+ * 定位是「不抢戏的陪玩」：真人能顺利凑齐街区、也不会被高额租金打死。
+ */
+const CASUAL_TRAIT = { appetite: 0.1, reserve: 1.5, buildReserve: 500, strategic: false };
+
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const rnd = (n) => Math.floor(Math.random() * n) + 1;
+const rand = (a, b) => a + Math.random() * (b - a);
+
+/** 抵押能拿多少：地皮原价的半价 */
+const mortgagePrice = (price) => Math.floor(price / 2);
+/**
+ * 赎回要付多少：半价 + 10% 手续费。
+ * 注意必须用整数运算 —— `Math.ceil(price * 0.55)` 在 price=100 时会因浮点误差得 56（应为 55）。
+ */
+const redeemPrice = (price) => Math.ceil((price * 11) / 20);
+
+/**
+ * 🏦 银行贷款（「常驻银行按钮」背后的一套规则）
+ * 单笔贷款按复利计息：**每「该玩家自己的回合结束」时把欠款 ×BANK_RATE**，
+ * 满 BANK_TERMS 次（1.2⁵ ≈ 2.49 倍）即到期，强制结清（现金不够就地抵押 / 拆房，再不够破产）。
+ * 必须结清上一笔才能再借，杜绝以贷养贷。
+ *
+ * ⚠️ 数值后续可能要调：**只想动数字就只改这 4 个常量**，逻辑无需改动。
+ */
+const BANK_MIN = 100;                             // 单笔贷款下限
+const BANK_RATE = 1.2;                            // 复利系数（1 × 1.2ⁿ）
+const BANK_TERMS = 5;                             // 计息次数上限：满 5 次即到期强制结清
+const BANK_LIMIT_RATIO = 0.5;                     // 可借上限 = 该玩家总资产 × 50%
+
+const AVATARS = ['🐼', '🦊', '🐯', '🐰', '🐨', '🐵', '🦁', '🐸'];
+// 玩家色盘：刻意避开红/绿色系 —— 绿色专供普通房屋(#4ade80)、红色专供旅馆(#f87171)，
+// 否则地皮上的业主色环会和建筑标识撞色。（旧的 #f43f5e 红 / #22c55e 绿 / #84cc16 黄绿已移除）
+const COLORS = ['#6366f1', '#3b82f6', '#06b6d4', '#f59e0b', '#a855f7', '#d946ef', '#ec4899', '#94a3b8'];
+
+/* 机器人：昵称 / 形象 / 性格 */
+const BOTS = [
+  { name: '阿飞',   emoji: '🦊', style: 'aggressive' },
+  { name: '老王',   emoji: '🐨', style: 'balanced' },
+  { name: '小美',   emoji: '🐰', style: 'cautious' },
+  { name: '铁柱',   emoji: '🐯', style: 'aggressive' },
+  { name: '大聪明', emoji: '🐵', style: 'balanced' },
+  { name: '阿珍',   emoji: '🐼', style: 'cautious' },
+  { name: '强哥',   emoji: '🦁', style: 'aggressive' },
+  { name: '小七',   emoji: '🐸', style: 'balanced' }
+];
+
+let uid = 0;
+const nextId = () => `p${++uid}_${Math.random().toString(36).slice(2, 8)}`;
+
+class Room {
+  constructor(id, io) {
+    this.id = id;
+    this.io = io;
+    this.phase = 'lobby'; // lobby | playing | ended
+    this.players = [];
+    this.board = BOARD.map(() => ({ owner: null, houses: 0, mortgaged: false }));
+    this.turnIndex = 0;
+    this.round = 1;
+    this.dice = [0, 0];
+    this.pot = 0;               // 免费停车奖池
+    this.pending = null;        // { type:'buy'|'jail'|'build', ... }
+    this.busy = false;
+    this.doublesCount = 0;
+    this.canRollAgain = false;
+    this.logs = [];
+    this.chats = [];
+    this.timer = null;
+    this.autoTimer = null;
+    this.aiActing = false;      // 正在由 AI 代打（用它区分「机器人的手」和「玩家的手」）
+    this.buildTimer = null;     // 落点加盖提示的超时
+    this.turnTimer = null;      // 回合倒计时（到点自动交回合）
+    this.turnDeadline = null;   // 本回合的绝对截止时间戳；null = 没有倒计时（机器人 / 托管）
+    this.turnMs = TURN_MS;      // 进度条的满格时长（延时后会变大）
+    this.turnStart = 0;         // 本回合倒计时起始时刻（算进度条比例用）
+    this.turnExtends = 0;       // 本回合点了几次「延时」
+    this.autoTurnOnly = null;   // 回合超时兜底：只把「这一个回合」交给 AI 走完的玩家 id
+    this.listings = [];         // 挂牌出售：{ tile, sellerId, price, at }，一块地最多一条
+    this.difficulty = DEFAULT_DIFFICULTY;   // 人机难度：'casual' | 'standard'，房主在大厅切换
+    this.settlingLoan = false;  // 贷款到期强制结清进行中：挡住重复的 endTurn
+    this.createdAt = Date.now();
+  }
+
+  /* ---------------- 基础工具 ---------------- */
+
+  get hostId() {
+    // 机器人永远不会成为房主
+    const active = this.players.filter((p) => !p.left && !p.isBot);
+    const c = active.find((p) => p.connected);
+    return (c || active[0] || {}).id || null;
+  }
+  currentPlayer() { return this.players[this.turnIndex] || null; }
+  getPlayer(id) { return this.players.find((p) => p.id === id) || null; }
+  alivePlayers() { return this.players.filter((p) => !p.bankrupt && !p.left); }
+  /** 房间里是否还有真人玩家（用于判断房间能否回收） */
+  hasHumans() { return this.players.some((p) => !p.left && !p.isBot); }
+  botCount() { return this.players.filter((p) => !p.left && p.isBot).length; }
+
+  log(text, kind = 'info') {
+    const entry = { t: Date.now(), text, kind };
+    this.logs.push(entry);
+    if (this.logs.length > 200) this.logs.shift();
+    this.io.to(this.id).emit('log', entry);
+  }
+
+  fx(payload) { this.io.to(this.id).emit('fx', payload); }
+
+  /**
+   * 一条给全房间看的「操作气泡」—— 买地 / 抵押 / 赎回 / 加盖 / 拆除 / 买下别人的挂牌。
+   * 前端在顶部弹一张小卡、几秒后自动飘走（比挂牌公告短），不打断任何人手上的操作。
+   */
+  notice(payload) { this.io.to(this.id).emit('notice', payload); }
+
+  /**
+   * 组装操作气泡：公共字段（操作人 + 地块）在这里统一带上，调用处只补业务数字。
+   * idx 传 null 表示这件事跟具体地块无关（进监狱 / 出狱 / 破产 / 变卖），
+   * 前端会把它渲染成一张「玩家卡」而不是「地块卡」。
+   */
+  notifyDeed(kind, p, idx, extra = {}) {
+    if (!p) return;
+    const tile = idx == null ? null : BOARD[idx];
+    if (idx != null && !tile) return;
+    this.notice({
+      kind,
+      tile: idx == null ? null : idx,
+      tileName: tile ? tile.name : '',
+      playerId: p.id,
+      name: p.name,
+      emoji: p.emoji,
+      color: p.color,
+      money: p.money,
+      ...extra,
+    });
+  }
+
+  sendState() { this.io.to(this.id).emit('state', this.serialize()); }
+
+  serialize() {
+    return {
+      id: this.id,
+      phase: this.phase,
+      hostId: this.hostId,
+      maxPlayers: MAX_PLAYERS,
+      turnIndex: this.turnIndex,
+      round: this.round,
+      dice: this.dice,
+      pot: this.pot,
+      pending: this.pending,
+      busy: this.busy,
+      difficulty: this.difficulty,
+      bank: { min: BANK_MIN, rate: BANK_RATE, terms: BANK_TERMS, limitRatio: BANK_LIMIT_RATIO },
+      canRollAgain: this.canRollAgain,
+      turnDeadline: this.turnDeadline,
+      turnMs: this.turnMs,
+      turnExtendMs: TURN_EXTEND_MS,
+      listings: this.listings,
+      board: this.board,
+      logs: this.logs.slice(-60),
+      chats: this.chats.slice(-60),
+      players: this.players.map((p) => ({
+        id: p.id,
+        name: p.name,
+        emoji: p.emoji,
+        color: p.color,
+        money: p.money,
+        pos: p.pos,
+        jail: p.jail,
+        jailTurns: p.jailTurns,
+        jailCards: p.jailCards,
+        bankrupt: p.bankrupt,
+        left: p.left,
+        ready: p.ready,
+        connected: p.connected,
+        isBot: !!p.isBot,
+        auto: !!p.auto,
+        isHost: p.id === this.hostId,
+        netWorth: this.netWorth(p),
+        // 贷款：欠款额 / 已计息次数 / 是否到期 / 现在还能再借多少（0 = 借不了）
+        loan: p.loan ? { principal: p.loan.principal, amount: p.loan.amount, terms: p.loan.terms } : null,
+        loanLimit: this.borrowLimit(p)
+      }))
+    };
+  }
+
+  /** 总资产 = 现金 + 地产（抵押中的按半价） + 建筑作价 - 未还清的贷款 */
+  netWorth(p) {
+    let total = p.money;
+    this.board.forEach((cell, i) => {
+      if (cell.owner !== p.id) return;
+      const tile = BOARD[i];
+      total += cell.mortgaged ? mortgagePrice(tile.price) : tile.price;
+      if (cell.houses > 0) total += Math.min(cell.houses, 4) * GROUPS[tile.group].houseCost;
+    });
+    return total - (p.loan ? p.loan.amount : 0);
+  }
+
+  /** 当前还能借多少：已有未结清贷款 → 0；否则 = 总资产的 50% */
+  borrowLimit(p) {
+    if (!p || p.bankrupt || p.left || p.loan) return 0;
+    return Math.max(0, Math.floor(this.netWorth(p) * BANK_LIMIT_RATIO));
+  }
+
+  /* ---------------- 玩家进出 ---------------- */
+
+  addPlayer({ token, name, emoji, color, isBot = false, style = 'balanced' }) {
+    if (this.phase !== 'lobby') return { error: '游戏已经开始了' };
+    const used = this.players.filter((p) => !p.left);
+    if (used.length >= MAX_PLAYERS) return { error: '房间已满（最多 8 人）' };
+
+    const idx = used.length;
+    const player = {
+      id: nextId(),
+      token: token || nextId(),
+      name: (name || `玩家${idx + 1}`).slice(0, 10),
+      emoji: emoji || AVATARS[idx % AVATARS.length],
+      color: color || COLORS[idx % COLORS.length],
+      money: START_MONEY,
+      pos: 0,
+      jail: false,
+      jailTurns: 0,
+      jailCards: 0,
+      bankrupt: false,
+      left: false,
+      ready: isBot,          // 机器人默认已准备
+      connected: true,
+      disconnectedAt: null,
+      auto: false,           // 一键托管：交给 AI 代打，直到自己取消或出手接管
+      socketId: null,
+      isBot: !!isBot,
+      style: isBot ? style : null,
+      chatter: 0,            // 机器人说话频控
+      loan: null             // 银行贷款：{ principal, amount, terms }，null = 无欠款
+    };
+    this.players.push(player);
+    this.log(`${player.emoji} ${player.name} 加入了房间`, 'join');
+    return { player };
+  }
+
+  /** 房主添加一名机器人 */
+  addBot(byId) {
+    if (byId !== this.hostId) return;
+    if (this.phase !== 'lobby') {
+      this.io.to(this.id).emit('toast', '只能在开局前添加人机');
+      return;
+    }
+    if (this.players.filter((p) => !p.left).length >= MAX_PLAYERS) {
+      this.io.to(this.id).emit('toast', '房间已满（最多 8 人）');
+      return;
+    }
+    // 挑一个昵称与形象都还没被占用的机器人
+    const taken = new Set(this.players.map((p) => p.name));
+    const usedEmoji = new Set(this.players.filter((p) => !p.left).map((p) => p.emoji));
+
+    let pool = BOTS.filter((b) => !taken.has(b.name) && !usedEmoji.has(b.emoji));
+    if (!pool.length) pool = BOTS.filter((b) => !taken.has(b.name));
+    if (!pool.length) pool = BOTS;
+    const pick = pool[Math.floor(Math.random() * pool.length)];
+    let emoji = pick.emoji;
+    if (usedEmoji.has(emoji)) emoji = AVATARS.find((a) => !usedEmoji.has(a)) || emoji;
+
+    const usedColors = new Set(this.players.filter((p) => !p.left).map((p) => p.color));
+    const color = COLORS.find((c) => !usedColors.has(c)) || COLORS[this.players.length % COLORS.length];
+
+    const { player, error } = this.addPlayer({
+      name: pick.name,
+      emoji,
+      color,
+      isBot: true,
+      style: pick.style
+    });
+    if (error) {
+      this.io.to(this.id).emit('toast', error);
+      return;
+    }
+    this.log(`🤖 房主邀请了机器人「${player.name}」加入`, 'join');
+    this.sendState();
+    return player;
+  }
+
+  /**
+   * 房主在大厅切换人机难度（休闲 / 标准）。开局后锁定 —— 中途换档会让同局的人机
+   * 前后行为不一致，玩家会觉得莫名其妙。
+   */
+  setDifficulty(byId, level) {
+    if (byId !== this.hostId) return;
+    if (this.phase !== 'lobby') {
+      this.io.to(this.id).emit('toast', '只能在开局前调整人机难度');
+      return;
+    }
+    // 非法档位直接忽略：宁可不改，也不要偷偷把房间切到别的难度
+    if (!DIFFICULTIES.includes(level)) return;
+    if (this.difficulty === level) return;
+    this.difficulty = level;
+    this.io.to(this.id).emit('toast', level === 'casual' ? '人机难度已切换为「休闲」' : '人机难度已切换为「标准」');
+    this.sendState();
+  }
+
+  attachSocket(token, socketId) {
+    const p = this.players.find((x) => x.token === token && !x.left);
+    if (!p) return null;
+    p.socketId = socketId;
+    p.connected = true;
+    p.disconnectedAt = null;
+    // 断线重连：若正轮到他，把「掉线期间没挂上的回合倒计时」补回来，
+    // 并撤掉掉线兜底的自动出手 —— 人回来了就重新等他本人操作。
+    if (this.phase === 'playing' && this.currentPlayer() && this.currentPlayer().id === p.id) {
+      this.ensureTurnTimer();
+      this.scheduleAutoPlay();
+    }
+    return p;
+  }
+
+  markDisconnected(playerId, force = false) {
+    const p = this.getPlayer(playerId);
+    if (!p) return;
+    p.connected = false;
+    p.disconnectedAt = Date.now();
+
+    if (force) {
+      p.left = true;
+      if (this.phase === 'lobby') {
+        this.players = this.players.filter((x) => x.id !== playerId);
+      } else {
+        this.log(`${p.emoji} ${p.name} 退出了游戏，资产收归银行`, 'leave');
+        this.bankrupt(p, 'bank', { reason: 'leave' });   // 主动退房不算「破产出局」，不弹气泡
+      }
+      this.log(`${p.name} 离开了房间`, 'leave');
+    } else if (this.phase !== 'lobby') {
+      this.log(`${p.emoji} ${p.name} 掉线了（自动托管）`, 'leave');
+    }
+
+    if (this.players.filter((x) => !x.left).length === 0) return 'empty';
+    if (this.phase === 'playing') this.scheduleAutoPlay();   // 轮到掉线的他 → 起身自动接管
+    return 'ok';
+  }
+
+  /** 清理长时间掉线的大厅玩家 */
+  prune() {
+    if (this.phase !== 'lobby') return;
+    const now = Date.now();
+    const before = this.players.length;
+    this.players = this.players.filter(
+      (p) => p.connected || !p.disconnectedAt || now - p.disconnectedAt < 90000
+    );
+    return before !== this.players.length;
+  }
+
+  kick(byId, targetId) {
+    if (byId !== this.hostId) return;
+    const p = this.getPlayer(targetId);
+    if (!p) return;
+    p.left = true;
+    this.clearListingsOf(targetId);
+    if (this.phase === 'lobby') this.players = this.players.filter((x) => x.id !== targetId);
+    this.log(`${p.name} 被房主请出了房间`, 'leave');
+  }
+
+  setReady(playerId, ready) {
+    const p = this.getPlayer(playerId);
+    if (!p) return;
+    p.ready = ready;
+    this.sendState();
+  }
+
+  /* ---------------- 开局 ---------------- */
+
+  start(byId) {
+    if (byId !== this.hostId) return;
+    if (this.phase !== 'lobby') return;
+    this.players = this.players.filter((p) => !p.left);
+    if (this.players.length < 2) return this.io.to(this.id).emit('toast', '至少需要 2 名玩家');
+    this.phase = 'playing';
+    this.turnIndex = 0;
+    this.round = 1;
+    this.board = BOARD.map(() => ({ owner: null, houses: 0, mortgaged: false }));
+    this.players.forEach((p) => {
+      p.money = START_MONEY;
+      p.pos = 0;
+      p.jail = false;
+      p.jailTurns = 0;
+      p.jailCards = 0;
+      p.bankrupt = false;
+      p.ready = !!p.isBot;
+      p.loan = null;
+    });
+    this.log('🎲 游戏开始！祝各位好运', 'good');
+    this.io.to(this.id).emit('game:start', { first: this.currentPlayer().id });
+    this.sendState();
+    this.startTurn();
+  }
+
+  restart(byId) {
+    if (byId !== this.hostId) return;
+    this.phase = 'lobby';
+    this.pending = null;
+    this.pot = 0;
+    this.logs = [];
+    this.listings = [];
+    this.board = BOARD.map(() => ({ owner: null, houses: 0, mortgaged: false }));
+    this.players = this.players.filter((p) => !p.left);
+    this.players.forEach((p) => {
+      p.money = START_MONEY; p.pos = 0; p.jail = false; p.jailTurns = 0;
+      p.jailCards = 0; p.bankrupt = false; p.ready = !!p.isBot; p.auto = false; p.loan = null;
+    });
+    this.clearTimers();
+    this.log('房间已重置，等待房主开始新的一局', 'info');
+    this.sendState();
+  }
+
+  clearTimers() {
+    if (this.timer) clearTimeout(this.timer);
+    if (this.autoTimer) clearTimeout(this.autoTimer);
+    if (this.buildTimer) clearTimeout(this.buildTimer);
+    if (this.turnTimer) clearTimeout(this.turnTimer);
+    this.timer = null; this.autoTimer = null; this.buildTimer = null; this.turnTimer = null;
+    this.turnDeadline = null;
+  }
+
+  /* ---------------- 回合流程 ---------------- */
+
+  startTurn() {
+    this.clearTimers();
+    if (this.phase !== 'playing') return;
+    const p = this.currentPlayer();
+    if (!p || p.bankrupt) { this.endTurn(); return; }
+    this.dice = [0, 0];
+    this.doublesCount = 0;
+    this.canRollAgain = false;
+    this.armTurnTimer();      // 真人手动回合挂倒计时（机器人 / 托管 / 掉线自动出手的不挂）
+
+    if (p.jail) {
+      this.pending = { type: 'jail', playerId: p.id };
+      this.log(`🔒 ${p.name} 在监狱中，需要做出选择`, 'warn');
+      this.sendState();
+      this.scheduleAutoPlay();
+      return;
+    }
+    this.pending = null;
+    this.io.to(this.id).emit('turn', { playerId: p.id, round: this.round });
+    this.sendState();
+    this.scheduleAutoPlay();
+  }
+
+  /** 需要「自己点结束回合」的玩家：在线、非机器人、没开托管 */
+  isManual(p) {
+    return !!p && !p.isBot && !p.auto && p.connected && !p.bankrupt && !p.left;
+  }
+
+  /** 给真人挂上回合倒计时；机器人 / 托管 / 掉线玩家不挂（他们会自己收尾） */
+  armTurnTimer() {
+    if (this.turnTimer) { clearTimeout(this.turnTimer); this.turnTimer = null; }
+    this.turnDeadline = null;
+    const p = this.currentPlayer();
+    if (this.phase !== 'playing' || !this.isManual(p)) return;
+    this.turnMs = TURN_MS;
+    this.turnStart = Date.now();
+    this.turnDeadline = this.turnStart + TURN_MS;
+    this.armTurnTimeout();
+  }
+
+  /**
+   * 回合没挂上倒计时（回合是在托管中 / 掉线时开始的），但玩家现在又变回手动了
+   * （取消托管、断线重连回来）→ 把倒计时补上，否则操作栏看不到剩余时间、也没人兜底。
+   */
+  ensureTurnTimer() {
+    if (this.turnDeadline) return false;
+    const p = this.currentPlayer();
+    if (this.phase !== 'playing' || !this.isManual(p)) return false;
+    this.armTurnTimer();
+    this.sendState();
+    return true;
+  }
+
+  /** 按当前 turnDeadline 排到点回调（延时 / 补时之后都要重排一次） */
+  armTurnTimeout() {
+    if (this.turnTimer) { clearTimeout(this.turnTimer); this.turnTimer = null; }
+    if (!this.turnDeadline) return;
+    const p = this.currentPlayer();
+    const left = Math.max(0, this.turnDeadline - Date.now());
+    this.turnTimer = setTimeout(() => {
+      this.turnTimer = null;
+      this.turnDeadline = null;
+      if (this.phase !== 'playing') return;
+      const cur = this.currentPlayer();
+      if (!cur || !p || cur.id !== p.id) return;
+      if (!this.isManual(cur)) { this.scheduleAutoPlay(); return; }   // 中途掉线 / 开了托管 → 交给自动兜底
+      // 正在筹钱 → 由系统代为变卖兜底，而不是把回合连同欠款一起收走
+      if (this.pending && this.pending.type === 'debt') { this.forceSettleDebt(cur); return; }
+      // 一次都没掷就想猬：不白白跳过他的回合，先让 AI 替他掷一把，再把剩下的事走完
+      if (!this.dice[0]) {
+        this.log(`⏳ ${cur.name} 回合超时，系统替他掷了骰子`, 'warn');
+        this.fx({ type: 'toast', text: '回合超时，系统替你掷骰前进', kind: 'warn' });
+        this.autoTurnOnly = cur.id;
+        cur.auto = true;
+        this.sendState();
+        this.scheduleAutoPlay();
+        return;
+      }
+      this.log(`⏳ ${cur.name} 回合超时，自动结束`, 'warn');
+      this.fx({ type: 'toast', text: '回合超时，已自动结束', kind: 'warn' });
+      this.endTurn();
+    }, left);
+  }
+
+  /** 面板弹出时「补时」：保证本回合至少还剩 ms 毫秒，别面板刚出现就超时 */
+  ensureTurnTime(ms) {
+    if (!this.turnDeadline) return;                 // 没有倒计时（机器人 / 托管）就不管
+    const want = Date.now() + ms;
+    if (this.turnDeadline >= want) return;
+    this.turnDeadline = want;
+    this.turnMs = Math.max(this.turnMs, this.turnDeadline - this.turnStart);
+    this.armTurnTimeout();
+  }
+
+  scheduleAutoPlay() {
+    if (this.autoTimer) { clearTimeout(this.autoTimer); this.autoTimer = null; }
+    const p = this.currentPlayer();
+    if (!p) return;
+
+    const isBot = !!p.isBot;
+    const managed = !!p.auto;                                // 主动开启托管中的真人
+    if (!isBot && p.connected && !managed) return;           // 在线且没托管 → 等他自己操作
+
+    // 机器人像在思考，掉线的给够体面时间，主动托管的就快点替他走
+    const delay = isBot ? rand(BOT_DELAY_MIN, BOT_DELAY_MAX)
+      : managed ? MANAGED_DELAY : AUTO_PLAY_DELAY;
+    this.autoTimer = setTimeout(() => {
+      this.autoTimer = null;
+      const cur = this.currentPlayer();
+      if (!cur || this.phase !== 'playing') return;
+      if (cur.id !== p.id) return;
+      if (!cur.isBot && cur.connected && !cur.auto) return;
+      if (this.busy) { this.scheduleAutoPlay(); return; }   // 动画中，稍后再试
+      if (!cur.isBot && !cur.auto) this.log(`⏱ ${cur.name} 掉线托管中，自动行动`, 'info');
+      this.autoAct(cur);
+    }, delay);
+  }
+
+  /**
+   * 一键托管：交给 AI 替你打完（一直有效，直到你手动取消、或自己出手接管）。
+   * 和「掉线兜底」的区别：掉线是系统 20 秒后兵助，托管是你主动要求立刻代打。
+   */
+  setAuto(playerId, on) {
+    const p = this.getPlayer(playerId);
+    if (!p || p.isBot || p.bankrupt || p.left) return;
+    if (this.phase !== 'playing') return this.io.to(this.id).emit('toast', '对局开始后才能托管');
+    const want = !!on;
+    if (!!p.auto === want) return;
+    p.auto = want;
+    this.log(want ? `🛡 ${p.name} 开启了托管，交给 AI 代打`
+      : `🎮 ${p.name} 取消托管，恢复手动操作`, 'info');
+    if (!want) this.ensureTurnTimer();   // 取消托管 → 轮到自己时把回合倒计时补回来
+    this.sendState();
+    this.scheduleAutoPlay();    // 开启：轮到自己就立刻接手；取消：它会顺手清掉待触发的定时器
+  }
+
+  /**
+   * 玩家自己出手 = 我回来了 → 顺手把托管关掉。
+   * AI 代打期间内部也会调这些动作方法，所以用 aiActing 把「机器人的手」和「玩家的手」分开。
+   */
+  releaseAuto(playerId) {
+    if (this.aiActing) return false;
+    const p = this.getPlayer(playerId);
+    if (!p || !p.auto) return false;
+    p.auto = false;
+    this.log(`🎮 ${p.name} 出手接管，托管已关闭`, 'info');
+    this.ensureTurnTimer();     // 托管期间是不挂倒计时的，接管后把回合倒计时补回来
+    this.sendState();
+    return true;
+  }
+
+  async autoAct(p) {
+    this.aiActing = true;      // 接下来这些动作是「AI 的手」，不算玩家接管
+    try { return await this.autoActInner(p); }
+    finally { this.aiActing = false; }
+  }
+
+  async autoActInner(p) {
+    if (this.phase !== 'playing' || !p) return;
+    // 防御：遗留的他人待办不应让当前回合卡死
+    if (this.pending && this.pending.playerId !== p.id) this.pending = null;
+
+    // 0) 正在筹钱（掉线兜底 / 托管中）→ 系统替他变卖，别让牌局卡在这儿
+    if (this.pending && this.pending.type === 'debt' && this.pending.playerId === p.id) {
+      return this.forceSettleDebt(p);
+    }
+
+    // 0.5) 已经掷过骰、没有待办、也不能再掷 → 该做的都做完了，收尾交回合
+    if (!this.pending && !this.canRollAgain && this.dice[0] && !p.jail) {
+      this.turnDeadline = null;
+      return this.endTurn();
+    }
+
+    // 1) 监狱抉择：有卡用卡 → 付得起保释金就保释 → 否则赌一把
+    if (this.pending && this.pending.type === 'jail' && this.pending.playerId === p.id) {
+      if (p.jailCards > 0) return this.useJailCard(p.id);
+      if (p.money >= JAIL_BAIL) return this.payJail(p.id);
+      return this.rollInJail(p.id);
+    }
+
+    // 2) 购买决策
+    if (this.pending && this.pending.type === 'buy' && this.pending.playerId === p.id) {
+      return this.wantsBuy(p) ? this.buyProperty(p.id) : this.passProperty(p.id);
+    }
+
+    // 2.5) 落点加盖决策：只在落到的这块地上盖，最多连盖 BUILD_PER_LANDING 栋
+    if (this.pending && this.pending.type === 'build' && this.pending.playerId === p.id) {
+      for (let i = 0; i < BUILD_PER_LANDING; i++) {
+        if (!this.pending || this.pending.type !== 'build') break;    // build() 已收尾
+        if (this.buildTimer) { clearTimeout(this.buildTimer); this.buildTimer = null; }
+        const idx = this.pending.tile;
+        if (!this.botShouldBuild(p, idx)) break;
+        this.build(p.id, idx);
+        await sleep(rand(250, 450));
+        if (this.phase !== 'playing' || this.busy) return;
+      }
+      if (this.phase !== 'playing' || this.busy) return;
+      if (!this.pending || this.pending.type !== 'build') return;   // build() 已收尾
+      return this.passBuild(p.id);
+    }
+
+    // 3) 掷骰前：加盖只能在落点触发，这里只做赎回抵押这类常规经营
+    if ((p.isBot || p.auto) && !this.busy && !this.pending && !p.jail) {
+      this.botUnmortgage(p);
+    }
+
+    if (!this.busy) return this.rollDice(p.id);
+  }
+
+  /* ---------------- 机器人 AI ---------------- */
+
+  /** 倾向系数：aggressive 更爱买地，cautious 更爱存钱；休闲档共用一套「陪玩」参数 */
+  botTrait(p) {
+    if (this.difficulty === 'casual') return CASUAL_TRAIT;
+    const table = {
+      // 加盖改成「只在重复落点、一次一栋」之后机会变少，
+      // 现金底线跟着下调，否则机器人整局都盖不出房子、全场租金上不去
+      aggressive: { appetite: 0.18, reserve: 0.65, buildReserve: 120, strategic: true },
+      balanced:   { appetite: 0.0,  reserve: 1.0,  buildReserve: 200, strategic: true },
+      cautious:   { appetite: -0.16, reserve: 1.45, buildReserve: 320, strategic: true }
+    };
+    return table[p.style] || table.balanced;
+  }
+
+  /** 这一档是否启用「抢关键地块」的策略规则（凑齐必买 / 卡对手 / 车站与公用事业优先） */
+  botStrategic(p) {
+    return this.botTrait(p).strategic !== false;
+  }
+
+  wantsBuy(p) {
+    if (!this.pending || this.pending.type !== 'buy' || this.pending.playerId !== p.id) return false;
+    const idx = this.pending.tile;
+    const tile = BOARD[idx];
+    const price = tile.price;
+    if (p.money < price) return false;
+
+    const t = this.botTrait(p);
+    const strategic = t.strategic !== false;   // 休闲档关掉下面这些「抢关键地块」的硬规则
+
+    if (strategic && tile.group) {
+      // A. 买下就能立刻凑齐整组 → 砸锅卖铁也买
+      const members = groupMembers(tile.group);
+      const others = members.filter((i) => i !== idx);
+      const mine = others.filter((i) => this.board[i].owner === p.id).length;
+      const theirs = others.filter((i) => this.board[i].owner && this.board[i].owner !== p.id).length;
+      if (mine === others.length) return true;
+      if (mine === others.length - 1 && theirs === 0) return true;
+      // B. 别人快凑齐了 → 抢下来卡他
+      if (theirs === others.length) return p.money >= price + 120;
+    }
+
+    // C. 保留现金底线
+    const reserve = Math.round(price * t.reserve * 0.6 + 60);
+    if (p.money - price < reserve) return false;
+
+    // D. 车站很值钱，优先拿（同属「抢关键地块」，休闲档一并关掉）
+    if (strategic) {
+      if (tile.type === 'railroad') {
+        const owned = this.board.filter((c, i) => BOARD[i].type === 'railroad' && c.owner === p.id).length;
+        if (owned >= 1 && p.money - price >= 100) return true;
+      }
+      if (tile.type === 'utility' && p.money - price >= 220) return true;
+    }
+
+    // E. 越靠棋盘后端的地段越优质 → 购买意愿越高
+    const value = idx >= 31 ? 0.9 : idx >= 16 ? 0.75 : 0.6;
+    const appetite = value + t.appetite;
+    return Math.random() < appetite;
+  }
+
+  /** 机器人要不要在落点的这块地上加盖一栋：留足现金底线 */
+  botShouldBuild(p, idx) {
+    if (!this.canBuild(p, idx)) return false;
+    const cost = GROUPS[BOARD[idx].group].houseCost;
+    return p.money - cost >= this.botTrait(p).buildReserve;
+  }
+
+  /** 机器人有点闲钱时会赎回抵押的地产 */
+  botUnmortgage(p) {
+    const t = this.botTrait(p);
+    this.board.forEach((cell, i) => {
+      if (cell.owner !== p.id || !cell.mortgaged) return;
+      const cost = redeemPrice(BOARD[i].price);
+      if (p.money - cost >= t.buildReserve + 200) this.unmortgage(p.id, i);
+    });
+  }
+
+  /** 机器人的碎碎念（带频控，避免刷屏） */
+  botTalk(p, lines) {
+    const now = Date.now();
+    if (now - (p.chatter || 0) < 25000) return;
+    p.chatter = now;
+    const text = Array.isArray(lines) ? lines[Math.floor(Math.random() * lines.length)] : lines;
+    this.chat(p.id, text);
+  }
+
+  nextIndex(from = this.turnIndex) {
+    const n = this.players.length;
+    for (let step = 1; step <= n; step++) {
+      const i = (from + step) % n;
+      const p = this.players[i];
+      if (p && !p.bankrupt && !p.left) return i;
+    }
+    return from;
+  }
+
+  endTurn() {
+    if (this.phase !== 'playing') return;
+    if (this.settlingLoan) return;      // 贷款到期正在强制结清，等它跑完再推进
+    this.clearAutoTurnOnly();
+    this.pending = null;
+    this.canRollAgain = false;
+
+    // 🏦 贷款复利：在「这个人的回合结束」时计一次息；满 BANK_TERMS 次即到期强制结清
+    const ending = this.currentPlayer();
+    if (ending && !ending.bankrupt && ending.loan) {
+      if (this.accrueLoanInterest(ending)) { this.settleLoanDue(ending); return; }
+    }
+
+    this.advanceTurn();
+  }
+
+  /** 把回合交给下一个人（原 endTurn 的后半段） */
+  advanceTurn() {
+    if (this.phase !== 'playing') return;
+    if (this.checkGameOver()) return;
+    const prev = this.turnIndex;
+    const nxt = this.nextIndex(prev);
+    if (nxt <= prev || nxt === 0) this.round++;
+    this.turnIndex = nxt;
+    this.startTurn();
+  }
+
+  /** 贷款到期：强制结清（可能把人逼到破产），结完再推进回合 */
+  async settleLoanDue(p) {
+    this.settlingLoan = true;
+    this.busy = true;
+    this.sendState();
+    try {
+      await this.forceRepayLoan(p);
+    } finally {
+      this.busy = false;
+      this.settlingLoan = false;
+    }
+    this.sendState();
+    this.advanceTurn();
+  }
+
+  /** 超时兜底的临时托管只作用于「这一个回合」，交回合时把它摘掉 */
+  clearAutoTurnOnly() {
+    if (!this.autoTurnOnly) return;
+    const p = this.getPlayer(this.autoTurnOnly);
+    if (p && p.auto) p.auto = false;
+    this.autoTurnOnly = null;
+  }
+
+  checkGameOver() {
+    const alive = this.alivePlayers();
+    if (alive.length <= 1 && this.players.length >= 2) {
+      this.phase = 'ended';
+      this.listings = [];
+      this.clearTimers();
+      const winner = alive[0];
+      this.log(winner ? `🏆 ${winner.emoji} ${winner.name} 成为最后的地产大亨！` : '游戏结束', 'good');
+      this.io.to(this.id).emit('game:over', winner ? { id: winner.id, name: winner.name } : null);
+      this.sendState();
+      return true;
+    }
+    return false;
+  }
+
+  /* ---------------- 掷骰 ---------------- */
+
+  async rollDice(playerId) {
+    this.releaseAuto(playerId);
+    if (this.phase !== 'playing' || this.busy) return;
+    const p = this.getPlayer(playerId);
+    if (!p || p.id !== this.currentPlayer()?.id) return;
+    if (this.pending || p.jail) return;
+    // 一回合只能掷一次，除非掷出双数拿到「再掷一次」
+    if (this.dice[0] && !this.canRollAgain) return;
+    await this.doRoll(p, false);
+  }
+
+  async rollInJail(playerId) {
+    this.releaseAuto(playerId);
+    if (this.phase !== 'playing' || this.busy) return;
+    const p = this.getPlayer(playerId);
+    if (!p || p.id !== this.currentPlayer()?.id || !p.jail) return;
+    this.busy = true;
+    const d1 = rnd(6), d2 = rnd(6);
+    this.dice = [d1, d2];
+    this.pending = null;
+    this.fx({ type: 'dice', values: [d1, d2], playerId: p.id });
+    this.log(`${p.name} 在监狱中掷出 ${d1} + ${d2}`, 'dice');
+    await sleep(DICE_MS);
+
+    if (d1 === d2) {
+      p.jail = false;
+      p.jailTurns = 0;
+      this.log(`🔓 ${p.name} 掷出双数，成功出狱并前进 ${d1 + d2} 格`, 'good');
+      this.notifyDeed('jailout', p, null, { how: 'double', steps: d1 + d2 });
+      await this.movePlayer(p, d1 + d2);
+      await this.resolveLanding(p, [d1, d2]);
+      this.busy = false;
+      this.finishTurnIfReady(false);
+      return;
+    }
+
+    p.jailTurns++;
+    if (p.jailTurns >= 3) {
+      this.log(`💸 ${p.name} 关满三回合，强制缴纳保释金 ¥${JAIL_BAIL}`, 'warn');
+      // 强制保释走自动路径：这个小额扣款不打断「出狱 → 前进 → 结算」的整套流程
+      await this.payTo(p, 'pot', JAIL_BAIL, { force: true });
+      p.jail = false;
+      p.jailTurns = 0;
+      if (!p.bankrupt) this.notifyDeed('jailout', p, null, { how: 'forced', amount: JAIL_BAIL });
+      await this.movePlayer(p, d1 + d2);
+      await this.resolveLanding(p, [d1, d2]);
+      this.busy = false;
+      this.finishTurnIfReady(false);
+      return;
+    }
+
+    this.log(`${p.name} 未能掷出双数，继续蹲监狱（${p.jailTurns}/3）`, 'warn');
+    this.busy = false;
+    this.endTurn();
+  }
+
+  async doRoll(p, isJail) {
+    this.busy = true;
+    this.canRollAgain = false;
+    const d1 = rnd(6), d2 = rnd(6);
+    this.dice = [d1, d2];
+    this.fx({ type: 'dice', values: [d1, d2], playerId: p.id });
+    this.log(`🎲 ${p.name} 掷出 ${d1} + ${d2} = ${d1 + d2}`, 'dice');
+    await sleep(DICE_MS);
+
+    const isDouble = d1 === d2;
+    if (isDouble) this.doublesCount++;
+
+    if (this.doublesCount >= 3) {
+      this.log(`🚨 ${p.name} 连续三次掷出双数，被送进监狱！`, 'bad');
+      this.fx({ type: 'shake' });
+      await sleep(400);
+      await this.goToJail(p, 'triple');
+      this.busy = false;
+      this.endTurn();
+      return;
+    }
+
+    const jailed = await this.movePlayer(p, d1 + d2);
+    if (!jailed) await this.resolveLanding(p, [d1, d2]);
+    this.busy = false;
+    this.finishTurnIfReady(isDouble && !p.jail);
+  }
+
+  finishTurnIfReady(canRollAgain) {
+    if (this.phase !== 'playing') return;
+    if (canRollAgain) this.canRollAgain = true;
+    if (this.pending) {
+      this.sendState();
+      this.scheduleAutoPlay();
+      return;
+    }
+    if (this.canRollAgain) {
+      const p = this.currentPlayer();
+      this.log(`✨ ${p.name} 掷出双数，可以再掷一次`, 'good');
+      this.fx({ type: 'extraRoll', playerId: p.id });
+      this.sendState();
+      this.scheduleAutoPlay();
+      return;
+    }
+    // 该做的都做完了 → 回合改由玩家自己点「结束回合」收尾
+    // （机器人 / 托管 / 掉线玩家没这个耐心，仍然自动交回合）
+    const p = this.currentPlayer();
+    if (this.isManual(p)) { this.sendState(); return; }
+    this.endTurn();
+  }
+
+  /**
+   * 玩家点「结束回合」：掷完骰子之后随时都能结束 —— 还在犹豫买不买、落点结算完、
+   * 不想再掷第二次都行。带着未处理的买地 / 加盖待办结束时，视为放弃那件事。
+   * 本回合一次骰子都没掷时不允许结束（要跳过整回合，请用「托管」）。
+   */
+  manualEndTurn(playerId) {
+    this.releaseAuto(playerId);
+    if (this.phase !== 'playing') return;
+    const p = this.currentPlayer();
+    if (!p || p.id !== playerId || p.isBot) return;
+    if (this.busy) return this.io.to(this.id).emit('toast', '正在结算，稍等一下');
+    if (!this.dice[0]) return this.io.to(this.id).emit('toast', '先掷一次骰子，才能结束回合');
+    // 还欠着钱就走人？不行 —— 先付清，或者点「宣告破产」
+    if (this.pending && this.pending.type === 'debt') {
+      return this.io.to(this.id).emit('toast', `先结清 ¥${this.pending.owe} 的欠款（或宣告破产）`);
+    }
+
+    if (this.pending && this.pending.type === 'buy') this.log(`${p.name} 不买了，结束了回合`, 'info');
+    else if (this.pending && this.pending.type === 'build') this.log(`${p.name} 不再加盖，结束了回合`, 'info');
+    else if (this.canRollAgain) this.log(`${p.name} 放弃再掷一次，结束了回合`, 'info');
+    else this.log(`${p.name} 结束了回合`, 'info');
+
+    this.turnDeadline = null;
+    this.endTurn();
+  }
+
+  /**
+   * 延时：把本回合的倒计时往后推 TURN_EXTEND_MS。
+   * 可以反复点按，次数不限 —— 想多想想就一直点。
+   */
+  extendTurn(playerId) {
+    if (this.phase !== 'playing') return;
+    const p = this.currentPlayer();
+    if (!p || p.id !== playerId || p.isBot) return;
+    if (!this.turnDeadline) return;                 // 没有倒计时就没什么可延的
+    if (this.turnTimer) { clearTimeout(this.turnTimer); this.turnTimer = null; }
+    this.turnDeadline += TURN_EXTEND_MS;
+    this.turnMs = Math.max(this.turnMs, this.turnDeadline - this.turnStart);
+    this.turnExtends = (this.turnExtends || 0) + 1;
+    this.log(`⏳ ${p.name} 延时 ${Math.round(TURN_EXTEND_MS / 1000)} 秒（第 ${this.turnExtends} 次）`, 'info');
+    this.armTurnTimeout();
+    this.sendState();
+  }
+
+  /* ---------------- 移动 ---------------- */
+
+  /** 返回是否因为「入狱格」而中断后续结算 */
+  async movePlayer(p, steps) {
+    const path = [];
+    for (let k = 0; k < steps; k++) path.push((p.pos + k + 1) % 40);
+    p.pos = path[path.length - 1];
+    this.fx({ type: 'move', playerId: p.id, path });
+    await sleep(path.length * HOP_MS + 260);
+
+    // 途中经过起点。注意：落点正好是起点时不在这里发钱，
+    // 统一交给 resolveLanding 的 case 'go' 处理，避免两处重复结算。
+    const goAt = path.indexOf(0);
+    if (goAt >= 0 && goAt !== path.length - 1) {
+      p.money += 200;
+      this.fx({ type: 'money', playerId: p.id, amount: 200 });
+      this.fx({ type: 'toast', text: `${p.name} 经过起点，领取 ¥200`, kind: 'good' });
+      this.log(`💰 ${p.name} 经过起点，领取 ¥200`, 'good');
+    }
+    return false;
+  }
+
+  async moveTo(p, target, { collectGo = true } = {}) {
+    const cur = p.pos;
+    const steps = (target - cur + 40) % 40 || 40;
+    const path = [];
+    for (let k = 0; k < steps; k++) path.push((cur + k + 1) % 40);
+    p.pos = target;
+    this.fx({ type: 'move', playerId: p.id, path });
+    await sleep(path.length * HOP_MS + 260);
+    // 同 movePlayer：只有「路过」在这里发钱，正停在起点交给 resolveLanding
+    const goAt = path.indexOf(0);
+    if (collectGo && goAt >= 0 && goAt !== path.length - 1) {
+      p.money += 200;
+      this.fx({ type: 'money', playerId: p.id, amount: 200 });
+      this.log(`💰 ${p.name} 经过起点，领取 ¥200`, 'good');
+    }
+  }
+
+  /**
+   * 后退：一格一格倒着走。
+   * 绝不能借道 moveTo —— 它只会向前算步数，从 5 退到 2 会被算成「前进 37 格」，
+   * 于是棋子绕过起点逛了大半张盘才落到目标格（用户反馈过这个）。
+   * 后退一律不发「经过起点」的 ¥200（起点钱只在向前经过时给）。
+   */
+  async moveBack(p, steps) {
+    const path = [];
+    for (let k = 0; k < steps; k++) path.push((p.pos - k - 1 + 40) % 40);
+    p.pos = path[path.length - 1];
+    this.fx({ type: 'move', playerId: p.id, path });
+    await sleep(path.length * HOP_MS + 260);
+  }
+
+  /** reason：怎么进去的 —— 'tile' 踩到「去监狱」/ 'triple' 连掷三次双数 / 'card' 命运卡 */
+  async goToJail(p, reason = 'tile') {
+    p.pos = 10;
+    p.jail = true;
+    p.jailTurns = 0;
+    p.doublesCount = 0;
+    this.fx({ type: 'move', playerId: p.id, path: [10], teleport: true });
+    await sleep(500);
+    this.log(`🔒 ${p.name} 被送进监狱`, 'bad');
+    this.notifyDeed('jail', p, null, { reason });
+  }
+
+  sendToTileDirect(p, target) {
+    p.pos = target;
+    this.fx({ type: 'move', playerId: p.id, path: [target], teleport: true });
+  }
+
+  /* ---------------- 落点结算 ---------------- */
+
+  async resolveLanding(p, dice) {
+    if (this.phase !== 'playing') return;
+    const tile = BOARD[p.pos];
+    const cell = this.board[p.pos];
+
+    switch (tile.type) {
+      case 'go':
+        // 起点停靠：「路过」已由 movePlayer / moveTo 结算，这里只补「正好停上来」那一步。
+        // 骰子精准踩中起点应当和路过一样拿钱，这是全盘唯一一处发起点钱的地方。
+        p.money += 200;
+        this.fx({ type: 'money', playerId: p.id, amount: 200 });
+        this.fx({ type: 'toast', text: `${p.name} 停在起点，领取 ¥200`, kind: 'good' });
+        this.log(`💰 ${p.name} 停在起点，领取 ¥200`, 'good');
+        break;
+
+      case 'property':
+      case 'railroad':
+      case 'utility': {
+        if (cell.owner === null) {
+          // 无论买不买得起都弹面板：现金不足时买下按钮置灰，
+          // 玩家可以先去抵押地产筹钱，回来再买（这是「手动结束回合」的主要用途）
+          const affordable = p.money >= tile.price;
+          this.pending = { type: 'buy', playerId: p.id, tile: p.pos, price: tile.price, name: tile.name };
+          this.ensureTurnTime(PANEL_GRACE_MS);
+          this.log(
+            affordable
+              ? `${p.name} 可以购买「${tile.name}」，售价 ¥${tile.price}`
+              : `${p.name} 现金不足以购买「${tile.name}」（售价 ¥${tile.price}），可先抵押地产筹钱`,
+            affordable ? 'action' : 'warn'
+          );
+        } else if (cell.owner === p.id) {
+          // 回到自己的地皮 → 可以加盖房子（满 4 栋后升级为旅馆）
+          // 盖不动照样弹面板：钱不够给「抵押筹钱」入口、同街区不均衡就说清该先盖哪一块。
+          // 以前只在战报写一行「现金不足」然后静默跳过，玩家会以为「回到自己地皮没反应」是 bug。
+          if (tile.type === 'property' && !cell.mortgaged && cell.houses < 5) {
+            this.offerBuild(p, p.pos, 0, this.buildBlockReason(p, p.pos));
+          } else {
+            this.log(`${p.name} 回到自己的地产「${tile.name}」`, 'info');
+          }
+        } else if (cell.mortgaged) {
+          this.log(`「${tile.name}」正在抵押中，免收租金`, 'info');
+        } else {
+          const owner = this.getPlayer(cell.owner);
+          if (!owner || owner.bankrupt) break;
+          // 在押期间名下地产一律收不到租 —— 进监狱的代价更重
+          if (owner.jail) {
+            this.log(`🔒 ${owner.name} 正在监狱中，「${tile.name}」本回合免收过路费`, 'info');
+            break;
+          }
+          const rent = calcRent(p.pos, this, dice);
+          this.log(`🏠 ${p.name} 停在 ${owner.name} 的「${tile.name}」，支付租金 ¥${rent}`, 'rent');
+          // 现金不够 → 挂成筹钱待办，收租气泡等付清时再补（notice 先寄在里面）
+          await this.payTo(p, owner, rent, {
+            notice: {
+              kind: 'rent',
+              tile: p.pos,
+              extra: { amount: rent, ownerName: owner.name, ownerEmoji: owner.emoji },
+            },
+          });
+          if (this.pending && this.pending.type === 'debt') break;
+          // 付得起才播报；付到破产时只留「破产出局」那张，不重复刷屏
+          if (!p.bankrupt) {
+            this.notifyDeed('rent', p, p.pos, {
+              amount: rent,
+              ownerName: owner.name,
+              ownerEmoji: owner.emoji,
+            });
+          }
+        }
+        break;
+      }
+
+      case 'tax': {
+        this.log(`🧾 ${p.name} 缴纳${tile.name} ¥${tile.amount}`, 'warn');
+        await this.payTo(p, 'pot', tile.amount, {
+          notice: { kind: 'tax', tile: p.pos, extra: { amount: tile.amount, taxName: tile.name } },
+        });
+        if (this.pending && this.pending.type === 'debt') break;   // 付不起 → 缴税气泡等付清时再补
+        if (!p.bankrupt) this.notifyDeed('tax', p, p.pos, { amount: tile.amount, taxName: tile.name });
+        break;
+      }
+
+      case 'chance':
+      case 'chest': {
+        const card = tile.type === 'chance' ? drawChance() : drawChest();
+        this.fx({ type: 'card', deck: tile.type, text: card.text });
+        this.log(`${tile.type === 'chance' ? '🎴 机会' : '📦 命运'}：${card.text}`, 'card');
+        await sleep(CARD_MS);
+        await this.applyCard(p, card);
+        break;
+      }
+
+      case 'gotojail':
+        await this.goToJail(p, 'tile');
+        break;
+
+      case 'parking':
+        if (this.pot > 0) {
+          const amount = this.pot;
+          this.pot = 0;
+          p.money += amount;
+          this.fx({ type: 'money', playerId: p.id, amount });
+          this.log(`🅿️ ${p.name} 在免费停车拿走奖池 ¥${amount}！`, 'good');
+          this.notifyDeed('jackpot', p, p.pos, { amount });
+        } else {
+          this.log(`${p.name} 在免费停车休息一下`, 'info');
+        }
+        break;
+
+      case 'jail':
+        this.log(`${p.name} 只是路过监狱，喝杯茶`, 'info');
+        break;
+    }
+  }
+
+  async applyCard(p, card) {
+    switch (card.type) {
+      case 'money': {
+        if (card.amount >= 0) {
+          p.money += card.amount;
+          this.fx({ type: 'money', playerId: p.id, amount: card.amount });
+        } else {
+          await this.payTo(p, 'bank', -card.amount);
+        }
+        break;
+      }
+      case 'move': {
+        await this.moveTo(p, card.to, { collectGo: true });
+        await sleep(200);
+        await this.resolveLanding(p, this.dice[0] ? this.dice : [3, 4]);
+        break;
+      }
+      case 'moveRelative': {
+        // 负数 = 后退（「后退三格」），真的一格一格退回去；正数才向前绕行
+        if (card.offset < 0) await this.moveBack(p, -card.offset);
+        else await this.moveTo(p, (p.pos + card.offset) % 40, { collectGo: false });
+        await sleep(200);
+        await this.resolveLanding(p, this.dice[0] ? this.dice : [3, 4]);
+        break;
+      }
+      case 'repairs': {
+        let houses = 0, hotels = 0;
+        this.board.forEach((cell, i) => {
+          if (cell.owner !== p.id) return;
+          if (cell.houses === 5) hotels++;
+          else houses += cell.houses;
+        });
+        const cost = houses * card.house + hotels * card.hotel;
+        if (cost > 0) {
+          this.log(`🔧 ${p.name} 房屋维修费：${houses} 栋房 + ${hotels} 间旅馆 = ¥${cost}`, 'warn');
+          await this.payTo(p, 'pot', cost);
+        } else {
+          this.log(`${p.name} 没有任何房产，无需支付维修费`, 'info');
+        }
+        break;
+      }
+      case 'payEach': {
+        let total = 0;
+        for (const other of this.alivePlayers()) {
+          if (other.id === p.id) continue;
+          const pay = Math.min(card.amount, Math.max(0, p.money));
+          if (pay <= 0) break;
+          await this.payTo(p, other, pay);
+          if (this.pending && this.pending.type === 'debt') break;   // 付不起 → 剩下的等他筹到钱再说
+          total += pay;
+        }
+        if (total > 0) this.log(`💸 ${p.name} 共支付 ¥${total}`, 'warn');
+        break;
+      }
+      case 'collectEach': {
+        let total = 0;
+        for (const other of this.alivePlayers()) {
+          if (other.id === p.id) continue;
+          const pay = Math.min(card.amount, Math.max(0, other.money));
+          other.money -= pay;
+          p.money += pay;
+          total += pay;
+          this.fx({ type: 'money', playerId: other.id, amount: -pay });
+        }
+        if (total > 0) {
+          this.fx({ type: 'money', playerId: p.id, amount: total });
+          this.log(`🎂 ${p.name} 从每位玩家收到 ¥${card.amount}，共 ¥${total}`, 'good');
+        }
+        break;
+      }
+      case 'freeJail': {
+        p.jailCards++;
+        this.log(`🎟 ${p.name} 获得一张免费出狱卡`, 'good');
+        break;
+      }
+      case 'jail': {
+        await this.goToJail(p, 'card');
+        break;
+      }
+    }
+  }
+
+  /* ---------------- 金钱 ---------------- */
+
+  /**
+   * to: 玩家对象 | 'bank' | 'pot'
+   * opts.force  —— 强制走「立刻扣款 + 不够就地变卖」（人机、托管、超时兜底用）
+   * opts.notice —— 付清后要补发的操作气泡（付不起时先挂着，等筹到钱再播）
+   */
+  async payTo(from, to, amount, opts = {}) {
+    if (amount <= 0 || !from) return;
+    if (from.bankrupt) return;              // 已出局的玩家不再参与结算
+
+    // 人机 / 托管中 / 掉线兜底 → 老路子：先扣款，不够就地自动变卖
+    if (opts.force || !this.isManual(from)) {
+      from.money -= amount;
+      this.fx({ type: 'money', playerId: from.id, amount: -amount });
+      this.credit(to, amount);
+      if (from.money < 0) await this.liquidate(from, to, 0);
+      if (from.bankrupt) from.money = 0;    // 破产后现金归零，杜绝负数残留
+      this.sendState();
+      return;
+    }
+
+    // 真人手动：钱够就直接付，一切照旧
+    if (from.money >= amount) {
+      from.money -= amount;
+      this.fx({ type: 'money', playerId: from.id, amount: -amount });
+      this.credit(to, amount);
+      this.sendState();
+      return;
+    }
+
+    // 钱不够 → 一分不扣、一寸地不动，挂成一笔「筹钱待办」等他本人处置
+    this.openDebt(from, to, amount, opts.notice);
+  }
+
+  /** 收款方入账：'pot' 进奖池、'bank' 回银行、玩家进对方钱包 */
+  credit(to, amount) {
+    if (amount <= 0) return;
+    if (to === 'pot') {
+      this.pot += amount;
+      this.fx({ type: 'pot', value: this.pot });
+    } else if (to !== 'bank' && to) {
+      to.money += amount;
+      this.fx({ type: 'money', playerId: to.id, amount });
+    }
+  }
+
+  /**
+   * 付不起 → 挂成一笔待办：**一根手指都不碰他的地产**，弹面板等他自己抵押 / 拆房 / 卖地筹钱。
+   * 同一回合的多笔欠款合并成一笔，付清时一起结算。
+   */
+  openDebt(p, to, amount, notice = null) {
+    if (!p || p.bankrupt || amount <= 0) return;
+    const toKind = to === 'pot' ? 'pot' : (to === 'bank' || !to) ? 'bank' : 'player';
+    const entry = {
+      toKind,
+      toId: toKind === 'player' ? to.id : null,
+      toName: toKind === 'player' ? to.name : (toKind === 'pot' ? '免费停车奖池' : '银行'),
+      toEmoji: toKind === 'player' ? (to.emoji || '') : '',
+      amount,
+    };
+    if (this.pending && this.pending.type === 'debt' && this.pending.playerId === p.id) {
+      this.pending.ows.push(entry);
+    } else {
+      this.pending = { type: 'debt', playerId: p.id, ows: [entry], notices: [] };
+    }
+    if (notice) this.pending.notices.push(notice);
+    this.pending.owe = this.pending.ows.reduce((s, o) => s + o.amount, 0);
+    this.ensureTurnTime(PANEL_GRACE_MS);          // 给足凑钱时间，别面板刚弹出来就超时
+    this.log(`💸 ${p.name} 现金不足，需要筹钱 ¥${this.pending.owe}（${entry.toName}）`, 'warn');
+    this.fx({ type: 'toast', text: `现金不足，需要筹钱 ¥${this.pending.owe}`, kind: 'warn' });
+    this.sendState();
+  }
+
+  /** 玩家点「付清」：钱够了才结账，然后本回合继续 */
+  settleDebt(playerId) {
+    this.releaseAuto(playerId);
+    const p = this.getPlayer(playerId);
+    const d = this.pending;
+    if (!p || !d || d.type !== 'debt' || d.playerId !== playerId) return;
+    if (p.money < d.owe) return this.io.to(this.id).emit('toast', `现金还差 ¥${d.owe - p.money}`);
+    this.payDebt(p);
+    this.log(`✅ ${p.name} 凑齐并付清了 ¥${d.owe}`, 'good');
+    this.sendState();
+    this.scheduleAutoPlay();
+  }
+
+  /** 把挂起的欠款真正结掉（扣款 + 入账 + 补发该有的气泡） */
+  payDebt(p, d = this.pending) {
+    if (!p || !d || d.type !== 'debt' || p.money < d.owe) return false;
+    if (this.pending === d) this.pending = null;
+    p.money -= d.owe;
+    this.fx({ type: 'money', playerId: p.id, amount: -d.owe });
+    for (const o of d.ows) {
+      this.credit(o.toKind === 'player' ? this.getPlayer(o.toId) : o.toKind, o.amount);
+    }
+    (d.notices || []).forEach((n) => this.notifyDeed(n.kind, p, n.tile == null ? null : n.tile, n.extra || {}));
+    return true;
+  }
+
+  /** 实在凑不齐 → 自愿宣告破产（资产按现有规则归债主 / 银行） */
+  debtBankrupt(playerId) {
+    const p = this.getPlayer(playerId);
+    const d = this.pending;
+    if (!p || !d || d.type !== 'debt' || d.playerId !== playerId) return;
+    const one = d.ows[0];
+    const creditor = d.ows.length === 1 && one.toKind === 'player' ? this.getPlayer(one.toId) : 'bank';
+    this.pending = null;
+    this.log(`💀 ${p.name} 无力偿还 ¥${d.owe}，宣告破产`, 'bad');
+    this.bankrupt(p, creditor);
+    this.sendState();
+  }
+
+  /** 一键凑钱：按「先抵押空置地产、再拆房」凑到够付就停手，绝不多动一处资产 */
+  async quickRaise(playerId) {
+    this.releaseAuto(playerId);
+    const p = this.getPlayer(playerId);
+    const d = this.pending;
+    if (!p || !d || d.type !== 'debt' || d.playerId !== playerId) return;
+    await this.raiseCash(p, d.owe);
+    if (p.money >= d.owe) {
+      this.payDebt(p);
+      this.log(`⚡ ${p.name} 一键凑钱，付清了 ¥${d.owe}`, 'good');
+    } else {
+      this.io.to(this.id).emit('toast', `能动的地产都动了，还差 ¥${d.owe - p.money}`);
+    }
+    this.sendState();
+    this.scheduleAutoPlay();
+  }
+
+  /** 筹钱超时兜底：系统替他变卖（抵押优先、后拆房），凑够就付掉，仍不够才破产 */
+  async forceSettleDebt(p) {
+    const d = this.pending;
+    if (!p || !d || d.type !== 'debt' || d.playerId !== p.id) return;
+    this.pending = null;                       // 先摘掉待办，免得和破产气泡 / 面板打架
+    const one = d.ows[0];
+    const creditor = d.ows.length === 1 && one.toKind === 'player' ? this.getPlayer(one.toId) : 'bank';
+    this.log(`⏳ ${p.name} 筹钱时间到，系统代为变卖资产`, 'warn');
+    this.fx({ type: 'toast', text: '筹钱超时，系统代为变卖资产', kind: 'warn' });
+    await this.liquidate(p, creditor, d.owe);
+    if (!p.bankrupt && p.money >= d.owe) {
+      this.payDebt(p, d);
+      this.log(`✅ ${p.name} 变卖资产后付清了 ¥${d.owe}`, 'good');
+    }
+    this.sendState();
+    this.scheduleAutoPlay();
+  }
+
+  /**
+   * 变卖资产凑钱：先把「本街区没有建筑」的空置地产押给银行（半价，房子全保住），
+   * 不够再拆房子（回收一半建造费）；拆完又会有地变得可抵押 —— 循环到凑够为止。
+   * @param {number} target 现金要达到的绝对值（不是「还差多少」）
+   */
+  async raiseCash(p, target) {
+    const goal = Math.max(0, target);
+    let count = 0, raised = 0, guard = 0;
+    while (p.money < goal && guard++ < 400) {
+      const bare = this.mortgageCandidates(p);
+      if (bare.length) {
+        const idx = bare[0];
+        const tile = BOARD[idx];
+        const value = mortgagePrice(tile.price);
+        if (this.clearListing(idx)) this.log(`↩️ 「${tile.name}」已抵押，挂牌自动撤下`, 'info');
+        this.board[idx].mortgaged = true;
+        p.money += value; count++; raised += value;
+        this.log(`🏦 ${p.name} 抵押「${tile.name}」获得 ¥${value}`, 'warn');
+        continue;
+      }
+      const built = this.demolishCandidates(p);
+      if (built.length) {
+        const idx = built[0];
+        const tile = BOARD[idx];
+        const refund = Math.floor(GROUPS[tile.group].houseCost / 2);
+        this.board[idx].houses--;
+        p.money += refund; count++; raised += refund;
+        this.log(`🔨 ${p.name} 拆除「${tile.name}」一级建筑，回收 ¥${refund}`, 'warn');
+        continue;
+      }
+      break;                                   // 再没有能动的东西了
+    }
+    return { count, raised };
+  }
+
+  /** 可抵押的空置地产（与手动抵押同一套规则）：自己名下、未抵押、无建筑、同街区也没建筑 */
+  mortgageCandidates(p) {
+    const list = [];
+    this.board.forEach((cell, i) => {
+      if (cell.owner !== p.id || cell.mortgaged || cell.houses > 0) return;
+      const tile = BOARD[i];
+      if (tile.group && groupMembers(tile.group).some((k) => this.board[k].houses > 0)) return;
+      list.push(i);
+    });
+    return list.sort((a, b) => BOARD[a].price - BOARD[b].price);   // 便宜的先押，损失最小
+  }
+
+  /** 可拆的地产：自己名下、有建筑（房子多的先拆，回血快） */
+  demolishCandidates(p) {
+    const list = [];
+    this.board.forEach((cell, i) => { if (cell.owner === p.id && cell.houses > 0) list.push(i); });
+    return list.sort((a, b) => this.board[b].houses - this.board[a].houses);
+  }
+
+  /**
+   * 自动变卖资产还债（人机 / 托管 / 筹钱超时的兜底）；仍不够则破产。
+   * @param {number} target 现金要达到的绝对值，默认 0（把负数补平）
+   */
+  async liquidate(p, creditor, target = 0) {
+    const goal = Math.max(0, target);
+    this.log(`⚠️ ${p.name} 现金不足，开始自动变卖资产……`, 'warn');
+    this.clearListingsOf(p.id);          // 变卖期间先把自己的挂牌收掉，避免中途被人买走
+    await sleep(500);
+
+    const { count, raised } = await this.raiseCash(p, goal);
+
+    if (p.money < goal) {
+      this.bankrupt(p, creditor, { liquidated: count });
+    } else {
+      this.log(`✅ ${p.name} 变卖资产后度过难关`, 'info');
+      if (count > 0) this.notifyDeed('liquidate', p, null, { count, gain: raised });
+    }
+  }
+
+  /** opts.reason：'bust' 还不起债（默认）/ 'leave' 主动退房 —— 后者不弹气泡 */
+  bankrupt(p, creditor, opts = {}) {
+    if (p.bankrupt) { p.money = 0; return; }   // 幂等：重复调用也不会留下负数
+    const cash = Math.max(0, p.money);
+    const toPlayer = creditor && typeof creditor === 'object' && !creditor.bankrupt ? creditor : null;
+
+    if (toPlayer) {
+      toPlayer.money += cash;
+      this.log(`💀 ${p.name} 破产！所有资产转移给 ${toPlayer.name}（现金 ¥${cash}）`, 'bad');
+    } else {
+      this.log(`💀 ${p.name} 破产！名下资产收归银行`, 'bad');
+    }
+    p.money = 0;
+    p.bankrupt = true;
+    p.jail = false;
+    p.jailCards = 0;
+    p.loan = null;                       // 贷款随破产清算，不留负资产
+    this.clearListingsOf(p.id);          // 名下的挂牌跟着作废
+
+    // 全房间播报：谁出局了、剩下的资产归了谁 —— 这件事以前只有一句没名没姓的 toast
+    if (opts.reason !== 'leave') {
+      this.notifyDeed('bankrupt', p, null, {
+        toName: toPlayer ? toPlayer.name : '',
+        toEmoji: toPlayer ? toPlayer.emoji : '',
+        cash,
+        liquidated: opts.liquidated || 0,
+      });
+    }
+
+    if (p.isBot) this.botTalk(p, ['我还会回来的……', '唉，破产了', '下次一定赢回来']);
+
+    this.board.forEach((cell, i) => {
+      if (cell.owner !== p.id) return;
+      if (toPlayer) {
+        cell.owner = toPlayer.id;
+      } else {
+        cell.owner = null;
+        cell.houses = 0;
+        cell.mortgaged = false;
+      }
+    });
+
+    this.fx({ type: 'bankrupt', playerId: p.id });
+    this.checkGameOver();
+  }
+
+  /* ---------------- 回合内操作 ---------------- */
+
+  buyProperty(playerId) {
+    this.releaseAuto(playerId);
+    const p = this.getPlayer(playerId);
+    if (!p || !this.pending || this.pending.type !== 'buy' || this.pending.playerId !== playerId) return;
+    const tile = BOARD[this.pending.tile];
+    if (p.money < tile.price) return;
+
+    p.money -= tile.price;
+    this.board[tile.i].owner = p.id;
+    const idx = this.pending.tile;
+    this.pending = null;
+    this.fx({ type: 'bought', tile: idx, playerId: p.id });
+    this.log(`🏷 ${p.name} 以 ¥${tile.price} 买下了「${tile.name}」`, 'good');
+    this.notifyDeed('buy', p, idx, { amount: tile.price });
+    if (p.isBot && Math.random() < 0.22) {
+      this.botTalk(p, ['这块地我要了！', '好地段，果断拿下～', '嘿嘿，又赚一块', '买它！'][Math.floor(Math.random() * 4)]);
+    }
+
+    // 拥有整组提示
+    if (tile.group && ownsFullGroup(this, p.id, tile.group)) {
+      this.log(`🎉 ${p.name} 集齐了「${GROUPS[tile.group].label}」整个街区！该街区所有档位过路费翻倍`, 'good');
+      this.notifyDeed('monopoly', p, idx, {
+        group: GROUPS[tile.group].label,
+        groupColor: GROUPS[tile.group].color,
+      });
+    }
+    this.finishTurnIfReady(this.canRollAgain);
+  }
+
+  passProperty(playerId) {
+    this.releaseAuto(playerId);
+    const p = this.getPlayer(playerId);
+    if (!p || !this.pending || this.pending.type !== 'buy' || this.pending.playerId !== playerId) return;
+    const tile = BOARD[this.pending.tile];
+    this.pending = null;
+    this.log(`${p.name} 放弃购买「${tile.name}」`, 'info');
+    if (p.isBot && Math.random() < 0.14) {
+      this.botTalk(p, ['这地不值这个价', '算了，留着现金', '再看看吧'][Math.floor(Math.random() * 3)]);
+    }
+    this.finishTurnIfReady(this.canRollAgain);
+  }
+
+  payJail(playerId) {
+    this.releaseAuto(playerId);
+    const p = this.getPlayer(playerId);
+    if (!p || !this.pending || this.pending.type !== 'jail' || this.pending.playerId !== playerId) return;
+    if (p.money < JAIL_BAIL) { this.io.to(this.id).emit('toast', '现金不足，无法缴纳保释金'); return; }
+    p.jail = false;
+    p.jailTurns = 0;
+    this.pending = null;
+    this.pot += JAIL_BAIL;
+    p.money -= JAIL_BAIL;
+    this.fx({ type: 'money', playerId: p.id, amount: -JAIL_BAIL });
+    this.fx({ type: 'pot', value: this.pot });
+    this.log(`💵 ${p.name} 缴纳保释金 ¥${JAIL_BAIL}，重获自由`, 'info');
+    this.notifyDeed('jailout', p, null, { how: 'bail', amount: JAIL_BAIL });
+    this.sendState();
+    this.canRollAgain = false;
+    this.scheduleAutoPlay();
+  }
+
+  useJailCard(playerId) {
+    this.releaseAuto(playerId);
+    const p = this.getPlayer(playerId);
+    if (!p || !this.pending || this.pending.type !== 'jail' || this.pending.playerId !== playerId) return;
+    if (p.jailCards <= 0) return;
+    p.jailCards--;
+    p.jail = false;
+    p.jailTurns = 0;
+    this.pending = null;
+    this.log(`🎟 ${p.name} 使用免费出狱卡，离开了监狱`, 'good');
+    this.notifyDeed('jailout', p, null, { how: 'card' });
+    this.sendState();
+    this.canRollAgain = false;
+    this.scheduleAutoPlay();
+  }
+
+  /* ---------------- 建造 / 抵押 ---------------- */
+
+  /**
+   * 建造条件（大富翁经典规则：走到自己的地皮就能加盖）
+   * - 地必须是自己的、未抵押
+   * - 等级 0~4 是房子，第 5 级是旅馆，到顶不能再建
+   * - 现金足够支付本街区的建筑费
+   * - 同街区若已持有，仍需均衡推进（各级数量相差不超过 1）
+   *
+   * 盖不动时到底卡在哪一条，见 buildBlockReason()。canBuild 只是它的布尔外壳：
+   * 「回到自己的地皮却什么也没发生」是玩家最容易当成 bug 的体验，
+   * 所以落点提示会带着具体原因去弹面板（尤其是「钱不够」要给出筹钱入口）。
+   */
+  canBuild(p, idx) {
+    return this.buildBlockReason(p, idx) === null;
+  }
+
+  /**
+   * 这块地现在盖不了的原因（null = 可以盖）
+   * - 'type' / 'owner' / 'mortgaged'：根本不该弹加盖面板
+   * - 'max'：已经是旅馆
+   * - 'balance'：同街区要均衡推进，得先给楼少的那块盖
+   * - 'money'：现金不够这一次的建筑费（可以抵押筹钱再回来盖）
+   */
+  buildBlockReason(p, idx) {
+    const tile = BOARD[idx];
+    const cell = this.board[idx];
+    if (!p || !tile || tile.type !== 'property' || !tile.group) return 'type';
+    if (cell.owner !== p.id) return 'owner';
+    if (cell.mortgaged) return 'mortgaged';
+    if (cell.houses >= 5) return 'max';
+
+    // 只有把整个街区拿在手里时才要求均衡（否则单块地也会被规则挡住）
+    if (ownsFullGroup(this, p.id, tile.group)) {
+      const counts = groupMembers(tile.group).map((i) => this.board[i].houses);
+      if (cell.houses > Math.min(...counts)) return 'balance';
+    }
+    if (p.money < GROUPS[tile.group].houseCost) return 'money';
+    return null;
+  }
+
+  /**
+   * 落在自己地皮上时的加盖提示：写 pending，等玩家点「建造」或「不建了」
+   * @param {number} used 本次落点已经盖过的次数，用于限制「一次落点最多连盖 BUILD_PER_LANDING 栋」
+   * @param {string|null} reason 盖不动的原因（'money' / 'balance'），null = 正常可盖。
+   *        钱不够也照样弹面板（按钮置灰 + 给出抵押筹钱入口），不再静默跳过。
+   */
+  offerBuild(p, idx, used = 0, reason = null) {
+    const tile = BOARD[idx];
+    const cell = this.board[idx];
+    const cost = GROUPS[tile.group].houseCost;
+    // deadline 是绝对时间戳，随 state 下发给客户端做本地倒计时（每次重新计时都会刷新）
+    this.pending = {
+      type: 'build', playerId: p.id, tile: idx, cost, used, max: BUILD_PER_LANDING,
+      reason: reason || null,
+      deadline: Date.now() + BUILD_OFFER_MS, ms: BUILD_OFFER_MS,
+    };
+    const isHotelStep = cell.houses + 1 === 5;
+    const act = isHotelStep ? '加盖第 4 栋房子，升级为旅馆' : '加盖 1 栋房子';
+    // 集齐整组时所有档位都翻倍，面板上的「过路费 A → B」必须跟着翻，
+    // 否则玩家会看到「建完只涨了表里的一半」，跟实际收租对不上。
+    const full = ownsFullGroup(this, p.id, tile.group);
+    const rentNow = rentOf(tile, cell.houses, full);
+    const rentNext = rentOf(tile, cell.houses + 1, full);
+    const left = BUILD_PER_LANDING - used;
+
+    if (reason === 'money') {
+      this.log(
+        `🏗 ${p.name} 回到自己的「${tile.name}」，现金 ¥${p.money} 不足以${act}（需 ¥${cost}），可先抵押地产筹钱`,
+        'warn'
+      );
+    } else if (reason === 'balance') {
+      const members = groupMembers(tile.group);
+      const min = Math.min(...members.map((i) => this.board[i].houses));
+      const first = members.find((i) => this.board[i].houses === min);
+      this.log(
+        `🏗 ${p.name} 想给「${tile.name}」${act}，但「${GROUPS[tile.group].label}」街区要均衡推进，得先给「${BOARD[first].name}」盖`,
+        'warn'
+      );
+    } else {
+      this.log(
+        used === 0
+          ? `🏗 ${p.name} 可以给「${tile.name}」${act}（¥${cost}），过路费 ${rentNow} → ${rentNext}`
+          : `🏗 还可以再盖：本次剩 ${left} 次机会，${act}（¥${cost}），过路费 ${rentNow} → ${rentNext}`,
+        'action'
+      );
+    }
+    this.armBuildTimeout();
+    this.ensureTurnTime(PANEL_GRACE_MS);   // 买地 / 加盖面板弹出时，至少再给这么多时间思考
+  }
+
+  /** 防止玩家一直不选导致整局卡住：超时自动跳过 */
+  armBuildTimeout() {
+    if (this.buildTimer) clearTimeout(this.buildTimer);
+    this.buildTimer = setTimeout(() => {
+      this.buildTimer = null;
+      if (this.phase !== 'playing') return;
+      if (!this.pending || this.pending.type !== 'build') return;
+      const p = this.getPlayer(this.pending.playerId);
+      this.pending = null;
+      this.log(`⏭ ${p ? p.name : '玩家'} 没有加盖，回合继续`, 'info');
+      this.sendState();
+      this.finishTurnIfReady(this.canRollAgain);
+    }, BUILD_OFFER_MS);
+  }
+
+  /**
+   * 加盖：只在「重复走到自己的地皮」触发的那次机会里有效，且一次落点只能盖一栋。
+   * 请求必须与服务端下发的 pending 完全对上（同一个玩家 + 同一块地），
+   * 所以点开地块详情随时加盖的口子已经关闭。
+   */
+  build(playerId, idx) {
+    this.releaseAuto(playerId);
+    const p = this.getPlayer(playerId);
+    if (!p || this.phase !== 'playing' || this.busy) return;
+    if (this.currentPlayer()?.id !== playerId) return this.io.to(this.id).emit('toast', '只能在自己回合建造');
+
+    const offer = this.pending;
+    if (!offer || offer.type !== 'build' || offer.playerId !== playerId || offer.tile !== idx) {
+      return this.io.to(this.id).emit('toast', '只有重复走到自己的地皮时才能加盖');
+    }
+    if (!this.canBuild(p, idx)) return this.io.to(this.id).emit('toast', '不满足建造条件（需要自己的地皮且现金充足）');
+
+    const used = (offer.used || 0) + 1;
+
+    const tile = BOARD[idx];
+    const cost = GROUPS[tile.group].houseCost;
+    p.money -= cost;
+    this.board[idx].houses++;
+    this.fx({ type: 'money', playerId: p.id, amount: -cost });
+    const level = this.board[idx].houses;
+    // 文案红线：这里必须写清「本次只盖了 1 栋」+「这块地现在一共几栋」。
+    // level 是盖完之后的总级数，若直接写成「建造了 N 栋房子（-¥cost）」，
+    // 会被读成「一次建了 N 栋却只收了一栋的钱」——玩家会以为扣款出了 bug。
+    // 集齐整组时所有档位翻倍：战报与气泡里的「过路费升至」必须与实际收租同口径
+    const full = ownsFullGroup(this, p.id, tile.group);
+    const rentBefore = rentOf(tile, level - 1, full);
+    const rentAfter = rentOf(tile, level, full);
+    const bonusTag = full ? '（已集齐整组 ×2）' : '';
+    const nowLabel = level === 5 ? '旅馆' : `${level} 栋房`;
+    this.log(
+      level === 5
+        ? `🏗 ${p.name} 在「${tile.name}」把第 4 栋房升级为旅馆（-¥${cost}），过路费升至 ¥${rentAfter}${bonusTag}`
+        : `🏗 ${p.name} 在「${tile.name}」加盖 1 栋房子（-¥${cost}），这块地现有 ${nowLabel}，过路费升至 ¥${rentAfter}${bonusTag}`,
+      'good'
+    );
+    this.notifyDeed('build', p, idx, {
+      amount: cost,
+      levelFrom: level - 1,
+      levelTo: level,
+      rentFrom: rentBefore,
+      rentTo: rentAfter,
+      hotel: level === 5,
+    });
+    if (level === 5) this.log(`🏨 「${tile.name}」升级为旅馆！过路费 ¥${rentAfter}${bonusTag}`, 'good');
+
+    // 一次落点最多连盖 BUILD_PER_LANDING 栋：还有次数就继续给机会。
+    // 钱不够也把面板留着（reason='money'）：玩家能看见「还差多少」和一个抵押筹钱的入口，
+    // 而不是盖完一栋就莫名其妙地结束 —— 以前这里用 canBuild 直接卡掉，最像 bug 的就是这一处。
+    if (used < BUILD_PER_LANDING) {
+      const why = this.buildBlockReason(p, idx);
+      if (why !== 'max') {
+        this.offerBuild(p, idx, used, why);
+        this.sendState();
+        return;
+      }
+    }
+
+    this.pending = null;
+    if (this.buildTimer) { clearTimeout(this.buildTimer); this.buildTimer = null; }
+    this.sendState();
+    this.finishTurnIfReady(this.canRollAgain);
+  }
+
+  /** 放弃加盖，回到正常回合流程 */
+  passBuild(playerId) {
+    this.releaseAuto(playerId);
+    const p = this.getPlayer(playerId);
+    if (!p || !this.pending || this.pending.type !== 'build' || this.pending.playerId !== playerId) return;
+    if (this.buildTimer) { clearTimeout(this.buildTimer); this.buildTimer = null; }
+    const tile = BOARD[this.pending.tile];
+    this.pending = null;
+    this.log(`${p.name} 没有加盖「${tile.name}」`, 'info');
+    if (p.isBot && Math.random() < 0.12) {
+      this.botTalk(p, ['先不盖了', '留着现金稳一点', '再逛逛看'][Math.floor(Math.random() * 3)]);
+    }
+    this.sendState();
+    this.finishTurnIfReady(this.canRollAgain);
+  }
+
+  sellHouse(playerId, idx) {
+    this.releaseAuto(playerId);
+    const p = this.getPlayer(playerId);
+    if (!p || this.phase !== 'playing') return;
+    if (this.currentPlayer()?.id !== playerId) return this.io.to(this.id).emit('toast', '只能在自己回合操作');
+    const cell = this.board[idx];
+    const tile = BOARD[idx];
+    if (!tile.group || cell.owner !== p.id || cell.houses <= 0) return;
+
+    const members = groupMembers(tile.group);
+    const counts = members.map((i) => this.board[i].houses);
+    const max = Math.max(...counts);
+    if (cell.houses < max) return this.io.to(this.id).emit('toast', '必须均衡拆除建筑');
+
+    const refund = Math.floor(GROUPS[tile.group].houseCost / 2);
+    const before = cell.houses;
+    cell.houses--;
+    p.money += refund;
+    this.fx({ type: 'money', playerId: p.id, amount: refund });
+    this.log(`🔨 ${p.name} 拆除「${tile.name}」一级建筑，回收 ¥${refund}`, 'info');
+    this.notifyDeed('demolish', p, idx, { amount: refund, levelFrom: before, levelTo: before - 1 });
+    this.sendState();
+  }
+
+  mortgage(playerId, idx) {
+    this.releaseAuto(playerId);
+    const p = this.getPlayer(playerId);
+    if (!p || this.phase !== 'playing') return;
+    if (this.currentPlayer()?.id !== playerId) return this.io.to(this.id).emit('toast', '只能在自己回合操作');
+    const cell = this.board[idx];
+    const tile = BOARD[idx];
+    if (cell.owner !== p.id || cell.mortgaged) return;
+    if (cell.houses > 0) return this.io.to(this.id).emit('toast', '请先拆除该地块上的建筑');
+    if (tile.group && groupMembers(tile.group).some((i) => this.board[i].houses > 0)) {
+      return this.io.to(this.id).emit('toast', '同街区还有建筑，无法抵押');
+    }
+    const value = mortgagePrice(tile.price);
+    if (this.clearListing(idx)) this.log(`↩️ 「${tile.name}」已抵押，挂牌自动撤下`, 'info');
+    cell.mortgaged = true;
+    p.money += value;
+    this.fx({ type: 'money', playerId: p.id, amount: value });
+    this.log(`🏦 ${p.name} 抵押「${tile.name}」获得 ¥${value}`, 'info');
+    this.notifyDeed('mortgage', p, idx, { amount: value });
+    this.sendState();
+  }
+
+  unmortgage(playerId, idx) {
+    this.releaseAuto(playerId);
+    const p = this.getPlayer(playerId);
+    if (!p || this.phase !== 'playing') return;
+    if (this.currentPlayer()?.id !== playerId) return this.io.to(this.id).emit('toast', '只能在自己回合操作');
+    const cell = this.board[idx];
+    const tile = BOARD[idx];
+    if (cell.owner !== p.id || !cell.mortgaged) return;
+    const cost = redeemPrice(tile.price);
+    if (p.money < cost) return this.io.to(this.id).emit('toast', `现金不足（需要 ¥${cost}）`);
+    cell.mortgaged = false;
+    p.money -= cost;
+    this.fx({ type: 'money', playerId: p.id, amount: -cost });
+    this.log(`🏦 ${p.name} 赎回「${tile.name}」，支付 ¥${cost}`, 'info');
+    this.notifyDeed('redeem', p, idx, { amount: cost });
+    this.sendState();
+  }
+
+  /* ---------------- 🏦 银行贷款 ---------------- */
+
+  /**
+   * 贷款。随时可办（含别人回合 —— 挂牌买地、临门一脚差钱都用得上），
+   * 只有「正在结算动画」和「上一笔没还清」时拒绝。
+   * 刻意**不调用 releaseAuto**：借钱 / 还钱不涉及回合内决策，不该把托管打断。
+   */
+  borrowLoan(playerId, amount) {
+    const p = this.getPlayer(playerId);
+    if (!p || this.phase !== 'playing' || p.bankrupt || p.left) return;
+    if (this.busy) return this.io.to(this.id).emit('toast', '正在结算，稍等一下');
+    if (p.loan) {
+      return this.io.to(this.id).emit('toast', `先还清上一笔贷款（¥${p.loan.amount}）才能再借`);
+    }
+    const limit = this.borrowLimit(p);
+    if (limit < BANK_MIN) {
+      return this.io.to(this.id).emit('toast', `总资产不足（最多只能借 ¥${limit}）`);
+    }
+    const want = Math.floor(Number(amount));
+    if (!Number.isFinite(want) || want <= 0) return this.io.to(this.id).emit('toast', '请输入借款金额');
+    if (want < BANK_MIN) return this.io.to(this.id).emit('toast', `单笔贷款最低 ¥${BANK_MIN}`);
+    if (want > limit) {
+      return this.io.to(this.id).emit('toast', `最多只能借 ¥${limit}（总资产的 ${Math.round(BANK_LIMIT_RATIO * 100)}%）`);
+    }
+
+    p.loan = { principal: want, amount: want, terms: 0 };
+    p.money += want;
+    this.fx({ type: 'money', playerId: p.id, amount: want });
+    this.log(
+      `🏦 ${p.name} 向银行贷款 ¥${want}　每回合末计息 ${Math.round((BANK_RATE - 1) * 100)}%，` +
+      `${BANK_TERMS} 回合后需还 ¥${Math.ceil(want * Math.pow(BANK_RATE, BANK_TERMS))}`,
+      'warn'
+    );
+    this.notifyDeed('loan', p, null, {
+      amount: want,
+      terms: BANK_TERMS,
+      due: Math.ceil(want * Math.pow(BANK_RATE, BANK_TERMS))
+    });
+    this.sendState();
+  }
+
+  /** 主动还清（一次性）。还清后额度恢复，可以再借。 */
+  repayLoan(playerId) {
+    const p = this.getPlayer(playerId);
+    if (!p || this.phase !== 'playing' || p.bankrupt || p.left) return;
+    if (this.busy) return this.io.to(this.id).emit('toast', '正在结算，稍等一下');
+    if (!p.loan) return this.io.to(this.id).emit('toast', '你目前没有未结清的贷款');
+    const amount = p.loan.amount;
+    if (p.money < amount) {
+      return this.io.to(this.id).emit('toast', `现金不足，还差 ¥${amount - p.money}（可先抵押 / 拆房筹钱）`);
+    }
+    this.payOff(p, amount);
+    this.sendState();
+  }
+
+  /** 扣款 + 清账 + 播报（主动还款与到期强制结清共用） */
+  payOff(p, amount) {
+    p.money -= amount;
+    this.fx({ type: 'money', playerId: p.id, amount: -amount });
+    p.loan = null;
+    this.log(`✅ ${p.name} 还清银行贷款 ¥${amount}`, 'good');
+    this.notifyDeed('loanRepaid', p, null, { amount });
+  }
+
+  /**
+   * 回合结束时的计息：欠款 ×BANK_RATE。
+   * @returns {boolean} 是否已满 BANK_TERMS 次（true = 到期，需强制结清）
+   */
+  accrueLoanInterest(p) {
+    const l = p.loan;
+    const before = l.amount;
+    l.terms += 1;
+    l.amount = Math.ceil(l.amount * BANK_RATE);
+    const due = l.terms >= BANK_TERMS;
+    this.log(
+      `🏦 ${p.name} 的贷款计息 +¥${l.amount - before}（第 ${l.terms}/${BANK_TERMS} 次，现欠 ¥${l.amount}）`,
+      'warn'
+    );
+    if (!due) this.notifyDeed('loanInterest', p, null, {
+      amount: l.amount - before, owe: l.amount, terms: l.terms, termsMax: BANK_TERMS
+    });
+    return due;
+  }
+
+  /** 到期强制结清：现金够就扣，不够就地抵押 / 拆房，仍不够 → 破产（地产收归银行） */
+  async forceRepayLoan(p) {
+    const amount = p.loan.amount;
+    this.log(`⏰ ${p.name} 的贷款到期，需偿还 ¥${amount}`, 'warn');
+    this.fx({ type: 'toast', text: `🏦 贷款到期，需偿还 ¥${amount}`, kind: 'warn' });
+    if (p.money < amount) {
+      this.log(`⚠️ ${p.name} 现金不足，系统代为变卖资产还贷……`, 'warn');
+      this.clearListingsOf(p.id);
+      await this.raiseCash(p, amount);
+    }
+    if (p.money >= amount) {
+      this.payOff(p, amount);
+      return;
+    }
+    const short = amount - p.money;
+    p.loan = null;                       // 债务随破产一起清算，避免留下负资产
+    this.log(`💀 ${p.name} 无力偿还贷款，还差 ¥${short}，宣告破产`, 'bad');
+    this.bankrupt(p, 'bank');
+  }
+
+  /* ---------------- 挂牌交易 ---------------- */
+
+  /** 某块地上的挂牌（没有则 null） */
+  getListing(idx) {
+    return this.listings.find((l) => l.tile === idx) || null;
+  }
+
+  clearListing(idx) {
+    const before = this.listings.length;
+    this.listings = this.listings.filter((l) => l.tile !== idx);
+    return this.listings.length !== before;
+  }
+
+  /** 玩家破产 / 退场时，他挂的单子要跟着下架 */
+  clearListingsOf(playerId) {
+    this.listings = this.listings.filter((l) => l.sellerId !== playerId);
+  }
+
+  /**
+   * 挂牌出售：只有「轮到自己回合 + 自己的地 + 没盖房 + 没抵押」才能挂，标价由卖家自定义。
+   * 成交则不限回合 —— 挂单是公开信息，别人随时可以按标价买走。
+   */
+  list(playerId, idx, price) {
+    this.releaseAuto(playerId);
+    const p = this.getPlayer(playerId);
+    if (!p || this.phase !== 'playing') return;
+    if (this.currentPlayer()?.id !== playerId) {
+      return this.io.to(this.id).emit('toast', '只能在自己回合挂牌出售');
+    }
+    const tile = BOARD[idx];
+    const cell = this.board[idx];
+    if (!tile || !cell) return;
+    if (cell.owner !== playerId) return this.io.to(this.id).emit('toast', '只能出售自己的地产');
+    if (cell.mortgaged) return this.io.to(this.id).emit('toast', '抵押中的地产要先赎回才能出售');
+    if (tile.type === 'property' && cell.houses > 0) {
+      return this.io.to(this.id).emit('toast', '要先把这块地上的建筑拆完才能出售');
+    }
+    const val = Math.round(Number(price));
+    if (!Number.isFinite(val) || val <= 0) return this.io.to(this.id).emit('toast', '标价要大于 0');
+    if (val > LISTING_MAX) return this.io.to(this.id).emit('toast', `标价最高 ¥${LISTING_MAX}`);
+
+    const again = !!this.getListing(idx);
+    this.clearListing(idx);                       // 同一块地重复挂牌 = 改价
+    this.listings.push({ tile: idx, sellerId: playerId, price: val, at: Date.now() });
+
+    const diff = val - tile.price;
+    const tag = diff > 0 ? `比原价高 ¥${diff}，人机不会接手`
+      : diff === 0 ? '与原价持平' : `比原价低 ¥${-diff}`;
+    this.log(
+      `🏷 ${p.name} ${again ? '改价' : '挂牌'}出售「${tile.name}」：¥${val}（原价 ¥${tile.price}，${tag}）`,
+      'action'
+    );
+    // 全房间公告：有人挂牌 / 改价了。卖家自己在前端跳过，不打扰自己正在做的操作。
+    this.io.to(this.id).emit('listing:new', {
+      tile: idx,
+      name: tile.name,
+      sellerId: playerId,
+      sellerName: p.name,
+      sellerEmoji: p.emoji,
+      price: val,
+      base: tile.price,
+      again,
+    });
+    this.sendState();
+    this.scheduleBotBuy(idx);
+  }
+
+  /** 撤下挂牌：卖家随时可撤（不用等自己回合，标错价能立刻救回来） */
+  cancelListing(playerId, idx) {
+    this.releaseAuto(playerId);
+    const l = this.getListing(idx);
+    if (!l || l.sellerId !== playerId) return;
+    const p = this.getPlayer(playerId);
+    this.clearListing(idx);
+    this.log(`↩️ ${p ? p.name : '卖家'} 撤下了「${BOARD[idx].name}」的挂牌`, 'info');
+    this.sendState();
+  }
+
+  /** 一口价成交：先到先得。买家不必轮到自己回合，但现金必须够。 */
+  buyListing(buyerId, idx) {
+    this.releaseAuto(buyerId);
+    const buyer = this.getPlayer(buyerId);
+    const l = this.getListing(idx);
+    if (!buyer || !l || this.phase !== 'playing' || buyer.bankrupt) return;
+    if (l.sellerId === buyerId) return this.io.to(this.id).emit('toast', '这是你自己挂的单');
+    if (buyer.money < l.price) {
+      return this.io.to(this.id).emit('toast', `现金不足，还差 ¥${l.price - buyer.money}`);
+    }
+
+    const seller = this.getPlayer(l.sellerId);
+    const tile = BOARD[idx];
+    // 卖家中途破产 / 地产已被转走 → 挂单作废
+    if (!seller || seller.bankrupt || this.board[idx].owner !== l.sellerId) {
+      this.clearListing(idx);
+      this.log(`⚠️ 「${tile.name}」的挂牌已失效（卖家已不持有）`, 'warn');
+      this.sendState();
+      return;
+    }
+
+    const price = l.price;
+    buyer.money -= price;
+    seller.money += price;
+    this.board[idx].owner = buyerId;
+    this.board[idx].houses = 0;                   // 挂牌时已保证这块地没有建筑
+    this.clearListing(idx);
+
+    this.fx({ type: 'money', playerId: buyer.id, amount: -price });
+    this.fx({ type: 'money', playerId: seller.id, amount: price });
+    this.fx({ type: 'bought', tile: idx, playerId: buyer.id });
+    this.log(`🤝 ${buyer.name} 花 ¥${price} 从 ${seller.name} 手上买下了「${tile.name}」`, 'good');
+    this.notifyDeed('trade', buyer, idx, { amount: price, sellerName: seller.name, sellerEmoji: seller.emoji });
+    if (tile.group && ownsFullGroup(this, buyer.id, tile.group)) {
+      this.log(`🎉 ${buyer.name} 集齐了「${GROUPS[tile.group].label}」整个街区！`, 'good');
+      this.notifyDeed('monopoly', buyer, idx, {
+        group: GROUPS[tile.group].label,
+        groupColor: GROUPS[tile.group].color,
+      });
+    }
+    if (buyer.isBot && Math.random() < 0.25) {
+      this.botTalk(buyer, ['这块地我拿下了', '成交！', '好地，收下了'][Math.floor(Math.random() * 3)]);
+    }
+    this.sendState();
+  }
+
+  /**
+   * 人机的收购逻辑：只按「原价」衡量 —— 标价不高于地皮原价、且现金买得起，才会出手；
+   * 标价高于原价一律不接，免得玩家挂个天价把人机当提款机。
+   */
+  scheduleBotBuy(idx) {
+    const l = this.getListing(idx);
+    if (!l) return;
+    const sellerId = l.sellerId;
+    const wait = 900 + Math.random() * 1300;      // 模拟「看到挂单、想一下」的延迟
+    setTimeout(() => {
+      if (this.phase !== 'playing') return;
+      const cur = this.getListing(idx);
+      if (!cur || cur.sellerId !== sellerId) return;      // 已被买走 / 撤回 / 改价
+      if (cur.price > BOARD[idx].price) return;           // 高于原价，人机不接
+      const buyers = this.players.filter(
+        (b) => b.isBot && !b.bankrupt && !b.left && b.id !== cur.sellerId && b.money >= cur.price
+      );
+      if (!buyers.length) return;
+      const pick = buyers[Math.floor(Math.random() * buyers.length)];
+      this.buyListing(pick.id, idx);
+    }, wait);
+  }
+
+  /* ---------------- 聊天 ---------------- */
+
+  chat(playerId, text) {
+    const p = this.getPlayer(playerId);
+    if (!p || !text) return;
+    const msg = { t: Date.now(), id: p.id, name: p.name, color: p.color, emoji: p.emoji, text: String(text).slice(0, 200) };
+    this.chats.push(msg);
+    if (this.chats.length > 200) this.chats.shift();
+    this.io.to(this.id).emit('chat', msg);
+  }
+}
+
+module.exports = {
+  Room, MAX_PLAYERS, AVATARS, COLORS, START_MONEY,
+  // 贷款参数（后续调数值只改这几个；测试也直接从这儿取，避免两边写死不一致）
+  BANK_MIN, BANK_RATE, BANK_TERMS, BANK_LIMIT_RATIO
+};

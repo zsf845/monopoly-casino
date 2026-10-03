@@ -1,0 +1,143 @@
+'use strict';
+
+/**
+ * 棋盘数据：40 格标准布局
+ * index 0 = 起点（右下角），逆时针（屏幕上）依次推进
+ */
+
+/**
+ * 街区标识色。
+ * 注意：绿色（房屋）与红色（旅馆）已被建筑标识占用，街区色带刻意避开红/绿两色，
+ * 所以「西南」用紫色、「湾区」用青蓝色，避免和房子/旅馆看混。
+ */
+const GROUPS = {
+  brown:     { key: 'brown',     label: '老城',  color: '#a16207', houseCost: 50 },
+  lightblue: { key: 'lightblue', label: '丝路',  color: '#38bdf8', houseCost: 50 },
+  pink:      { key: 'pink',      label: '东北',  color: '#e879f9', houseCost: 100 },
+  orange:    { key: 'orange',    label: '中原',  color: '#fb923c', houseCost: 100 },
+  red:       { key: 'red',       label: '西南',  color: '#8b5cf6', houseCost: 150 },
+  yellow:    { key: 'yellow',    label: '江城',  color: '#facc15', houseCost: 150 },
+  green:     { key: 'green',     label: '湾区',  color: '#06b6d4', houseCost: 200 },
+  darkblue:  { key: 'darkblue',  label: '一线',  color: '#3b82f6', houseCost: 200 }
+};
+
+/**
+ * rent: [无房, 1栋, 2栋, 3栋, 4栋, 旅馆]
+ */
+const BOARD = [
+  { i: 0,  type: 'go',       name: '起点',        short: '起点',   desc: '经过或正好停在起点，都可以领取 ¥200' },
+  { i: 1,  type: 'property', name: '桂林',        short: '桂林',   group: 'brown',     price: 60,  rent: [2, 10, 30, 90, 160, 250] },
+  { i: 2,  type: 'chest',    name: '命运',        short: '命运' },
+  { i: 3,  type: 'property', name: '丽江',        short: '丽江',   group: 'brown',     price: 60,  rent: [4, 20, 60, 180, 320, 450] },
+  { i: 4,  type: 'tax',      name: '所得税',      short: '所得税', amount: 200 },
+  { i: 5,  type: 'railroad', name: '京广铁路',    short: '京广铁路', price: 200 },
+  { i: 6,  type: 'property', name: '兰州',        short: '兰州',   group: 'lightblue', price: 100, rent: [6, 30, 90, 270, 400, 550] },
+  { i: 7,  type: 'chance',   name: '机会',        short: '机会' },
+  { i: 8,  type: 'property', name: '银川',        short: '银川',   group: 'lightblue', price: 100, rent: [6, 30, 90, 270, 400, 550] },
+  { i: 9,  type: 'property', name: '西宁',        short: '西宁',   group: 'lightblue', price: 120, rent: [8, 40, 100, 300, 450, 600] },
+  { i: 10, type: 'jail',     name: '监狱',        short: '监狱',   desc: '只是路过' },
+  { i: 11, type: 'property', name: '哈尔滨',      short: '哈尔滨', group: 'pink',      price: 140, rent: [10, 50, 150, 450, 625, 750] },
+  { i: 12, type: 'utility',  name: '国家电网',    short: '国家电网', price: 150 },
+  { i: 13, type: 'property', name: '长春',        short: '长春',   group: 'pink',      price: 140, rent: [10, 50, 150, 450, 625, 750] },
+  { i: 14, type: 'property', name: '沈阳',        short: '沈阳',   group: 'pink',      price: 160, rent: [12, 60, 180, 500, 700, 900] },
+  { i: 15, type: 'railroad', name: '京沪铁路',    short: '京沪铁路', price: 200 },
+  { i: 16, type: 'property', name: '成都',        short: '成都',   group: 'red',       price: 220, rent: [18, 90, 250, 700, 875, 1050] },
+  { i: 17, type: 'chest',    name: '命运',        short: '命运' },
+  { i: 18, type: 'property', name: '重庆',        short: '重庆',   group: 'red',       price: 220, rent: [18, 90, 250, 700, 875, 1050] },
+  { i: 19, type: 'property', name: '昆明',        short: '昆明',   group: 'red',       price: 240, rent: [20, 100, 300, 750, 925, 1100] },
+  { i: 20, type: 'parking',  name: '免费停车',    short: '免费停车', desc: '拿走奖池里的钱' },
+  { i: 21, type: 'property', name: '郑州',        short: '郑州',   group: 'orange',    price: 180, rent: [14, 70, 200, 550, 750, 950] },
+  { i: 22, type: 'chance',   name: '机会',        short: '机会' },
+  { i: 23, type: 'property', name: '济南',        short: '济南',   group: 'orange',    price: 180, rent: [14, 70, 200, 550, 750, 950] },
+  { i: 24, type: 'property', name: '青岛',        short: '青岛',   group: 'orange',    price: 200, rent: [16, 80, 220, 600, 800, 1000] },
+  { i: 25, type: 'railroad', name: '陇海铁路',    short: '陇海铁路', price: 200 },
+  { i: 26, type: 'property', name: '武汉',        short: '武汉',   group: 'yellow',    price: 260, rent: [22, 110, 330, 800, 975, 1150] },
+  { i: 27, type: 'property', name: '南京',        short: '南京',   group: 'yellow',    price: 260, rent: [22, 110, 330, 800, 975, 1150] },
+  { i: 28, type: 'utility',  name: '自来水公司',  short: '自来水', group: null, price: 150 },
+  { i: 29, type: 'property', name: '苏州',        short: '苏州',   group: 'yellow',    price: 280, rent: [24, 120, 360, 850, 1025, 1200] },
+  { i: 30, type: 'gotojail', name: '进入监狱',    short: '入狱' },
+  { i: 31, type: 'property', name: '广州',        short: '广州',   group: 'green',     price: 300, rent: [26, 130, 390, 900, 1100, 1275] },
+  { i: 32, type: 'property', name: '深圳',        short: '深圳',   group: 'green',     price: 300, rent: [26, 130, 390, 900, 1100, 1275] },
+  { i: 33, type: 'chest',    name: '命运',        short: '命运' },
+  { i: 34, type: 'property', name: '东莞',        short: '东莞',   group: 'green',     price: 320, rent: [28, 150, 450, 1000, 1200, 1400] },
+  { i: 35, type: 'railroad', name: '哈大铁路',    short: '哈大铁路', price: 200 },
+  { i: 36, type: 'chance',   name: '机会',        short: '机会' },
+  { i: 37, type: 'property', name: '北京',        short: '北京',   group: 'darkblue',  price: 350, rent: [35, 175, 500, 1100, 1300, 1500] },
+  { i: 38, type: 'tax',      name: '奢侈税',      short: '奢侈税', amount: 100 },
+  { i: 39, type: 'property', name: '上海',        short: '上海',   group: 'darkblue',  price: 400, rent: [50, 200, 600, 1400, 1700, 2000] }
+];
+
+const RAILROAD_RENT = [0, 25, 50, 100, 200];
+const UTILITY_MULT = [0, 4, 10];
+
+// 棋子从 index 0 开始的屏幕方向：0 号在右下角，顺时针视觉推进
+for (const t of BOARD) {
+  if (t.group) t.color = GROUPS[t.group].color;
+  if (t.type === 'railroad' || t.type === 'utility') t.color = '#64748b';
+}
+
+/**
+ * 集齐街区加成倍数：同一街区的全部地块都在一人手里时，
+ * **所有档位**（空地 / 1~4 栋房 / 旅馆）的过路费一律翻倍。
+ * 早期版本只翻「空地」那一档，盖起房子后加成凭空消失，玩家会觉得集齐街区没用。
+ */
+const GROUP_BONUS = 2;
+
+/**
+ * 单格过路费（含集齐整组翻倍）。
+ * 引擎结算、战报文案、前端弹窗全部走这里，避免「显示一个数、实际扣另一个数」。
+ * @param {object} tile   棋盘格子（需要 rent 表）
+ * @param {number} houses 建筑等级 0~5
+ * @param {boolean} full  持有人是否集齐整组
+ */
+function rentOf(tile, houses, full) {
+  if (!tile || !tile.rent) return 0;
+  const lv = Math.max(0, Math.min(houses || 0, tile.rent.length - 1));
+  const base = tile.rent[lv] || 0;
+  return full ? base * GROUP_BONUS : base;
+}
+
+/**
+ * 计算某格子的实际租金
+ * @param {number} tileIndex
+ * @param {object} room 房间状态（需要 board / players）
+ * @param {number[]} dice 骰子点数（用于公共事业）
+ */
+function calcRent(tileIndex, room, dice) {
+  const tile = BOARD[tileIndex];
+  const cell = room.board[tileIndex];
+  const owner = room.players.find((p) => p.id === cell.owner);
+
+  if (tile.type === 'property') {
+    return rentOf(tile, cell.houses, ownsFullGroup(room, cell.owner, tile.group));
+  }
+
+  if (tile.type === 'railroad') {
+    const count = room.board.filter((c, i) => BOARD[i].type === 'railroad' && c.owner === cell.owner).length;
+    return RAILROAD_RENT[count] || 0;
+  }
+
+  if (tile.type === 'utility') {
+    const count = room.board.filter((c, i) => BOARD[i].type === 'utility' && c.owner === cell.owner).length;
+    const mult = UTILITY_MULT[count] || 0;
+    const sum = (dice && dice[0] + dice[1]) || 7;
+    return mult * sum;
+  }
+
+  return 0;
+}
+
+function ownsFullGroup(room, playerId, group) {
+  if (!playerId || !group) return false;
+  const members = BOARD.filter((t) => t.group === group);
+  return members.every((t) => room.board[t.i].owner === playerId);
+}
+
+function groupMembers(group) {
+  return BOARD.filter((t) => t.group === group).map((t) => t.i);
+}
+
+module.exports = {
+  BOARD, GROUPS, RAILROAD_RENT, UTILITY_MULT, GROUP_BONUS,
+  calcRent, rentOf, ownsFullGroup, groupMembers,
+};
