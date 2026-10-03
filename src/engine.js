@@ -30,11 +30,19 @@ const DIFFICULTIES = ['casual', 'standard'];
 const DEFAULT_DIFFICULTY = 'standard';
 
 /**
- * 休闲档参数：少买、留足现金、有钱也不加盖，并且**关掉「抢关键地块」的策略规则**
- * （见 wantsBuy 里的 t.strategic 分支）。
+ * 休闲档参数：**买地、盖房的欲望都偏低，但不是「完全不买、一动不动」**。
+ * 现金充足时的落点成交率约 35% / 50% / 65%（标准档 balanced 是 60% / 75% / 90%），
+ * 盖房还额外掷一次 buildChance 的决心 —— 过了钱的门槛也只有 45% 会真的盖。
+ * 并且**关掉「抢关键地块」的策略规则**（见 wantsBuy 里的 t.strategic 分支）。
  * 定位是「不抢戏的陪玩」：真人能顺利凑齐街区、也不会被高额租金打死。
  */
-const CASUAL_TRAIT = { appetite: 0.1, reserve: 1.5, buildReserve: 500, strategic: false };
+const CASUAL_TRAIT = {
+  appetite: -0.25,     // 购买意愿修正：越大越爱买（balanced 是 0.0，aggressive 是 +0.18）
+  reserve: 1.4,        // 买地后要留下的现金底线系数
+  buildReserve: 320,   // 加盖后要留下的现金（标准档 balanced 是 200）
+  buildChance: 0.45,   // 过了钱的门槛也不一定盖 —— 再掷一次「这块地值不值得盖」
+  strategic: false
+};
 
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -48,6 +56,20 @@ const mortgagePrice = (price) => Math.floor(price / 2);
  * 注意必须用整数运算 —— `Math.ceil(price * 0.55)` 在 price=100 时会因浮点误差得 56（应为 55）。
  */
 const redeemPrice = (price) => Math.ceil((price * 11) / 20);
+
+/**
+ * 筹钱面板的抬头（前端优先用它，没有再按 ows[0] 拼「欠 X」）：
+ * - 贷款到期 → 「需偿还 🏦 银行贷款」；
+ * - 一张卡同时欠多人（董事长卡）→ 「需向 N 位玩家支付」；
+ * - 普通单一债主 → null，交回前端处理。
+ */
+function debtTitle(d) {
+  if (!d || !Array.isArray(d.ows) || !d.ows.length) return null;
+  if (d.loanDue) return '需偿还 🏦 银行贷款';
+  if (d.ows.length === 1) return null;
+  const n = d.ows.filter((o) => o.toKind === 'player').length;
+  return n === d.ows.length ? `需向 ${n} 位玩家支付` : `需向 ${d.ows.length} 个对象支付`;
+}
 
 /**
  * 🏦 银行贷款（「常驻银行按钮」背后的一套规则）
@@ -729,11 +751,18 @@ class Room {
     return Math.random() < appetite;
   }
 
-  /** 机器人要不要在落点的这块地上加盖一栋：留足现金底线 */
+  /**
+   * 机器人要不要在落点的这块地上加盖一栋：留足现金底线。
+   * 休闲档额外带 buildChance（0~1，缺省 = 1）—— 钱够了也要再掷一次决心，
+   * 这样它「盖房欲望偏低」而不是「有钱就一定要盖」。
+   */
   botShouldBuild(p, idx) {
     if (!this.canBuild(p, idx)) return false;
+    const t = this.botTrait(p);
     const cost = GROUPS[BOARD[idx].group].houseCost;
-    return p.money - cost >= this.botTrait(p).buildReserve;
+    if (p.money - cost < t.buildReserve) return false;
+    if (t.buildChance != null && Math.random() >= t.buildChance) return false;
+    return true;
   }
 
   /** 机器人有点闲钱时会赎回抵押的地产 */
@@ -792,19 +821,72 @@ class Room {
     this.startTurn();
   }
 
-  /** 贷款到期：强制结清（可能把人逼到破产），结完再推进回合 */
+  /**
+   * 贷款到期：现金够就直接扣掉，不够时 ——
+   * - **真人手动玩家**：挂成「贷款到期」催缴单，交给他自己抵押 / 拆房 / 挂牌筹钱
+   *   （和租金 / 税付不起时完全一致，系统一根手指都不碰他的地）；
+   * - 人机 / 托管中 / 掉线玩家：沿用自动变卖兜底。
+   * 结清（或破产）之后才把回合推进下去。
+   */
   async settleLoanDue(p) {
     this.settlingLoan = true;
     this.busy = true;
     this.sendState();
+    // 真人手动且现金不足 → 这笔账交给他自己处理，不做自动变卖
+    const deferToPlayer = this.isManual(p) && p.money < p.loan.amount;
     try {
-      await this.forceRepayLoan(p);
+      if (!deferToPlayer) await this.forceRepayLoan(p);
     } finally {
       this.busy = false;
       this.settlingLoan = false;
     }
+    if (deferToPlayer) {
+      // 注意必须在 busy 复位**之后**再挂单：否则前端会一直停在「结算中…」，
+      // 筹钱面板根本渲染不出来（busy 的判定排在面板前面）。
+      this.openLoanDebt(p);
+      return;
+    }
     this.sendState();
     this.advanceTurn();
+  }
+
+  /**
+   * 贷款到期但现金不足（真人手动专用）→ 挂成一笔待办。
+   * 注意 `endTurn()` 进来时 `turnDeadline` 已经被清空（回合是靠它自然结束的），
+   * 所以这里必须**手动重新挂上倒计时**，否则 `ensureTurnTime()` 会直接跳过 ——
+   * 那样这笔债就永远没有超时兜底，挂机的玩家能把整局卡死。
+   */
+  openLoanDebt(p) {
+    const amount = p.loan.amount;
+    this.pending = {
+      type: 'debt',
+      playerId: p.id,
+      title: '需偿还 🏦 银行贷款',
+      ows: [{ toKind: 'bank', toId: null, toName: '银行（贷款到期）', toEmoji: '🏦', amount }],
+      owe: amount,
+      notices: [],
+      loanDue: true,
+    };
+    this.turnStart = Date.now();
+    this.turnMs = PANEL_GRACE_MS;
+    this.turnDeadline = Date.now() + PANEL_GRACE_MS;
+    this.armTurnTimeout();
+    this.log(`⏰ ${p.name} 的贷款到期，需偿还 ¥${amount} —— 请自行抵押 / 拆房 / 挂牌筹钱`, 'warn');
+    this.fx({ type: 'toast', text: `🏦 贷款到期，需偿还 ¥${amount}`, kind: 'warn' });
+    this.notifyDeed('loanDue', p, null, { amount });
+    this.sendState();
+  }
+
+  /**
+   * 一笔「挂起的欠款」处理完毕后的收尾：
+   * - 平常的欠款（租金 / 税 / 卡）→ 回到本回合继续；
+   * - 贷款到期的催缴单，或玩家在这一笔里直接破产 → 把回合推进下去。
+   */
+  afterDebt(d) {
+    if (!d) { this.scheduleAutoPlay(); return; }
+    const p = this.getPlayer(d.playerId);
+    if (d.loanDue || (p && p.bankrupt)) this.advanceTurn();
+    else this.scheduleAutoPlay();
   }
 
   /** 超时兜底的临时托管只作用于「这一个回合」，交回合时把它摘掉 */
@@ -1212,16 +1294,21 @@ class Room {
         break;
       }
       case 'payEach': {
-        let total = 0;
-        for (const other of this.alivePlayers()) {
-          if (other.id === p.id) continue;
-          const pay = Math.min(card.amount, Math.max(0, p.money));
-          if (pay <= 0) break;
-          await this.payTo(p, other, pay);
-          if (this.pending && this.pending.type === 'debt') break;   // 付不起 → 剩下的等他筹到钱再说
-          total += pay;
+        // 一次性欠「每位玩家 ¥X」：真人手动玩家由 payTo 逐笔累加成**同一笔**待办，
+        // 自己筹够再一起付清 —— 不再「只扣得起的那部分」（那样现金 0 就能白嫖整张卡）。
+        const others = this.alivePlayers().filter((o) => o.id !== p.id);
+        if (!others.length) break;
+        const total = others.length * card.amount;
+        this.log(`💸 ${p.name} 需向 ${others.length} 位玩家各支付 ¥${card.amount}（共 ¥${total}）`, 'warn');
+        for (const other of others) {
+          if (p.bankrupt) break;
+          await this.payTo(p, other, card.amount, { quiet: true });
         }
-        if (total > 0) this.log(`💸 ${p.name} 共支付 ¥${total}`, 'warn');
+        // 逐笔挂账时压掉了气泡，这里按合并后的总额补一条
+        if (this.pending && this.pending.type === 'debt' && this.pending.playerId === p.id) {
+          this.log(`💸 ${p.name} 现金不足，共欠 ¥${this.pending.owe}，需要筹钱`, 'warn');
+          this.fx({ type: 'toast', text: `现金不足，需要筹钱 ¥${this.pending.owe}`, kind: 'warn' });
+        }
         break;
       }
       case 'collectEach': {
@@ -1258,6 +1345,7 @@ class Room {
    * to: 玩家对象 | 'bank' | 'pot'
    * opts.force  —— 强制走「立刻扣款 + 不够就地变卖」（人机、托管、超时兜底用）
    * opts.notice —— 付清后要补发的操作气泡（付不起时先挂着，等筹到钱再播）
+   * opts.quiet  —— 挂待办时不写战报 / 不弹气泡（「董事长卡」那种一张卡欠多人的合并场景用）
    */
   async payTo(from, to, amount, opts = {}) {
     if (amount <= 0 || !from) return;
@@ -1284,7 +1372,7 @@ class Room {
     }
 
     // 钱不够 → 一分不扣、一寸地不动，挂成一笔「筹钱待办」等他本人处置
-    this.openDebt(from, to, amount, opts.notice);
+    this.openDebt(from, to, amount, opts.notice, opts.quiet);
   }
 
   /** 收款方入账：'pot' 进奖池、'bank' 回银行、玩家进对方钱包 */
@@ -1302,8 +1390,9 @@ class Room {
   /**
    * 付不起 → 挂成一笔待办：**一根手指都不碰他的地产**，弹面板等他自己抵押 / 拆房 / 卖地筹钱。
    * 同一回合的多笔欠款合并成一笔，付清时一起结算。
+   * @param {boolean} quiet 不写战报 / 不弹气泡（同一次「欠多人」的后续几笔用它，由调用方补一条总额）
    */
-  openDebt(p, to, amount, notice = null) {
+  openDebt(p, to, amount, notice = null, quiet = false) {
     if (!p || p.bankrupt || amount <= 0) return;
     const toKind = to === 'pot' ? 'pot' : (to === 'bank' || !to) ? 'bank' : 'player';
     const entry = {
@@ -1320,13 +1409,16 @@ class Room {
     }
     if (notice) this.pending.notices.push(notice);
     this.pending.owe = this.pending.ows.reduce((s, o) => s + o.amount, 0);
+    this.pending.title = debtTitle(this.pending);
     this.ensureTurnTime(PANEL_GRACE_MS);          // 给足凑钱时间，别面板刚弹出来就超时
-    this.log(`💸 ${p.name} 现金不足，需要筹钱 ¥${this.pending.owe}（${entry.toName}）`, 'warn');
-    this.fx({ type: 'toast', text: `现金不足，需要筹钱 ¥${this.pending.owe}`, kind: 'warn' });
+    if (!quiet) {
+      this.log(`💸 ${p.name} 现金不足，需要筹钱 ¥${this.pending.owe}（${entry.toName}）`, 'warn');
+      this.fx({ type: 'toast', text: `现金不足，需要筹钱 ¥${this.pending.owe}`, kind: 'warn' });
+    }
     this.sendState();
   }
 
-  /** 玩家点「付清」：钱够了才结账，然后本回合继续 */
+  /** 玩家点「付清」：钱够了才结账，然后本回合继续（贷款到期的催缴单则是换人） */
   settleDebt(playerId) {
     this.releaseAuto(playerId);
     const p = this.getPlayer(playerId);
@@ -1334,9 +1426,12 @@ class Room {
     if (!p || !d || d.type !== 'debt' || d.playerId !== playerId) return;
     if (p.money < d.owe) return this.io.to(this.id).emit('toast', `现金还差 ¥${d.owe - p.money}`);
     this.payDebt(p);
-    this.log(`✅ ${p.name} 凑齐并付清了 ¥${d.owe}`, 'good');
+    this.log(
+      d.loanDue ? `✅ ${p.name} 凑齐 ¥${d.owe}，还清了银行贷款` : `✅ ${p.name} 凑齐并付清了 ¥${d.owe}`,
+      'good'
+    );
     this.sendState();
-    this.scheduleAutoPlay();
+    this.afterDebt(d);
   }
 
   /** 把挂起的欠款真正结掉（扣款 + 入账 + 补发该有的气泡） */
@@ -1347,6 +1442,11 @@ class Room {
     this.fx({ type: 'money', playerId: p.id, amount: -d.owe });
     for (const o of d.ows) {
       this.credit(o.toKind === 'player' ? this.getPlayer(o.toId) : o.toKind, o.amount);
+    }
+    // 挂的是「贷款到期」催缴单 → 顺手把贷款清掉（钱已经在上面按 owe 扣过）
+    if (d.loanDue && p.loan) {
+      p.loan = null;
+      this.notifyDeed('loanRepaid', p, null, { amount: d.owe });
     }
     (d.notices || []).forEach((n) => this.notifyDeed(n.kind, p, n.tile == null ? null : n.tile, n.extra || {}));
     return true;
@@ -1363,9 +1463,13 @@ class Room {
     this.log(`💀 ${p.name} 无力偿还 ¥${d.owe}，宣告破产`, 'bad');
     this.bankrupt(p, creditor);
     this.sendState();
+    this.afterDebt(d);
   }
 
-  /** 一键凑钱：按「先抵押空置地产、再拆房」凑到够付就停手，绝不多动一处资产 */
+  /**
+   * 一键凑钱：按「先抵押空置地产、再拆房」凑到够付就停手，绝不多动一处资产。
+   * 凑不够就继续挂着等他本人拿主意（不会自动把他送走）。
+   */
   async quickRaise(playerId) {
     this.releaseAuto(playerId);
     const p = this.getPlayer(playerId);
@@ -1374,12 +1478,16 @@ class Room {
     await this.raiseCash(p, d.owe);
     if (p.money >= d.owe) {
       this.payDebt(p);
-      this.log(`⚡ ${p.name} 一键凑钱，付清了 ¥${d.owe}`, 'good');
-    } else {
-      this.io.to(this.id).emit('toast', `能动的地产都动了，还差 ¥${d.owe - p.money}`);
+      this.log(
+        d.loanDue ? `⚡ ${p.name} 一键凑钱，还清了银行贷款 ¥${d.owe}` : `⚡ ${p.name} 一键凑钱，付清了 ¥${d.owe}`,
+        'good'
+      );
+      this.sendState();
+      this.afterDebt(d);
+      return;
     }
+    this.io.to(this.id).emit('toast', `能动的地产都动了，还差 ¥${d.owe - p.money}`);
     this.sendState();
-    this.scheduleAutoPlay();
   }
 
   /** 筹钱超时兜底：系统替他变卖（抵押优先、后拆房），凑够就付掉，仍不够才破产 */
@@ -1394,10 +1502,13 @@ class Room {
     await this.liquidate(p, creditor, d.owe);
     if (!p.bankrupt && p.money >= d.owe) {
       this.payDebt(p, d);
-      this.log(`✅ ${p.name} 变卖资产后付清了 ¥${d.owe}`, 'good');
+      this.log(
+        d.loanDue ? `✅ ${p.name} 变卖资产后还清了银行贷款 ¥${d.owe}` : `✅ ${p.name} 变卖资产后付清了 ¥${d.owe}`,
+        'good'
+      );
     }
     this.sendState();
-    this.scheduleAutoPlay();
+    this.afterDebt(d);
   }
 
   /**
@@ -1899,6 +2010,10 @@ class Room {
     const p = this.getPlayer(playerId);
     if (!p || this.phase !== 'playing' || p.bankrupt || p.left) return;
     if (this.busy) return this.io.to(this.id).emit('toast', '正在结算，稍等一下');
+    // 贷款到期挂起的「催缴单」优先：还款要连待办一起结掉，
+    // 否则银行面板说了「已还清」、筹钱面板还赖在屏幕上不走。
+    const d = this.pending;
+    if (d && d.type === 'debt' && d.loanDue && d.playerId === playerId) return this.settleDebt(playerId);
     if (!p.loan) return this.io.to(this.id).emit('toast', '你目前没有未结清的贷款');
     const amount = p.loan.amount;
     if (p.money < amount) {

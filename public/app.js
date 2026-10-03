@@ -311,7 +311,7 @@ function renderLobby() {
     b.disabled = !isHost;
   });
   $('#diffHint').textContent = diff === 'casual'
-    ? '人机让着玩：不抢地、不加盖'
+    ? '人机让着玩：不抢地、买地与盖房都看心情'
     : '人机会抢关键地、会加盖';
   $('#btnReady').textContent = me && me.ready ? '取消准备' : '准备';
   $('#btnStart').disabled = count < 2;
@@ -1005,13 +1005,16 @@ function renderActionBar() {
   if (S.pending && S.pending.type === 'debt') {
     const d = S.pending;
     const lack = Math.max(0, d.owe - me.money);
-    const who = d.ows.length === 1
-      ? `${d.ows[0].toEmoji || ''} ${esc(d.ows[0].toName)}`
-      : d.ows.map((o) => esc(o.toName)).join('、');
+    // 抬头：优先用服务端给的 title（贷款到期 / 一张卡欠多人），否则按债主拼「欠 X」
+    const who = d.title
+      ? esc(d.title)
+      : (d.ows.length === 1
+        ? `欠 ${d.ows[0].toEmoji || ''} ${esc(d.ows[0].toName)}`
+        : `欠 ${d.ows.map((o) => esc(o.toName)).join('、')}`);
 
     const box = el('div', 'ab-msg ab-debt');
     box.innerHTML =
-      `<span class="ab-title">💸 现金不足 · 欠 ${who} <b class="ab-lack">${fmt(d.owe)}</b></span>` +
+      `<span class="ab-title">💸 现金不足 · ${who} <b class="ab-lack">${fmt(d.owe)}</b></span>` +
       `<span class="ab-meta">你有 <b>${fmt(me.money)}</b>　还差 <b class="ab-lack">${fmt(lack)}</b></span>`;
     bar.appendChild(box);
 
@@ -1516,7 +1519,7 @@ function bankHtml() {
         <div class="mc-row"><span>你手上的现金</span><b>${fmt(me.money)}</b></div>
       </div>
       <p class="mc-sub">${urgent
-        ? '⏰ 下一次回合结束就是强制结清日：届时现金不够，系统会替你抵押、拆房，<b>仍不够就直接破产</b>（名下地产收归银行、不会转给对手）。'
+        ? '⏰ 下一次回合结束就是强制结清日：届时现金不够，会弹<b>筹钱面板</b>交给你自己抵押 / 拆房 / 挂牌；<b>实在凑不齐才破产</b>（名下地产收归银行、不会转给对手）。'
         : '提前还清没有罚息，随时都能还 —— 每多撑一个回合就多 20%，越早还越便宜。'}</p>
       <div class="mc-actions">
         <button class="btn btn-good" onclick="bankRepay()"${lack > 0 ? ' disabled' : ''}>
@@ -1558,7 +1561,7 @@ function bankHtml() {
         ${quick.map((q) => `<button type="button" class="ab-chip" onclick="pickBankAmount(${q.v})">${q.label}</button>`).join('')}
       </div>
       <p class="mc-sub" id="bankPreview">${bankPreviewHtml(draft)}</p>
-      <p class="mc-sub">⚠️ 强制结清时若现金不够，系统会自动抵押、拆房，仍不够就直接破产。</p>
+      <p class="mc-sub">⚠️ 到期时现金不够，会弹<b>筹钱面板</b>让你自己筹（抵押 / 拆房 / 挂牌）；实在凑不齐才破产。</p>
       <div class="mc-actions">
         <button class="btn btn-blue" onclick="bankBorrow()">🏦 借入</button>
         <button class="btn btn-ghost" onclick="closeModal()">先不借</button>
@@ -1905,6 +1908,7 @@ const DEED_STYLE = {
   loan: { tag: '🏦 银行贷款', cls: 'an-mortgage' },
   loanInterest: { tag: '📈 贷款计息', cls: 'an-tax' },
   loanRepaid: { tag: '✅ 还清贷款', cls: 'an-redeem' },
+  loanDue: { tag: '⏰ 贷款到期', cls: 'an-tax' },
 };
 
 /* 进监狱的三种由头 */
@@ -1942,6 +1946,8 @@ function showActionNotice(n) {
     sub = `计息 <b>+${fmt(n.amount)}</b>（第 ${n.terms}/${n.termsMax} 次）　现欠 <b>${fmt(n.owe)}</b>`;
   } else if (n.kind === 'loanRepaid') {
     sub = `还清 <b>-${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
+  } else if (n.kind === 'loanDue') {
+    sub = `需偿还 <b>${fmt(n.amount)}</b>　现金不够可以抵押 / 拆房 / 挂牌筹钱`;
   } else if (n.kind === 'build') {
     if (n.hotel) tag = '🏨 升级旅馆';
     sub = `${lv(n.levelFrom)} → <b>${lv(n.levelTo)}</b>　花费 <b>${fmt(n.amount)}</b>` +
@@ -2138,7 +2144,7 @@ function showRules() {
         <ol class="rule-list">
           <li><b>机会 / 命运</b>抽卡；<b>所得税 / 奢侈税</b>进奖池，停在<b>免费停车</b>可全数拿走。</li>
           <li>进监狱：缴 <b>¥50</b> 保释、用<b>出狱卡</b>、或掷<b>双数</b>出狱；蹲满 3 回合强制缴保释金。在押期间收不到租。</li>
-          <li>付不起账时<b>系统不碰你的地</b> —— 弹<b>筹钱面板</b>，自己选抵押 / 拆房 / 挂牌，凑够点「<b>付清</b>」。</li>
+          <li>付不起账时<b>系统不碰你的地</b> —— 租金、税、机会 / 命运卡乃至<b>贷款到期</b>，都一样弹<b>筹钱面板</b>，自己选抵押 / 拆房 / 挂牌，凑够点「<b>付清</b>」。</li>
           <li>欠款期间不能掷骰、不能结束回合；倒计时归零仍未凑齐，系统才代为变卖，还不清就<b>破产出局</b>（资产归债主）。</li>
           <li>活到最后的人就是<b>地产大亨</b>！</li>
         </ol>
@@ -2159,14 +2165,14 @@ function showRules() {
           <li>点顶栏 <b>🤖</b> 一键托管：AI 替你掷骰、买地、加盖、赎回；点「<b>接管</b>」或随手点一下操作即收回。</li>
           <li><b>掉线 / 切后台</b>给 <b>20 秒</b>缓冲，超时才临时接管；人一回来立刻交回，倒计时也补回来。</li>
           <li>房间号记在这台设备上：切后台、刷新、重开浏览器都会自动回到原局，也可点首页「<b>▶ 继续上一局</b>」。</li>
-          <li>房主可在大厅「<b>＋ 添加人机</b>」并选<b>难度</b>：<b>休闲</b>不抢地、不加盖（陪新手玩）；<b>标准</b>会抢关键地、会加盖（性格分激进 / 均衡 / 保守）。一个人也能开局。</li>
+          <li>房主可在大厅「<b>＋ 添加人机</b>」并选<b>难度</b>：<b>休闲</b>不抢地、买地与盖房都看心情（陪新手玩）；<b>标准</b>会抢关键地、会加盖（性格分激进 / 均衡 / 保守）。一个人也能开局。</li>
         </ol>
       </section>
       <section class="rule-sec">
         <h4 class="rule-sec-h">🏦 银行贷款</h4>
         <ol class="rule-list">
           <li>点顶栏 <b>🏦 银行</b> 就能借：<b>¥100 起</b>，上限是<b>总资产的 50%</b>，金额自定。</li>
-          <li>每当<b>你自己的回合结束</b>，欠款 <b>×1.2</b>（+20% 复利）；<b>满 5 个回合强制结清</b>，届时现金不够系统会替你抵押、拆房，仍不够就<b>破产</b>（地产收归银行）。</li>
+          <li>每当<b>你自己的回合结束</b>，欠款 <b>×1.2</b>（+20% 复利）；<b>满 5 个回合强制结清</b>，届时现金不够会弹<b>筹钱面板</b>让你自己抵押 / 拆房 / 挂牌，实在凑不齐才<b>破产</b>（地产收归银行）。</li>
           <li>还清前不能再借，提前还款无罚息；「总资产」显示的是<b>扣除欠款后</b>的数字。</li>
         </ol>
       </section>
