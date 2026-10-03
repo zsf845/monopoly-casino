@@ -1441,8 +1441,14 @@ function renderActionBar() {
 
     const reason = S.pending.reason || null;
     const lack = cost - me.money;
-    const broke = reason === 'money' || (!reason && lack > 0);
+    const short = Math.max(0, lack);        // 「还差」永远不显示负数：余额够时这行压根不该出现
+    // 能不能盖只认现金。reason 是服务端**每次下发状态时按当前盘面重算**的（syncBuildPanel），
+    // 这里再按余额兜一次底 —— 按钮绝不能比「余额」更悲观，否则就会出现
+    // 「余额 ¥276、花费 ¥200，却写着还差 ¥-76 且灰着点不动」这种看着像算错账的画面。
+    const broke = short > 0;
     const balance = reason === 'balance';
+    // 面板弹出后这块地又被抵押 / 易主 → 服务端标 'moot'，这次加盖机会已经没意义了
+    const moot = reason === 'moot';
     // 不均衡时替玩家算出「该先给哪一块盖」，光说「要均衡」没人知道点哪
     let firstShort = null;
     if (balance && t.group) {
@@ -1460,15 +1466,26 @@ function renderActionBar() {
       `<span class="ab-meta">${LEVEL_NAME[lv]} → <b>${LEVEL_NAME[lv + 1]}</b></span>` +
       `<span class="ab-meta">过路费 ${fmt(rentNow)} → <b class="up">${fmt(rentNext)}</b></span>` +
       `<span class="ab-meta">花费 <b>${fmt(cost)}</b>　余额 ${fmt(me.money)}` +
-        (broke ? `　<b class="ab-lack">还差 ${fmt(lack)}</b>` : '') + `</span>` +
+        (broke ? `　<b class="ab-lack">还差 ${fmt(short)}</b>` : '') + `</span>` +
       `<span class="ab-meta ab-limit">本次还可盖 ${left} 栋</span>` +
-      (balance
+      (moot
+        ? `<span class="ab-meta ab-lack">「${esc(t.name)}」已经不能加盖了（被抵押 / 已易主），这次机会作废</span>`
+        : balance
         ? `<span class="ab-meta ab-lack">同街区要均衡推进${firstShort ? `：先给「${esc(firstShort)}」加盖` : ''}</span>`
         : '');
     bar.appendChild(box);
 
+    // 面板弹出后地又被押了出去 / 易主：留着「加盖」按钮只会点一次弹一次报错，干脆只给个收尾按钮
+    if (moot) {
+      const done = el('button', 'btn btn-ghost', '知道了');
+      done.onclick = () => socket.emit('passBuild');
+      bar.appendChild(done);
+      turnTools();
+      return;
+    }
+
     const b = el('button', 'btn btn-good',
-      broke ? `盖不起 · 差 ${fmt(lack)}` : lv === 4 ? `升级旅馆 ${fmt(cost)}` : `加盖房子 ${fmt(cost)}`);
+      broke ? `盖不起 · 差 ${fmt(short)}` : lv === 4 ? `升级旅馆 ${fmt(cost)}` : `加盖房子 ${fmt(cost)}`);
     b.disabled = broke || balance;
     b.onclick = () => { sfx.build(); socket.emit('build', idx); };
     bar.appendChild(b);

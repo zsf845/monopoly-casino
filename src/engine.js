@@ -203,6 +203,9 @@ class Room {
   sendState() { this.io.to(this.id).emit('state', this.serialize()); }
 
   serialize() {
+    // 加盖面板的「盖得动吗」必须按**当前**盘面算：面板弹出后玩家还能抵押 / 拆房筹钱。
+    // 不重算的话，钱够了按钮还是灰的、还差金额还会显示成负数（详见 syncBuildPanel 注释）。
+    this.syncBuildPanel();
     return {
       id: this.id,
       phase: this.phase,
@@ -1766,6 +1769,24 @@ class Room {
     }
     if (p.money < GROUPS[tile.group].houseCost) return 'money';
     return null;
+  }
+
+  /**
+   * 重算「加盖面板」当下的阻塞原因：null=能盖 / 'money' / 'balance'，前提没了则标 'moot'。
+   *
+   * 面板上的 reason 是**弹出那一刻算一次就写进 pending 的**，可面板活着的时候局势还会变：
+   * 面板旁边就摆着「🏦 抵押筹钱」，玩家点进去抵押地皮 / 拆房把钱凑够了，钱涨了 reason 却还是旧的
+   * 'money' —— 于是出现「余额 ¥276、花费 ¥200，却写着『还差 ¥-76』且按钮灰着点不动」，
+   * 看着就像扣款算错了。所以每次下发状态都按当前盘面重算一次，按钮永远跟钱和街区同步。
+   */
+  syncBuildPanel() {
+    const b = this.pending;
+    if (!b || b.type !== 'build') return;
+    const p = this.getPlayer(b.playerId);
+    const why = p ? this.buildBlockReason(p, b.tile) : 'moot';
+    // 'type' / 'owner' / 'mortgaged' / 'max'：这块地已经不该有加盖面板了（比如玩家把面板上
+    // 这块地自己押了出去）—— 归成 'moot'，前端收成一句提示 + 一个「知道了」，不留点不动的死按钮。
+    b.reason = (why === null || why === 'money' || why === 'balance') ? why : 'moot';
   }
 
   /**
