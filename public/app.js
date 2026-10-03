@@ -14,6 +14,8 @@ const AVATARS = ['🐼', '🦊', '🐯', '🐰', '🐨', '🐵', '🦁', '🐸',
 const COLORS = ['#6366f1', '#3b82f6', '#06b6d4', '#f59e0b', '#a855f7', '#d946ef', '#ec4899', '#94a3b8'];
 const TOMATO_COST = 10;      // 与服务端 TOMATO_COST 保持一致：丢一颗番茄的花费
 const TOMATO_BULK = 10;      // 与服务端 TOMATO_BULK 保持一致：「🍅×10」一次连丢几颗
+const TOMATO_COOLDOWN_MS = 1500;       // 单颗丢完的解禁时间（与服务端一致）
+const TOMATO_BULK_COOLDOWN_MS = 8000;  // 连丢一整串之后的解禁时间（与服务端一致）
 
 const socket = io({ reconnectionDelay: 600, reconnectionDelayMax: 4000 });
 
@@ -679,6 +681,7 @@ function demolishBlockReason(idx) {
 function openPlayerInfo(id) {
   if (!S) return;
   openModalLive(() => playerInfoHtml(id));
+  if (tomatoCdLeft() > 0) startTomatoTicker();     // 🍅 冷却中：让按钮上的秒数实时走
 }
 
 function playerInfoHtml(id) {
@@ -733,17 +736,24 @@ function playerInfoHtml(id) {
     return sum + v;
   }, 0);
   const mortgagedCount = props.filter((x) => x.c.mortgaged).length;
-  // 🍅 丢番茄：只能砸别人，且双方都还在局里；按钮挂在面板右上角，一打开就看得见
+  // 🍅 丢番茄：只能砸别人，且双方都还在局里；按钮挂在面板右上角，一打开就看得见。
+  // 冷却期间按钮上直接显示剩余秒数（首帧在这里给，之后由 paintTomatoBtns 的 ticker 实时走）
   const me = S.players.find((x) => x.id === myId);
   const canTomato = p.id !== myId && !p.bankrupt && !p.left && !!me && !me.bankrupt;
-  const poorTomato = canTomato && me.money < TOMATO_COST;
-  const bulkCost = TOMATO_COST * TOMATO_BULK;
-  const poorBulk = canTomato && me.money < bulkCost;
-  const tomatoBtns = !canTomato ? '' : `
-      <div class="pi-tomato">
-        <button class="btn btn-tomato sm"${poorTomato ? ' disabled' : ''} onclick="throwTomato('${p.id}')" title="${poorTomato ? `现金不足 ¥${TOMATO_COST}` : `花 ¥${TOMATO_COST} 朝他丢一颗番茄`}">🍅 ¥${TOMATO_COST}</button>
-        <button class="btn btn-tomato sm"${poorBulk ? ' disabled' : ''} onclick="throwTomato('${p.id}', ${TOMATO_BULK})" title="${poorBulk ? `现金不足 ¥${bulkCost}` : `花 ¥${bulkCost} 连丢 ${TOMATO_BULK} 颗番茄`}">🍅×${TOMATO_BULK} ¥${bulkCost}</button>
-      </div>`;
+  const cdNow = tomatoCdLeft();
+  const tomatoBtn = (n) => {
+    const cost = TOMATO_COST * n;
+    const label = n > 1 ? `🍅×${n}` : '🍅';
+    const cooling = cdNow > 0;
+    const sec = (cdNow / 1000).toFixed(1) + 's';
+    const poor = !!me && me.money < cost;
+    const txt = cooling ? `${label} ${sec}` : `${label} ¥${cost}`;
+    const tip = cooling ? `${sec} 后才能再丢番茄`
+      : poor ? `现金不足 ¥${cost}`
+        : n > 1 ? `花 ¥${cost} 连丢 ${n} 颗番茄` : `花 ¥${cost} 朝他丢一颗番茄`;
+    return `<button class="btn btn-tomato sm" data-n="${n}" data-cost="${cost}"${(cooling || poor) ? ' disabled' : ''} onclick="throwTomato('${p.id}', ${n})" title="${tip}">${txt}</button>`;
+  };
+  const tomatoBtns = !canTomato ? '' : `<div class="pi-tomato">${tomatoBtn(1)}${tomatoBtn(TOMATO_BULK)}</div>`;
 
   return `
     <div class="pi-head">
@@ -773,8 +783,46 @@ function playerInfoHtml(id) {
 
 /* =========================================================
    🍅 丢番茄（纯消费 ¥10、钱进银行；扣钱在服务端，这里只发指令 + 播动画）
+   冷却以服务端为准（随 state 下发 tomatoCd），本地记一个「解禁时刻」，
+   面板开着时把剩余秒数实时画到按钮上 —— 不然玩家会以为按钮坏了（点了没反应）。
    ========================================================= */
-let tomatoLock = false;
+let tomatoReadyAt = 0;                                  // 本地解禁时刻（服务端下发换算 + 每次丢完立刻设）
+let tomatoTick = null;                                  // 按钮上倒计时的刷新器
+const tomatoCdLeft = () => Math.max(0, tomatoReadyAt - Date.now());
+
+/** 把剩余秒数画到面板右上角那两颗按钮上；冷却走完就恢复成「🍅 ¥10 / 🍅×10 ¥100」 */
+function paintTomatoBtns() {
+  const btns = [...document.querySelectorAll('#modalCard .pi-tomato .btn')];
+  if (!btns.length) return false;                       // 面板关了 / 当前不是别人的面板
+  const me = S && S.players.find((x) => x.id === myId);
+  const cd = tomatoCdLeft();
+  const sec = (cd / 1000).toFixed(1) + 's';
+  btns.forEach((b) => {
+    const n = Number(b.dataset.n) || 1;
+    const cost = Number(b.dataset.cost) || TOMATO_COST * n;
+    const label = n > 1 ? `🍅×${n}` : '🍅';
+    if (cd > 0) {                                       // 冷却中：按钮变倒计时 + 置灰
+      b.textContent = `${label} ${sec}`;
+      b.disabled = true;
+      b.title = `${sec} 后才能再丢番茄`;
+    } else {
+      const poor = !!me && me.money < cost;
+      b.textContent = `${label} ¥${cost}`;
+      b.disabled = poor;
+      b.title = poor ? `现金不足 ¥${cost}`
+        : n > 1 ? `花 ¥${cost} 连丢 ${n} 颗番茄` : `花 ¥${cost} 朝他丢一颗番茄`;
+    }
+  });
+  return true;
+}
+
+function startTomatoTicker() {
+  if (tomatoTick) return;
+  tomatoTick = setInterval(() => {
+    if (!paintTomatoBtns() || tomatoCdLeft() <= 0) stopTomatoTicker();   // 面板关了 / 冷却走完就收工
+  }, 100);
+}
+function stopTomatoTicker() { if (tomatoTick) { clearInterval(tomatoTick); tomatoTick = null; } }
 
 /** 面板右上角那两颗「丢番茄」按钮点下来：先关面板（好看清番茄飞过去），再让服务端扣钱广播 */
 function throwTomato(id, count = 1) {
@@ -785,9 +833,9 @@ function throwTomato(id, count = 1) {
   const n = count >= TOMATO_BULK ? TOMATO_BULK : 1;   // 和服务端一致：只认 1 或 10
   const cost = n * TOMATO_COST;
   if (me.money < cost) return toast(`现金不足 ¥${cost}，丢不起`, 'bad');
-  if (tomatoLock) return;                       // 本地节流：别一按一串叠成一团
-  tomatoLock = true;
-  setTimeout(() => { tomatoLock = false; }, n > 1 ? 1800 : 600);
+  const cd = tomatoCdLeft();
+  if (cd > 0) return toast(`🍅 还在冷却，${(cd / 1000).toFixed(1)} 秒后才能再丢`, 'bad');
+  tomatoReadyAt = Date.now() + (n > 1 ? TOMATO_BULK_COOLDOWN_MS : TOMATO_COOLDOWN_MS);
   closeModal();
   socket.emit('player:tomato', id, n);
 }
@@ -1544,7 +1592,7 @@ function openModal(html, opts = {}) {
   bankOpen = false;                       // 有别的弹窗顶上来 → 银行面板算关掉了
   return card;
 }
-function closeModal() { $('#modal').classList.add('hidden'); liveModal = null; bankOpen = false; }
+function closeModal() { $('#modal').classList.add('hidden'); liveModal = null; bankOpen = false; stopTomatoTicker(); }
 
 /** 打开一个会跟着 state 自动重绘的弹窗 */
 function openModalLive(render, opts = {}) {
@@ -2877,6 +2925,8 @@ socket.on('state', (state) => {
   syncTokens();
 
   const meNow = state.players.find((p) => p.id === myId);
+  // 🍅 冷却以服务端为准：把我的剩余冷却换算成本地解禁时刻（面板按钮上的倒计时靠它）
+  if (meNow && typeof meNow.tomatoCd === 'number') tomatoReadyAt = Date.now() + meNow.tomatoCd;
   const autoNow = !!(meNow && meNow.auto);
   if (autoNow !== lastAuto) {
     toast(autoNow ? '🤖 已开启托管，AI 会替你行动' : '🎮 已接管，恢复手动操作', autoNow ? 'gold' : 'good');

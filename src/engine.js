@@ -300,6 +300,8 @@ class Room {
         netWorth: this.netWorth(p),
         // 🎡 游乐场领奖进度：本次踩中已经赢了几把 / 窗口是否还开着
         casino: { wins: (p.casino || {}).wins || 0, open: !!(p.casino || {}).open },
+        // 🍅 丢番茄的冷却：距离下次能丢还有多少毫秒（0 = 现在就能丢），前端拿它画按钮上的倒计时
+        tomatoCd: Math.max(0, (p.tomatoReadyAt || 0) - Date.now()),
         // 贷款：欠款额 / 已计息次数 / 是否到期 / 现在还能再借多少（0 = 借不了）
         loan: p.loan ? { principal: p.loan.principal, amount: p.loan.amount, terms: p.loan.terms } : null,
         loanLimit: this.borrowLimit(p)
