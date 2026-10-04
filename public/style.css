@@ -1299,6 +1299,17 @@ input { font-family: inherit; }
 }
 .bj-timer > span.low { background: linear-gradient(90deg, #fb7185, #ef4444); }
 
+/* 下注阶段的「延时」：挨着计时条右侧摆（跟文案行分开，窄屏也不会互相压字） */
+.bj-timerrow { display: flex; align-items: center; gap: 10px; }
+.bj-timerrow .bj-timer { flex: 1 1 auto; }
+.bj-extend {
+  flex: 0 0 auto; padding: 4px 11px; border-radius: 8px;
+  font-size: 12px; font-weight: 700; font-family: inherit; line-height: 1.4; cursor: pointer;
+  color: #dbeafe; background: rgba(59,130,246,.20); border: 1px solid rgba(96,165,250,.45);
+}
+.bj-extend:hover { background: rgba(59,130,246,.32); }
+.bj-extend:active { transform: scale(.95); }
+
 .bj-seats { display: flex; flex-direction: column; gap: 8px; }
 .bj-seat {
   padding: 8px 10px; border-radius: 12px;

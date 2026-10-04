@@ -2471,7 +2471,12 @@ function gambleHtml() {
         第 ${Math.min(g.round + 1, g.maxRounds)} / ${g.maxRounds} 把 · ${phaseName}阶段
         　·　<span id="bjTimerText">--</span>
       </div>
-      <div class="bj-timer"><span id="bjTimerFill"></span></div>
+      <div class="bj-timerrow">
+        <div class="bj-timer"><span id="bjTimerFill"></span></div>
+        ${seated && g.phase === 'bet'
+          ? `<button class="bj-extend" onclick="bjExtend()" title="把下注倒计时往后推 ${Math.round((S.gambleExtendMs || 30000) / 1000)} 秒，可以反复点">延时</button>`
+          : ''}
+      </div>
       <div class="bj-dealer">
         <div class="bj-label">${g.phase === 'bet' ? '待下注' : (g.phase === 'play' ? '本把底池' : '上把底池')}</div>
         <div class="bj-pot-num">${fmt(stakeTotal)}</div>
@@ -2497,6 +2502,8 @@ function bjStand() { socket.emit('gamble:stand'); }
 function bjNext() { socket.emit('gamble:next'); }
 function bjLeave() { socket.emit('gamble:leave'); }
 function bjCloseTable() { socket.emit('gamble:close'); }
+/** 下注阶段延时：全桌共享一条倒计时，在座的谁点都给大家 +30 秒（服务端校验） */
+function bjExtend() { socket.emit('gamble:extend'); }
 function bjSetAmount(v) {
   const inp = document.getElementById('bjAmount');
   if (inp) { inp.value = v; inp.focus(); }

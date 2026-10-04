@@ -130,6 +130,7 @@ const GAMBLE_JACKPOT_WINS = 2;        // 领奖池大奖：本次踩中的牌桌
 const GAMBLE_BET_MS = 90000;          // 下注阶段：统一 90 秒，90 秒内随便改注 / 筹钱
 const GAMBLE_PLAY_MS = 25000;         // 要牌阶段：有人操作就往后刷新（25 秒活跃制）
 const GAMBLE_RESULT_MS = 20000;       // 结算阶段：看完结果再来一把 / 散场
+const GAMBLE_EXTEND_MS = 30000;       // 下注阶段点一次「延时」往后推多久（可反复点、不限次数）
 
 /* 互动：丢番茄（纯消费 —— 钱进银行，谁都不收，只为好玩） */
 const TOMATO_COST = 10;               // 单颗番茄的价格
@@ -284,6 +285,7 @@ class Room {
       turnDeadline: this.turnDeadline,
       turnMs: this.turnMs,
       turnExtendMs: TURN_EXTEND_MS,
+      gambleExtendMs: GAMBLE_EXTEND_MS,     // 牌桌「延时」按钮一次加多少（前端文案用）
       listings: this.listings,
       board: this.board,
       logs: this.logs.slice(-60),
@@ -703,13 +705,21 @@ class Room {
     if (!g || g.type !== 'gamble') return;
     g.ms = ms;
     g.deadline = Date.now() + ms;
+    this.armGambleTimeout();
+  }
+
+  /** 按当前 g.deadline 重排到点兜底（延时之后也要重排一次，跟回合倒计时一个套路） */
+  armGambleTimeout() {
     if (this.gambleTimer) { clearTimeout(this.gambleTimer); this.gambleTimer = null; }
+    const g = this.pending;
+    if (!g || g.type !== 'gamble' || !g.deadline) return;
+    const left = Math.max(0, g.deadline - Date.now());
     this.gambleTimer = setTimeout(() => {
       this.gambleTimer = null;
       const cur = this.pending;
       if (this.phase !== 'playing' || !cur || cur !== g) return;
       this.timeoutGamble();
-    }, ms);
+    }, left);
   }
 
   clearGambleTimer() {
@@ -1620,10 +1630,33 @@ class Room {
     this.sendState();
   }
 
+  /**
+   * 下注阶段「延时」：把牌桌倒计时往后推 GAMBLE_EXTEND_MS，可以反复点、不限次数
+   * （跟回合工具栏那颗「延时」是同一套手感）。
+   * 牌桌上**任何在座玩家**都能点 —— 倒计时是全桌共享的一条，点了全场都受益：
+   * 手慢的、正回棋盘抵押筹钱的，都能自救，不用互相催。
+   * 只在 bet 阶段有效：要牌阶段本来就是「有人操作就续命 25 秒」的活跃制，用不着手动延时。
+   */
+  gambleExtend(playerId) {
+    if (this.phase !== 'playing') return;
+    const g = this.pending;
+    if (!g || g.type !== 'gamble' || g.phase !== 'bet') return;
+    const p = this.getPlayer(playerId);
+    if (!p || !this.gambleSeat(playerId)) return;      // 不在牌桌上的人点不动
+    const now = Date.now();
+    g.deadline = Math.max(g.deadline || 0, now) + GAMBLE_EXTEND_MS;
+    // 满格时长取「历史最大窗口」：进度条只会往回涨、不会因为反复延时反而越画越短
+    g.ms = Math.max(g.ms || 0, g.deadline - now);
+    this.armGambleTimeout();                           // 到点兜底按新 deadline 重排
+    this.log(`⏳ ${p.name} 延时 ${Math.round(GAMBLE_EXTEND_MS / 1000)} 秒（牌桌下注倒计时往后推）`, 'info');
+    this.sendState();
+  }
+
   /*
-   * 曾经有个 touchGambleForRaise(playerId)：坐在牌桌上的人一动资产（抵押 / 赎回 / 拆房 / 挂牌 / 贷款）
-   * 就把下注倒计时续满 90 秒。已删除 —— 牌桌没有「延时」按钮，续命只会让倒计时显示跳回满格，
-   * 玩家以为是 bug。现在下注阶段就是一条线，筹钱动作照常 sendState()（显示 100% 跟着同一条 deadline 走）。
+   * 关于「筹钱动作会不会续命」：曾经有个 touchGambleForRaise(playerId)，坐在牌桌上的人一动资产
+   * （抵押 / 赎回 / 拆房 / 挂牌 / 贷款）就把下注倒计时续满 90 秒。已删除 —— 计划外的续命会让
+   * 倒计时显示跳回满格，玩家以为是 bug。现在下注阶段是一条线跑完，时间不够就自己点「延时」
+   * （gambleExtend，按钮在牌桌弹窗的计时条旁边）。
    */
 
   /**
