@@ -194,6 +194,35 @@ function tryResumeRoom(firstLoad) {
   });
 }
 
+/**
+ * 自愈：重新 join 一次，把自己从「服务端认为我掉线」里接回来。
+ *
+ * 触发条件很苛刻（见 socket.on('state') 里那处调用）：**服务端说我已经掉线，可我这条连接
+ * 还在收状态推送** —— 这本身就自相矛盾，只可能是旧连接的 disconnect 晚到（弱网重连 / 切后台 /
+ * 同 token 多开）在服务端把状态打脏了。
+ * 后端的 `isCurrentSocket` 守卫修好之后理论上不会再触发，这里留一道兜底：
+ * 免得玩家卡在「界面上显示自己掉线、游乐场等功能全点不动」，只能自己刷新页面。
+ */
+let reasserting = false;
+let lastReassertAt = 0;
+function reassertConnection() {
+  if (reasserting || !socket.connected) return;
+  const rid = roomId || localStorage.getItem('mpg_room');
+  const tk = myToken || localStorage.getItem('mpg_token');
+  if (!rid || !tk) return;
+  const now = Date.now();
+  if (now - lastReassertAt < 5000) return;     // 最多 5 秒一次，别把服务端打爆
+  lastReassertAt = now;
+  reasserting = true;
+  socket.emit('room:join', { roomId: rid, token: tk, name: myName(), emoji: pickedAvatar }, (res) => {
+    reasserting = false;
+    if (res && !res.error) {
+      joinedSocketId = socket.id;
+      toast('已重新接上，操作恢复正常', 'good');
+    }
+  });
+}
+
 function myName() {
   const v = ($('#nameInput').value || '').trim();
   return v || '玩家' + Math.floor(Math.random() * 900 + 100);
@@ -2547,6 +2576,14 @@ socket.on('state', (state) => {
   const prevPhase = S && S.phase;
   S = state;
   if (state.id) rememberRoom(state.id);      // 任何一次状态同步都顺手把房间号存档
+
+  // 自愈：服务端把我标成掉线，可这条连接明明还活着（这条状态推送就是证据）——
+  // 多半是旧连接的 disconnect 晚到，在服务端把状态打脏了。放最前面：大厅里也要救
+  // （大厅的 prune() 会把「掉线 90 秒」的人从名单里踢掉）。见 reassertConnection 的注释。
+  {
+    const meSt = state.players.find((p) => p.id === myId);
+    if (meSt && !meSt.connected && !meSt.left && joinedSocketId === socket.id) reassertConnection();
+  }
 
   if (state.phase === 'lobby') {
     $('#game').classList.add('hidden');
