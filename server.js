@@ -20,14 +20,20 @@ const io = new Server(server, {
 
 app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
 /**
- * 健康检查。发布前先看一眼 `playing` / `humans`：>0 就说明有对局正在进行，
- * 这一发会打断它们（有了快照之后能接回来，但仍会断线一两秒）。
+ * 健康检查 / 自检。
+ *
+ * ⚠️ 线上 `/healthz` 被托管平台自己截走了（返回 `{"msg":"Health Checked","data":"Pod alive"}`，
+ * 请求根本到不了应用）—— 所以**对外的那个路径必须是 `/api/status`**；`/healthz` 只在本地跑
+ * 测试时有用（本地没有平台拦截）。两个路径返回同一份内容。
+ *
+ * 发布前先看一眼 `playing` / `humans`：>0 就说明有对局正在进行，这一发会打断它们
+ * （有了快照之后能接回来，但仍会断线一两秒）。
  */
-app.get('/healthz', (req, res) => {
+function statusPayload() {
   const list = [...rooms.values()];
   const playing = list.filter((r) => r.phase === 'playing');
   const humans = playing.reduce((n, r) => n + r.players.filter((p) => !p.left && !p.isBot).length, 0);
-  res.json({
+  return {
     ok: true,
     rooms: list.length,
     playing: playing.length,
@@ -35,8 +41,10 @@ app.get('/healthz', (req, res) => {
     snapEnabled: SNAP_ENABLED,
     boot,                       // 本次启动恢复了几个房间、读的是哪份快照
     snap: SNAP_ENABLED ? store.info() : null,   // 快照落在哪、多新（ageMs=null 表示那个目录还没有文件）
-  });
-});
+  };
+}
+app.get('/api/status', (req, res) => res.json(statusPayload()));
+app.get('/healthz', (req, res) => res.json(statusPayload()));
 
 /** @type {Map<string, Room>} */
 const rooms = new Map();
