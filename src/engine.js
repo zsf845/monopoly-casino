@@ -220,6 +220,21 @@ class Room {
   alivePlayers() { return this.players.filter((p) => !p.bankrupt && !p.left); }
   /** 房间里是否还有真人玩家（用于判断房间能否回收） */
   hasHumans() { return this.players.some((p) => !p.left && !p.isBot); }
+  /** 房间里有没有**在线**的真人（机器人 / 托管 / 掉线都不算） */
+  hasConnectedHuman() { return this.players.some((p) => !p.left && !p.isBot && p.connected); }
+
+  /**
+   * 真人全都掉线、而且已经掉了 ms 以上 —— 这局基本是被人遗弃了（关掉页面就走人的那种）。
+   * 只用来决定**「值不值得写进快照 / 算不算正在进行」**，不影响房间本身：
+   * 人回来了照样接着打。不做这条的话，被遗弃的对局会被快照一路存下去、每次发版都复活，
+   * 而且 `/api/status` 的 playing 永远 ≥1 —— 发布前检查就彻底失效了。
+   */
+  allHumansIdleFor(ms) {
+    const humans = this.players.filter((p) => !p.left && !p.isBot);
+    if (humans.length === 0) return false;
+    const now = Date.now();
+    return humans.every((p) => !p.connected && p.disconnectedAt && now - p.disconnectedAt > ms);
+  }
   botCount() { return this.players.filter((p) => !p.left && p.isBot).length; }
 
   log(text, kind = 'info') {

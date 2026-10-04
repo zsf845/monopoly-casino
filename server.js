@@ -32,11 +32,15 @@ app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] })
 function statusPayload() {
   const list = [...rooms.values()];
   const playing = list.filter((r) => r.phase === 'playing');
-  const humans = playing.reduce((n, r) => n + r.players.filter((p) => !p.left && !p.isBot).length, 0);
+  // 「正在进行」= 还有一个在线真人。被遗弃的对局（人早关了页面）不算 ——
+  // 否则发布前检查会永远显示 playing≥1，等于没用。
+  const live = playing.filter((r) => r.hasConnectedHuman());
+  const humans = live.reduce((n, r) => n + r.players.filter((p) => !p.left && !p.isBot && p.connected).length, 0);
   return {
     ok: true,
     rooms: list.length,
-    playing: playing.length,
+    playing: live.length,
+    idleGames: playing.length - live.length,   // 进行中但已无人连接（遗弃局，发版不必顾虑）
     humans,
     snapEnabled: SNAP_ENABLED,
     boot,                       // 本次启动恢复了几个房间、读的是哪份快照
@@ -73,6 +77,8 @@ function getRoom(code) {
 const SNAP_ENABLED = process.env.MP_SNAP !== '0';
 const SNAP_DEBOUNCE_MS = Number(process.env.MP_SNAP_DEBOUNCE_MS || 500);
 const SNAP_MAX_AGE_MS = Number(process.env.MP_SNAP_MAX_AGE_MS || 30 * 60 * 1000);
+// 真人全掉线超过这么久 → 这局多半是被人关页面遗弃了，不再写进快照（否则每次发版都复活）
+const SNAP_IDLE_DROP_MS = Number(process.env.MP_SNAP_IDLE_DROP_MS || 5 * 60 * 1000);
 let snapTimer = null;
 let snapBusySkips = 0;
 const boot = { at: Date.now(), restored: 0, snapshot: null };
@@ -85,7 +91,9 @@ function collectSnapshots() {
     //「骰子已经掷了、人却没动」的鬼局。跳过它，保留上一份干净的快照。
     if (room.busy) { snapBusySkips++; continue; }
     // 一个真人都没有的房间（纯机器人 / 人都走光了）不值得存
-    if (!room.players.some((p) => !p.left && !p.isBot)) continue;
+    if (!room.hasHumans()) continue;
+    // 真人都掉线很久了 → 遗弃局，不存（见 Room.allHumansIdleFor 的注释）
+    if (room.allHumansIdleFor(SNAP_IDLE_DROP_MS)) continue;
     out.push(room.toSnapshot());
   }
   return out;
