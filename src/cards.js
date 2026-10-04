@@ -3,10 +3,13 @@
 /**
  * 机会 / 命运 卡池。
  *
- * 两副牌各多了一张「通往游乐场」的卡（2026-10-05 加）—— 此前 32 张牌里**没有任何一张**
- * 能把玩家送到第 20 格，进游乐场只能靠骰子刚好走到，概率低到几乎碰不上：
- * - 机会：`parkTicket` 发一张库存车票（`p.parkTickets`），玩家自己挑时机用；
- * - 命运：`move` to 20 直接走过去开桌（复用现有 move 类型，引擎零改动）。
+ * 2026-10-05 起两副牌各有一条「通往第 20 格」的通路（此前 32 张牌里**一张都没有**，
+ * 进游乐场只能靠骰子刚好走到，概率低到几乎碰不上）：
+ * - 机会：`parkTicket` 发一张库存车票（`p.parkTickets`），玩家自己挑时机用，现共 **2 张**；
+ * - 命运：`bus:true` 的「发财车」直接走过去开桌 —— 它不是等权牌，权重由玩家贫富动态决定。
+ *
+ * ⚠️ 发财车是**唯一带权重**的牌：越穷权重越高（最低 10% / 最高 80%），
+ *    具体见 engine.js 的 `parkBusChance()`。其余牌之间始终等权。
  */
 
 const CHANCE = [
@@ -26,6 +29,7 @@ const CHANCE = [
   { text: '你被推选为董事长，支付每位玩家 ¥50', type: 'payEach', amount: 50 },
   { text: '获得一张「免费出狱卡」',             type: 'freeJail' },
   { text: '获得一张「游乐场车票」，可在个人信息面板随手使用', type: 'parkTicket' },
+  { text: '园区开业大酬宾，又送你一张「游乐场车票」', type: 'parkTicket' },
   { text: '直接进监狱，不得经过起点',           type: 'jail' }
 ];
 
@@ -46,14 +50,49 @@ const CHEST = [
   { text: '获得一张「免费出狱卡」',             type: 'freeJail' },
   { text: '度假基金到账，获得 ¥100',            type: 'money', amount: 100 },
   { text: '投资失利，支付 ¥75',                 type: 'money', amount: -75 },
-  { text: '乘坐发财车，直达游乐场开一桌',         type: 'move', to: 20 }
+  // bus: true —— 标记「发财车」，引擎会按玩家贫富给它动态权重（越穷越容易被送上车）
+  { text: '乘坐发财车，直达游乐场开一桌',         type: 'move', to: 20, bus: true }
 ];
 
-function drawChance() {
-  return { ...CHANCE[Math.floor(Math.random() * CHANCE.length)], deck: 'chance' };
-}
-function drawChest() {
-  return { ...CHEST[Math.floor(Math.random() * CHEST.length)], deck: 'chest' };
+/**
+ * 按权重从一副牌里抽一张。
+ * @param {Array}  deck       牌堆
+ * @param {string} name       deck 标识（'chance' / 'chest'）
+ * @param {(card:object)=>number} [weightOf] 权重函数；**不传 = 等权**（每张等概率）。
+ *        权重非正 / 非有限的牌会被当成 0；若全为 0 则兜底回退到等权，绝不返回 undefined。
+ */
+function pick(deck, name, weightOf) {
+  const eq = () => ({ ...deck[Math.floor(Math.random() * deck.length)], deck: name });
+  if (typeof weightOf !== 'function') return eq();
+
+  const weights = deck.map((c) => {
+    const w = Number(weightOf(c));
+    return Number.isFinite(w) && w > 0 ? w : 0;
+  });
+  const total = weights.reduce((a, b) => a + b, 0);
+  if (!(total > 0)) return eq();
+
+  let r = Math.random() * total;
+  for (let i = 0; i < deck.length; i++) {
+    r -= weights[i];
+    if (r < 0) return { ...deck[i], deck: name };
+  }
+  return { ...deck[deck.length - 1], deck: name };   // 浮点兜底
 }
 
-module.exports = { CHANCE, CHEST, drawChance, drawChest };
+/** 机会：**等概率**（2 张车票各自 1/18） */
+function drawChance() {
+  return pick(CHANCE, 'chance');
+}
+
+/** 命运：可传权重函数（发财车按贫富浮动），不传则等概率 1/17 */
+function drawChest(weightOf) {
+  return pick(CHEST, 'chest', weightOf);
+}
+
+/** 这张牌是不是「发财车」（引擎据此加权重，别用 type/to 硬判，加了别的 move to 20 会误伤） */
+function isBusCard(card) {
+  return !!(card && card.bus === true);
+}
+
+module.exports = { CHANCE, CHEST, drawChance, drawChest, isBusCard };

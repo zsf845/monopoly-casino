@@ -1,7 +1,7 @@
 'use strict';
 
 const { BOARD, GROUPS, calcRent, rentOf, ownsFullGroup, groupMembers } = require('./board');
-const { drawChance, drawChest } = require('./cards');
+const { drawChance, drawChest, isBusCard, CHEST } = require('./cards');
 const { newDeck, handValue, isBlackjack } = require('./blackjack');
 
 const DICE_MS = Number(process.env.MP_DICE_MS || 900);   // 骰子动画时长
@@ -134,6 +134,25 @@ const GAMBLE_EXTEND_MS = 30000;       // 下注阶段点一次「延时」往后
 // 🎫 游乐场车票（机会卡抽到的库存道具，个人信息面板里点用）
 const PARK_TICKET_MAX = 3;            // 持有上限：抽到第 4 张就折算成现金
 const PARK_TICKET_CASH = 100;         // 满仓时那张折算多少现金
+
+/**
+ * 🚌 命运「发财车」的动态概率 —— **越穷越容易被送进游乐场**。
+ *
+ * 命运牌堆整体仍是等权的，只有发财车那一张权重浮动：把它的权重直接当成概率 P，
+ * 其余每张拿 (1−P)/(k−1)（k = 命运总张数），归一化后 P 就精确等于目标概率。
+ *
+ * 「穷」怎么量：两个比值各自归一化到 0~1 再取平均，得到 score（**越大越富**）：
+ *   ① 现金占比 cash01 = 现金 ÷ 自己的总资产 —— 越低说明手头越紧；
+ *   ② 相对份额 share01 = (个人总资产 ÷ 全体总资产) ÷ 人均份额 ÷ 2，再压到 0~1
+ *      —— 除以人均份额是为了消掉人数影响（4 人局占 25% 与 2 人局占 50% 都算「正好平均」）。
+ *
+ *   P = PARK_BUS_MAX − (PARK_BUS_MAX − PARK_BUS_MIN) × score
+ *   score 0（一无所有）→ 80%    score 0.5（恰好平均）→ 45%    score 1（遥遥领先）→ 10%
+ *
+ * ⚠️ 想调手感**只改下面这两个常量**，逻辑无需改动。
+ */
+const PARK_BUS_MIN = 0.10;            // 最富时的概率下限
+const PARK_BUS_MAX = 0.80;            // 最穷时的概率上限
 
 /* 互动：丢番茄（纯消费 —— 钱进银行，谁都不收，只为好玩） */
 const TOMATO_COST = 10;               // 单颗番茄的价格
@@ -362,6 +381,45 @@ class Room {
   borrowLimit(p) {
     if (!p || p.bankrupt || p.left || p.loan) return 0;
     return Math.max(0, Math.floor(this.netWorth(p) * BANK_LIMIT_RATIO));
+  }
+
+  /**
+   * 🚌 这次抽命运牌，发财车该占多大权重 —— 返回 PARK_BUS_MIN ~ PARK_BUS_MAX，**越穷越高**。
+   * 只影响发财车那一张，其余 16 张始终彼此等权。公式与取值见 PARK_BUS_* 常量的注释。
+   */
+  parkBusChance(p) {
+    const clamp01 = (v) => (Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0);
+    // 净资产的组分（地产价 / 建房成本）万一缺失会算出 NaN。就地退回「现金」，
+    // 宁可把这人当穷鬼，也不要让 NaN 把概率污染成一个莫名其妙的中间值。
+    const safeWorth = (x) => {
+      const w = this.netWorth(x);
+      return Number.isFinite(w) ? w : Math.max(0, x.money || 0);
+    };
+
+    // ① 现金 ÷ 自己的总资产：净值可能被贷款压到很小甚至为负，除零用 max(1,·) 兜住
+    const worth = safeWorth(p);
+    const cash01 = clamp01((p.money || 0) / Math.max(1, worth));
+
+    // ② 个人总资产 ÷ 全体总资产，再换算成「相对人均的倍数」：人均 → 0.5，两倍人均及以上 → 1
+    const alive = this.alivePlayers();
+    const n = Math.max(1, alive.length);
+    const total = alive.reduce((s, x) => s + Math.max(0, safeWorth(x)), 0);
+    const share = total > 0 ? Math.max(0, worth) / total : 1 / n;   // 全场都没钱 → 就当人均
+    const share01 = clamp01(share / (1 / n) / 2);
+
+    const score = (cash01 + share01) / 2;                    // 越大越富
+    const prob = PARK_BUS_MAX - (PARK_BUS_MAX - PARK_BUS_MIN) * score;
+    return Math.max(PARK_BUS_MIN, Math.min(PARK_BUS_MAX, prob));
+  }
+
+  /**
+   * 给 drawChest 用的权重函数：发财车 = P，其余 16 张各分 (1−P)/16。
+   * 因为权重和恒为 1，归一化后发财车的实际抽中率**精确等于** parkBusChance(p)。
+   */
+  parkBusWeightOf(p) {
+    const prob = this.parkBusChance(p);
+    const each = (1 - prob) / Math.max(1, CHEST.length - 1);
+    return (card) => (isBusCard(card) ? prob : each);
   }
 
   /* ---------------- 玩家进出 ---------------- */
@@ -1606,9 +1664,11 @@ class Room {
 
       case 'chance':
       case 'chest': {
-        const card = tile.type === 'chance' ? drawChance() : drawChest();
+        // 🚌 命运的发财车按玩家贫富动态加权（越穷越容易抽到）；机会始终等权。
+        const isChest = tile.type === 'chest';
+        const card = isChest ? drawChest(this.parkBusWeightOf(p)) : drawChance();
         this.fx({ type: 'card', deck: tile.type, text: card.text });
-        this.log(`${tile.type === 'chance' ? '🎴 机会' : '📦 命运'}：${card.text}`, 'card');
+        this.log(`${isChest ? '📦 命运' : '🎴 机会'}：${card.text}`, 'card');
         await sleep(CARD_MS);
         await this.applyCard(p, card);
         break;
