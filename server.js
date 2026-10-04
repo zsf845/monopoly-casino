@@ -18,7 +18,23 @@ const io = new Server(server, {
 });
 
 app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
-app.get('/healthz', (req, res) => res.json({ ok: true, rooms: rooms.size }));
+/**
+ * 健康检查 / 自检。
+ *
+ * ⚠️ 线上 `/healthz` 被托管平台自己截走了（返回 `{"msg":"Health Checked","data":"Pod alive"}`，
+ * 请求根本到不了应用）—— 所以**对外的那个路径必须是 `/api/status`**；`/healthz` 只在本地跑
+ * 测试时有用（本地没有平台拦截）。两个路径返回同一份内容。
+ *
+ * 发布前先看一眼 `playing` / `humans`：>0 就说明有对局正在进行，这一发会打断它们。
+ */
+function statusPayload() {
+  const list = [...rooms.values()];
+  const playing = list.filter((r) => r.phase === 'playing');
+  const humans = playing.reduce((n, r) => n + r.players.filter((p) => !p.left && !p.isBot).length, 0);
+  return { ok: true, rooms: list.length, playing: playing.length, humans };
+}
+app.get('/api/status', (req, res) => res.json(statusPayload()));
+app.get('/healthz', (req, res) => res.json(statusPayload()));
 
 /** @type {Map<string, Room>} */
 const rooms = new Map();
