@@ -1350,6 +1350,17 @@ input { font-family: inherit; }
   text-align: center; padding: 0 4px;
 }
 .bj-quick b { color: var(--gold); }
+/* 结算横幅：把「等桌主决定要不要再来一把」摆到最显眼处，别让人顺手点了「离席」退桌 */
+.bj-notice {
+  margin-top: 9px; padding: 9px 12px; border-radius: 12px;
+  font-size: 12.5px; line-height: 1.6; text-align: center;
+  color: var(--text); background: rgba(245, 196, 81, .12);
+  border: 1px solid rgba(245, 196, 81, .45);
+}
+.bj-notice b { color: var(--gold); }
+/* 桌主那份：蓝色底，和玩家的金色提示区分开 */
+.bj-notice.host { background: rgba(96, 165, 250, .14); border-color: rgba(96, 165, 250, .5); }
+.bj-notice.host b { color: #93c5fd; }
 /* 回棋盘筹钱中的座位：压暗一点，别让人以为他还没押注 */
 .bj-seat.away { opacity: .62; border-style: dashed; }
 /* 本把没下注、留座观战 */

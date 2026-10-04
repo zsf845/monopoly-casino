@@ -2430,7 +2430,7 @@ function gambleHtml() {
       } else if (broke) {
         betHint = `现金只剩 ${fmt(limit)}，凑够 <b>${fmt(minBet)}</b> 才能下注 —— 点「💰 回棋盘筹钱」抵押 / 拆房 / 挂牌 / 贷款都行`;
       } else if (called) {
-        betHint = `你已跟注 <b>${fmt(seat.stake)}</b> —— 想加价就改上面的数字（已经下注，这一把不能再旁观；想退出牌桌点「离席」）`;
+        betHint = `你已跟注 <b>${fmt(seat.stake)}</b> —— 想加价就改上面的数字（已经下注，这一把不能再旁观、也不能离席，得把它打完）`;
       } else if (seat.sitOut) {
         betHint = `你本把在旁观摩 —— 想回来就点「跟注 <b>${fmt(uni)}</b>」（随时能反悔）`;
       } else if (uni == null) {
@@ -2472,7 +2472,9 @@ function gambleHtml() {
             : ''}
           ${canPass ? '<button class="btn btn-ghost" onclick="bjPass()">本把旁观</button>' : ''}
           <button class="btn btn-blue" onclick="bjAway()">💰 回棋盘筹钱</button>
-          <button class="btn btn-ghost" onclick="bjLeave()">离席</button>
+          ${called
+            ? '<button class="btn btn-ghost" disabled title="你已经下注了，这一把得打完（想退桌等这把结算之后）">离席</button>'
+            : '<button class="btn btn-ghost" onclick="bjLeave()">离席</button>'}
         </div>`;
     } else {
       actions = `
@@ -2500,18 +2502,40 @@ function gambleHtml() {
                  <div class="bj-quick">观战中</div>`;
     }
   } else {
+    // 结算阶段：第 g.round 把刚打完（本桌最多 g.maxRounds 把），等桌主决定要不要再来一把
+    const left = g.maxRounds - g.round;
     if (isOwner) {
       actions = `<div class="mc-actions">
-        ${g.round < g.maxRounds ? '<button class="btn btn-primary" onclick="bjNext()">再来一把</button>' : ''}
+        ${left > 0 ? '<button class="btn btn-primary" onclick="bjNext()">再来一把</button>' : ''}
         <button class="btn btn-ghost" onclick="bjCloseTable()">散场</button>
       </div>`;
     } else {
-      // 本把没下注的人：给「关闭」（他这把手气没参与，离席会退座位，不该鼓励）
-      const canLeave = seat && !seat.sitOut;
+      // 非桌主：主按钮是「关闭窗口」（只收起面板、不退座位），「离席」降到次要位置并写清后果。
+      // 以前这里唯一的按钮就是「离席」—— 玩家想关掉窗口只能点它，等于被逼着退出牌桌。
+      const canLeave = !!seat && left > 0;
       actions = `<div class="mc-actions">
-        ${canLeave ? '<button class="btn btn-ghost" onclick="bjLeave()">离席</button>' : '<button class="btn btn-ghost" onclick="bjClose()">关闭</button>'}
+        <button class="btn btn-primary" onclick="bjClose()">关闭窗口</button>
+        ${canLeave ? '<button class="btn btn-ghost" onclick="bjLeave()" title="退出牌桌：下一把不再带你（本把赢的照拿）">离席（退出下一把）</button>' : ''}
       </div>
-      <div class="bj-quick">${seat && seat.sitOut ? '本把没下注，没输也没赢 —— 下一把可以重新押' : (g.round < g.maxRounds ? '等桌主决定要不要再来一把' : '本轮已结束')}</div>`;
+      <div class="bj-quick">${!seat
+        ? '你人不在牌桌上 —— 看完结果关掉就行'
+        : seat.sitOut
+          ? '本把没下注，没输也没赢 —— 等桌主决定，下一把可以重新押'
+          : '等桌主决定要不要再来一把 —— 想接着玩就等着，别点「离席」（那是退出牌桌）'}</div>`;
+    }
+  }
+
+  // 结算横幅：把「等桌主决定 / 本轮已打完」摆在最显眼处，别让人顺手点了离席
+  let notice = '';
+  if (g.phase === 'result') {
+    const left = g.maxRounds - g.round;
+    const hostName = seatName(g.ownerId);
+    if (left > 0) {
+      notice = isOwner
+        ? `<div class="bj-notice host">🎬 第 ${g.round}/${g.maxRounds} 把结束 —— 你来决定：<b>再来一把</b>（还剩 ${left} 把）或 <b>散场</b></div>`
+        : `<div class="bj-notice">🎬 第 ${g.round}/${g.maxRounds} 把结束 —— 等 <b>${esc(hostName)}</b> 决定要不要再来一把（还剩 ${left} 把）<br>想接着玩就等着，<b>先别点离席</b></div>`;
+    } else {
+      notice = `<div class="bj-notice">🏁 本轮 ${g.maxRounds} 把已全部打完 —— 等 <b>${esc(hostName)}</b> 散场收摊</div>`;
     }
   }
 
@@ -2542,6 +2566,7 @@ function gambleHtml() {
         ${myProg.open
           ? `这一桌最多 ${jp.rounds} 把，赢够 ${jp.wins} 把就领走全部奖池`
           : `（只有自己踩中那次才计数）下次踩中游乐场重新数，赢 ${jp.wins} 把领走全部奖池`}</div>
+      ${notice}
       ${actions}
     </div>`;
 }
@@ -2571,7 +2596,7 @@ function bjBet() {
   const v = inp ? Number(inp.value) : 0;
   socket.emit('gamble:bet', Number.isFinite(v) ? Math.max(0, Math.floor(v)) : 0);
 }
-function bjClose() { gambleDismissed = true; gambleOpen = false; stopBjTicker(); closeModal(); }
+function bjClose() { gambleDismissed = true; gambleOpen = false; stopBjTicker(); closeModal(); renderBackTableFab(); }
 
 /**
  * 「回棋盘筹钱」：把 21 点弹窗收起来，回主界面去抵押 / 拆房 / 挂牌 / 贷款。
@@ -2646,8 +2671,10 @@ function maybeGamble() {
     return;
   }
   const mySeat = (g.seats || []).find((s) => s.playerId === myId) || null;
-  // 必办待办只算「这一把真在玩的人」：本把没下注的座位只是旁观，允许他关掉不看
-  const mustAct = !!mySeat && !mySeat.sitOut;
+  // 必办待办只算「这一把真在玩的人」：本把没下注的座位只是旁观，允许他关掉不看。
+  // ⚠️ 结算阶段一律不算必办：那时只有桌主需要决定「再来一把 / 散场」，
+  //    把已下注的人锁在弹窗里，他就只剩「离席」一个能点的按钮 —— 一顺手就退了牌桌。
+  const mustAct = !!mySeat && !mySeat.sitOut && g.phase !== 'result';
   if (mustAct && !gambleAway) gambleDismissed = false;
   // 在座玩家主动「回棋盘筹钱」→ 弹窗不顶回来，改由右下角浮标回桌
   if (gambleAway) { renderBackTableFab(); return; }

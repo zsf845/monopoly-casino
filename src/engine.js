@@ -1887,7 +1887,7 @@ class Room {
    * 本把旁观（不押）。**只有「别人把注额定下来了、自己还没跟上」时才给**：
    * · 注额还没定（g.stake == null）→ 谁都不能溜：定注权归桌主，全桌等他把注额定下来；
    * · 你已经定注 / 跟注 / 加价（stake 跟上了当前水位）→ **不能旁观** ——
-   *   下过注就得把这一把打完（想退出牌桌请点「离席」，那是把座位交出去）。
+   *   下过注就得把这一把打完，中途连「离席」都不给（想退桌请等这把结算之后）。
    * 所以「旁观」实际就是**跟不上加价**的那条明路：不点它，你就会一直挂着「没确认」，桌主开不了牌。
    * 旁观之后还能反悔：点「跟注」就回到牌局（gambleBet 会把 sitOut 清掉）。
    */
@@ -1896,7 +1896,7 @@ class Room {
     const seat = this.gambleSeat(playerId);
     if (!g || g.type !== 'gamble' || !seat || seat.sitOut || g.phase !== 'bet') return;
     if (g.stake == null) return this.io.to(this.id).emit('toast', '注额还没定下来 —— 等桌主定注，大家都还不能旁观');
-    if (seat.stake != null) return this.io.to(this.id).emit('toast', '你已经下注了，这一把不能旁观（想退出牌桌点「离席」）');
+    if (seat.stake != null) return this.io.to(this.id).emit('toast', '你已经下注了，这一把不能旁观 —— 得把这一把打完（想退桌等结算之后）');
     const p = this.getPlayer(playerId);
     seat.stake = null;
     seat.sitOut = true;
@@ -2158,6 +2158,16 @@ class Room {
     g.round++;
     g.phase = 'result';
     this.refreshGambleTimer(GAMBLE_RESULT_MS);
+    // 每把结束都喊一嗓子：还有下一把，等桌主决定 —— 免得有人顺手点了「离席」退桌
+    const leftRounds = g.maxRounds - g.round;
+    const others = g.seats.filter((s) => s.playerId !== g.ownerId);
+    if (leftRounds > 0 && others.length) {
+      const host = this.getPlayer(g.ownerId);
+      this.io.to(this.id).emit(
+        'toast',
+        `第 ${g.round}/${g.maxRounds} 把结束 —— 等 ${host ? host.name : '桌主'} 决定要不要再来一把（还剩 ${leftRounds} 把）`
+      );
+    }
   }
 
   /** 再来一把：只有开桌的人能决定；破产 / 退场的人自动离席 */
@@ -2191,7 +2201,9 @@ class Room {
 
   /**
    * 离席：
-   * - 玩到一半离席 = 自动停牌（本金不会凭空没收），牌桌继续；
+   * - **下过注的人这一把必须打完**：下注 / 比点阶段都不许走 —— 定完注就反悔等于掀桌子，
+   *   发完牌跑路更糟（注金已经扣了，退了座位这笔钱就白花）。想退桌等这把结算之后；
+   * - 没下注的（还没表态 / 本把旁观）随时能走，本来就没他什么事；
    * - 开桌的人离席 → 牌桌交给下一位，没人接手才散场。
    */
   gambleLeave(playerId) {
@@ -2200,7 +2212,12 @@ class Room {
     const seat = this.gambleSeat(playerId);
     if (!g || g.type !== 'gamble' || !seat) return;    // 旁观者：只是关掉自己那张视图
     const p = this.getPlayer(playerId);
-    if (g.phase === 'play' && !seat.stood) { seat.stood = true; this.checkGambleTable(); }
+    // 下过注就不许中途跑：下注阶段定完注反悔、比点阶段发完牌跑路，一律顶回
+    if (seat.stake != null && (g.phase === 'bet' || g.phase === 'play')) {
+      return this.io.to(this.id).emit('toast', g.phase === 'bet'
+        ? '你已经跟注了，这一把得打完 —— 想退桌等这把结算之后'
+        : '牌已经发了，这一把打完才能离席');
+    }
 
     const others = g.seats.filter((s) => s.playerId !== playerId);
     // 桌主离席就移交，别把还在玩的人一起赶走；只剩他自己就直接散场
