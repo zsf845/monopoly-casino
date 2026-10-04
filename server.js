@@ -291,6 +291,12 @@ io.on('connection', (socket) => {
     if (!joined) return;
     const room = getRoom(joined.code);
     if (!room) return;
+    // ⚠️ 只有「这条连接正好是他当前那条」才算掉线。
+    //    socket.io 每次重连都是新连接，而旧连接的 disconnect 要等 ping 超时（默认 20 秒）才到 ——
+    //    弱网重连 / 切后台 / WiFi↔4G / 同 token 多开时，都会出现「新连接已经 join 完、旧连接的
+    //    disconnect 才来」。这时候无脑标掉线，会把一个还好好在线的人打成掉线：界面显示「💤 掉线」、
+    //    游乐场等功能失效（isManual 要 connected），连房主身份都会被 hostId 顺延给下一个人。
+    if (!room.isCurrentSocket(joined.playerId, socket.id)) return;
     const result = room.markDisconnected(joined.playerId, false);
     if (result === 'empty') {
       room.clearTimers();

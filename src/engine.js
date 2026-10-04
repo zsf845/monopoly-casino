@@ -471,6 +471,28 @@ class Room {
     return p;
   }
 
+  /**
+   * 这条连接是否**还是**该玩家当前那条（socket.io 换连接时，旧连接的 disconnect 会晚到）。
+   *
+   * 为什么必须有这个判断：socket.io 每次重连都是**一条全新的连接**（新 socket.id），
+   * 而 `attachSocket` 已经把它认成了玩家当前那条；可旧 socket 要等服务端 ping 超时（默认 20 秒）
+   * 才会触发 disconnect —— 弱网重连、手机切后台、WiFi↔4G 切换、同 token 多开（同浏览器两个标签页）
+   * 都会出现「新连接已经 join 完、旧连接的 disconnect 才到」。这时如果无脑标掉线，
+   * 一个**还好好在线**的人会被打成掉线：
+   *   · 界面上显示「💤 掉线」（state.players[].connected === false）；
+   *   · `isManual()` 变 false → 游乐场开不了桌、回合倒计时不给他挂、AI 还会替他出手；
+   *   · **房主身份被夺走** —— `hostId` 是动态 getter（取第一个「在线」真人），会顺延给下一个人。
+   *
+   * 返回 true = 这条就是当前连接（真掉线，该标）；false = 被新连接顶替过的旧连接（忽略）。
+   * `p.socketId` 为空是理论上到不了的情况，保守返回 true —— 宁可漏放，不可漏标真掉线。
+   */
+  isCurrentSocket(playerId, socketId) {
+    const p = this.getPlayer(playerId);
+    if (!p) return false;
+    if (!p.socketId) return true;
+    return p.socketId === socketId;
+  }
+
   markDisconnected(playerId, force = false) {
     const p = this.getPlayer(playerId);
     if (!p) return;
