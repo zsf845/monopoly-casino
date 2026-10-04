@@ -1669,6 +1669,7 @@ class Room {
       minBet: GAMBLE_MIN_BET,         // ¥50 起押
       minPlayers: GAMBLE_MIN_PLAYERS, // 庄家算一个对手，所以 1
       stake: null,                    // 全桌统一注额（谁押得多就抬到那个数）
+      lastStake: null,                // 上一把的注额：**每把重定**，只留着给前端预填（gambleNext 不清它）
       phase: 'bet',                   // bet | play | result
       dealer: [],                     // 庄家手牌（dealerHidden 时只露第一张）
       dealerHidden: true,
@@ -1865,16 +1866,18 @@ class Room {
       // （到点由 timeoutGamble 兜底），或者他点「离席」把桌子交出去（gambleLeave 会移交 ownerId）。
       if (playerId !== g.ownerId) {
         const host = this.getPlayer(g.ownerId);
-        return this.io.to(this.id).emit('toast', `等 ${host ? host.name : '桌主'} 定注（注额由踩中游乐场的人定）`);
+        return this.io.to(this.id).emit('toast', `等 ${host ? host.name : '桌主'} 定注（每一把都由踩中游乐场的人重新定）`);
       }
       g.stake = bet;                                   // 桌主定注
+      g.lastStake = bet;                               // 记住这一把的数额（下一把预填用）
       seat.stake = bet;
-      this.log(`🎡 ${p.name} 定下本桌注额 ¥${bet}`, 'action');
+      this.log(`🎡 ${p.name} 定下这一把的注额 ¥${bet}`, 'action');
     } else if (bet <= cur) {
       seat.stake = cur;                                // 跟注：全桌以最高者为准
       this.log(`🎡 ${p.name} 跟注 ¥${cur}`, 'action');
     } else {
       g.stake = bet;                                   // 加价：其他人要重新跟注
+      g.lastStake = bet;
       for (const s of g.seats) s.stake = s.playerId === playerId ? bet : null;
       this.log(`🎡 ${p.name} 把注额抬到 ¥${bet}，其他人要重新跟注`, 'action');
       this.io.to(this.id).emit('toast', `${p.name} 把本桌注额抬到 ¥${bet}，请其他人跟注`);
@@ -2183,19 +2186,25 @@ class Room {
     });
     if (!g.seats.length) return this.finishGamble();
     for (const s of g.seats) {
-      // 上一把没跟注的人坐回来了：清掉旁观标记，重新跟注（统一注额沿用本桌的）
+      // 上一把没跟注的人坐回来了：清掉旁观标记，重新跟注
       s.stake = null; s.sitOut = false;
       s.hand = []; s.stood = false; s.bust = false; s.result = null; s.profit = 0;
     }
     g.dealer = []; g.dealerHidden = true;       // 新一把的庄家手牌
     g.dealerResult = null; g.dealerTake = 0;
+    // ★ 每把都由桌主重新定注：注额清空（上把数额留在 lastStake，前端拿它预填，点一下就能沿用）
+    g.stake = null;
     g.phase = 'bet';
     this.refreshGambleTimer(GAMBLE_BET_MS);
+    const host = this.getPlayer(g.ownerId);
+    const hostName = host ? host.name : '桌主';
     this.log(
-      `🎡 第 ${g.round + 1} 把，请下注` +
-      (g.stake != null ? `（本桌统一注额 ¥${g.stake}，点「跟注」或加价）` : `（下限 ¥${GAMBLE_MIN_BET}）`),
+      `🎡 第 ${g.round + 1} 把，等 ${hostName} 重新定注` +
+      (g.lastStake != null ? `（上一把 ¥${g.lastStake}，沿用就点一下）` : `（下限 ¥${GAMBLE_MIN_BET}）`),
       'info'
     );
+    // 非桌主的「跟注」这会是灰的（注额还没定），喊一嗓子免得他们以为是卡住了
+    this.io.to(this.id).emit('toast', `第 ${g.round + 1}/${g.maxRounds} 把 —— 等 ${hostName} 重新定注，定完你就能跟注`);
     this.sendState();
   }
 
