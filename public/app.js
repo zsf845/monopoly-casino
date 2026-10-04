@@ -167,6 +167,30 @@ function updateResumeBtn() {
   if (sub && rid) sub.textContent = `房间 ${rid} · 回到刚才的牌桌，不用重新加入`;
 }
 
+/** 本地是不是正停在一局对局里（不是停在大厅）—— 用来判断「房间没了」要不要把人请出来 */
+function inLiveGame() {
+  return !!S && !!S.phase && S.phase !== 'lobby';
+}
+
+/**
+ * 「这一局已经不在服务器上了」的专用弹窗。
+ *
+ * 为什么会走到这里：服务端重启过（发版 / 崩溃），而这个房间没能从快照里恢复（或者这局早就散了）。
+ * 以前这里只弹一条 toast 就完事，界面还停在旧棋盘上 —— 倒计时不动、点什么服务端都「查无此房」，
+ * 玩家看到的完全是「卡死」，只能自己刷新页面。现在明确告诉他发生了什么、下一步点哪里。
+ */
+function showRoomLostModal() {
+  const rid = roomId || '—';
+  openModal(`
+    <h3 class="mc-title">🔌 这一局已经不在服务器上了</h3>
+    <p class="mc-sub">房间 <b>${esc(String(rid))}</b> 已失效 —— 服务端刚重启过，这一局没能接回来。</p>
+    <p class="mc-sub">继续停在这里的话，界面上点什么都不会有反应。</p>
+    <div class="mc-actions" style="margin-top:14px">
+      <button class="btn btn-primary" onclick="location.replace(location.pathname)">回首页重开一局</button>
+    </div>
+  `, { locked: true });
+}
+
 /** 有存档就自动回到原来的房间；房间已散场则清掉存档，免得首页挂着一条回不去的入口 */
 function tryResumeRoom(firstLoad) {
   // 服务端只认最近一次 bind 的 socketId，所以【换了一条连接就必须重新 join 一次】，
@@ -181,9 +205,13 @@ function tryResumeRoom(firstLoad) {
     resuming = false;
     if (res && !res.error) {
       joinedSocketId = socket.id;
+      // restored：服务端刚重启过（多半是发版），这一局是从快照接回来的 → 说明白，别让人以为掉线了
+      if (res.restored) return toast('服务端刚更新过，这一局已经自动接回来了', 'good');
       return toast(firstLoad ? '已回到上一局' : '已重新连接', 'good');
     }
     forgetRoom();
+    // 房间没了，而我们本地还停在一局里 → 必须把人从那张冻结的旧棋盘里请出来
+    if (inLiveGame()) return showRoomLostModal();
     if (!firstLoad) toast('原来的房间已经结束了', 'bad');
   });
 }
@@ -234,7 +262,7 @@ $('#btnResume').onclick = () => {
   if (!socket.connected) socket.connect();
   localStorage.setItem('mpg_name', myName());
   socket.emit('room:join', { roomId: rid, token: tk, name: myName(), emoji: pickedAvatar }, (res) => {
-    if (res && res.error) { forgetRoom(); return toast(res.error, 'bad'); }
+    if (res && res.error) { forgetRoom(); return inLiveGame() ? showRoomLostModal() : toast(res.error, 'bad'); }
     afterEnter(res);
   });
 };

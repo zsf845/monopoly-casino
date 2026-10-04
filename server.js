@@ -4,8 +4,9 @@ const path = require('path');
 const http = require('http');
 const express = require('express');
 const { Server } = require('socket.io');
-const { Room, MAX_PLAYERS } = require('./src/engine');
+const { Room, MAX_PLAYERS, SNAPSHOT_VERSION } = require('./src/engine');
 const { BOARD, GROUPS } = require('./src/board');
+const store = require('./src/store');
 
 const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
@@ -18,7 +19,24 @@ const io = new Server(server, {
 });
 
 app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
-app.get('/healthz', (req, res) => res.json({ ok: true, rooms: rooms.size }));
+/**
+ * 健康检查。发布前先看一眼 `playing` / `humans`：>0 就说明有对局正在进行，
+ * 这一发会打断它们（有了快照之后能接回来，但仍会断线一两秒）。
+ */
+app.get('/healthz', (req, res) => {
+  const list = [...rooms.values()];
+  const playing = list.filter((r) => r.phase === 'playing');
+  const humans = playing.reduce((n, r) => n + r.players.filter((p) => !p.left && !p.isBot).length, 0);
+  res.json({
+    ok: true,
+    rooms: list.length,
+    playing: playing.length,
+    humans,
+    snapEnabled: SNAP_ENABLED,
+    boot,                       // 本次启动恢复了几个房间、读的是哪份快照
+    snap: SNAP_ENABLED ? store.info() : null,   // 快照落在哪、多新（ageMs=null 表示那个目录还没有文件）
+  });
+});
 
 /** @type {Map<string, Room>} */
 const rooms = new Map();
@@ -36,6 +54,57 @@ function getRoom(code) {
   return rooms.get(String(code || '').toUpperCase());
 }
 
+/* ---------------- 状态快照：让发版不打断正在进行的对局 ----------------
+   根因：房间全在内存里（上面那个 Map），发版一换进程就全没了 —— 玩家界面还挂着旧棋盘，
+   点什么服务端都「查无此房」，表现就是卡死。这里做两件事：
+     · 状态一变就把快照落盘（sendState 是「状态变了」的唯一统一出口，包一层就够）；
+     · 启动时先把快照读回来重建房间，玩家靠手里的 token 自动重连回座位。
+   细节（为什么写两处目录、为什么不能放 public/）见 src/store.js。
+
+   本地调试可以 MP_SNAP=0 关掉，免得旧对局被反复恢复出来。 */
+const SNAP_ENABLED = process.env.MP_SNAP !== '0';
+const SNAP_DEBOUNCE_MS = Number(process.env.MP_SNAP_DEBOUNCE_MS || 500);
+const SNAP_MAX_AGE_MS = Number(process.env.MP_SNAP_MAX_AGE_MS || 30 * 60 * 1000);
+let snapTimer = null;
+let snapBusySkips = 0;
+const boot = { at: Date.now(), restored: 0, snapshot: null };
+
+function collectSnapshots() {
+  const out = [];
+  snapBusySkips = 0;
+  for (const room of rooms.values()) {
+    // 动画中间态不落盘：busy 期间是「掷了骰子还没走完」这种半截状态，存下来再恢复会变成
+    //「骰子已经掷了、人却没动」的鬼局。跳过它，保留上一份干净的快照。
+    if (room.busy) { snapBusySkips++; continue; }
+    // 一个真人都没有的房间（纯机器人 / 人都走光了）不值得存
+    if (!room.players.some((p) => !p.left && !p.isBot)) continue;
+    out.push(room.toSnapshot());
+  }
+  return out;
+}
+
+function flushSnapshots() {
+  if (snapTimer) { clearTimeout(snapTimer); snapTimer = null; }
+  if (!SNAP_ENABLED) return;
+  const list = collectSnapshots();
+  if (list.length === 0 && snapBusySkips > 0) return;   // 全是动画中间态 → 保留上一份快照
+  const r = store.save({ v: SNAPSHOT_VERSION, rooms: list });
+  if (!r.ok) console.error('[snapshot] 所有落盘目标都失败了');
+}
+
+function scheduleSnapshot() {
+  if (!SNAP_ENABLED || snapTimer) return;      // 已经在排队就等它跑，别重复排
+  snapTimer = setTimeout(flushSnapshots, SNAP_DEBOUNCE_MS);
+}
+
+/** 房间入册。顺手把 sendState 包一层：它是「状态变了」的唯一统一出口，拿它触发落盘最省事 */
+function registerRoom(room) {
+  rooms.set(room.id, room);
+  const orig = room.sendState.bind(room);
+  room.sendState = () => { orig(); scheduleSnapshot(); };
+  return room;
+}
+
 // 清理空房间 + 掉线的大厅玩家
 setInterval(() => {
   for (const [code, room] of rooms) {
@@ -49,6 +118,18 @@ setInterval(() => {
     }
   }
 }, 30000);
+
+// 兜底心跳：万一某次状态变化没走 sendState（只补了日志之类），也能在 10 秒内落一次盘
+setInterval(() => { if (rooms.size) scheduleSnapshot(); }, 10000);
+
+// 发版一般是先 SIGTERM 再收进程；抓住这一下再存一次，把最后几步操作也保住
+// （即使被 SIGKILL 硬杀，debounce 落盘也最多只丢半秒）
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    try { flushSnapshots(); } catch (err) { /* 退出路上别再抛了 */ }
+    process.exit(0);
+  });
+}
 
 io.on('connection', (socket) => {
   socket.emit('meta', { board: BOARD, groups: GROUPS, maxPlayers: MAX_PLAYERS });
@@ -65,8 +146,7 @@ io.on('connection', (socket) => {
 
   socket.on('room:create', ({ name, emoji, color, token } = {}, cb) => {
     const code = newCode();
-    const room = new Room(code, io);
-    rooms.set(code, room);
+    const room = registerRoom(new Room(code, io));
     const { player, error } = room.addPlayer({ name, emoji, color, token });
     if (error) return cb && cb({ error });
     bind(room, player);
@@ -84,7 +164,8 @@ io.on('connection', (socket) => {
         // attachSocket 会把 connected 恢复成 true，并在「正好轮到他」时把回合倒计时补回来
         room.attachSocket(token, socket.id);
         bind(room, exist);
-        return cb && cb({ ok: true, roomId: room.id, token: exist.token, reconnected: true });
+        // restored：这一局是刚从快照里接回来的（服务端刚重启过）→ 客户端给一句更贴切的提示
+        return cb && cb({ ok: true, roomId: room.id, token: exist.token, reconnected: true, restored: !!room.restoredFromSnapshot });
       }
     }
 
@@ -178,7 +259,10 @@ io.on('connection', (socket) => {
   function withRoom(fn) {
     if (!joined) return;
     const room = getRoom(joined.code);
-    if (!room) return;
+    // 房间没了（最常见：服务端刚发版重启，而这个房间不在快照里）→ 必须出声。
+    // 以前这里直接 return，玩家的每次点击都被静默吞掉，界面上毫无反应 —— 那就是「卡死」的体感，
+    // 而且从日志里完全看不出发生过什么。现在至少给一条提示，客户端也会把人从旧棋盘里请出来。
+    if (!room) return socket.emit('toast', '这个房间已经结束了，请回到首页重新开始');
     try {
       fn(room);
     } catch (err) {
@@ -201,8 +285,39 @@ io.on('connection', (socket) => {
   });
 });
 
+/* 启动先读快照：把上一个进程还在进行的对局重建出来。
+   这是「发版不影响对局」最关键的一步 —— 必须赶在 listen 之前跑完（这里是同步的），
+   否则客户端一重连上来就可能撞上「房间还不存在」。
+   玩家那边不用做任何事：socket 自动重连时会带 token 重新 room:join，attachSocket 把他接回原座位。 */
+(function restoreRooms() {
+  if (!SNAP_ENABLED) return;
+  const snap = store.load(SNAPSHOT_VERSION);
+  if (!snap || !snap.rooms.length) return;
+  const age = Date.now() - snap.savedAt;
+  boot.snapshot = { savedAt: snap.savedAt, ageMs: age, count: snap.rooms.length, from: snap.from };
+  if (age > SNAP_MAX_AGE_MS) {
+    console.log(`[snapshot] 快照太旧（${Math.round(age / 60000)} 分钟前），不恢复`);
+    return;
+  }
+  for (const s of snap.rooms) {
+    try {
+      if (!s || s.v !== SNAPSHOT_VERSION) continue;
+      const room = registerRoom(Room.fromSnapshot(io, s));
+      room.restoredFromSnapshot = true;      // 让重连进来的玩家收到一句「服务端刚更新过，已自动接回」
+      room.log('🔄 服务端刚重启过，这一局已自动接回（倒计时补了时）', 'warn');
+      room.armAfterRestore();
+      boot.restored++;
+    } catch (err) {
+      console.error('[snapshot] 恢复房间失败', s && s.id, err);
+    }
+  }
+  console.log(`[snapshot] 已恢复 ${boot.restored} 个房间（快照在 ${Math.round(age / 1000)} 秒前）`);
+})();
+
 server.listen(PORT, HOST, () => {
   console.log(`\n  🎲 大富翁联机服务器已启动`);
   console.log(`  本机访问:  http://localhost:${PORT}`);
-  console.log(`  同一 WiFi 下手机/电脑可用本机 IP 访问\n`);
+  console.log(`  同一 WiFi 下手机/电脑可用本机 IP 访问`);
+  if (SNAP_ENABLED) console.log(`  对局快照: ${store.dirs().join(', ')}${boot.restored ? ` · 已接回 ${boot.restored} 局` : ''}`);
+  console.log('');
 });

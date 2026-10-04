@@ -138,6 +138,12 @@ const TOMATO_BULK = 10;               // 「🍅×10」一次连丢几颗（只�
 const TOMATO_COOLDOWN_MS = 1500;      // 单颗投掷后要等多久才能再丢（防连点刷屏）
 const TOMATO_BULK_COOLDOWN_MS = 8000; // 连丢一整串之后的间隔：够动画飞完，也够别人喘口气
 
+/* 状态快照：让对局扛过一次「发版 / 进程重启」（详见 Room.toSnapshot 的注释） */
+const SNAPSHOT_VERSION = 1;   // 状态结构版本：对不上就整份丢弃，宁可重开也别带着半套字段跑
+// 重启后的「重连窗口」：这几秒内不排任何代打。Socket.IO 重连只要几百毫秒到几秒，
+// 真人一般 2~3 秒内就连齐了（连齐还会提前结束窗口，见 maybeEndRestoreGrace）。
+const RESTORE_GRACE_MS = Number(process.env.MP_RESTORE_GRACE_MS || 15000);
+
 const AVATARS = ['🐼', '🦊', '🐯', '🐰', '🐨', '🐵', '🦁', '🐸', '🦢', '🀄️', '🐷', '🛵', '🎱'];
 // 玩家色盘：刻意避开红/绿色系 —— 绿色专供普通房屋(#4ade80)、红色专供旅馆(#f87171)，
 // 否则地皮上的业主色环会和建筑标识撞色。（旧的 #f43f5e 红 / #22c55e 绿 / #84cc16 黄绿已移除）
@@ -184,6 +190,7 @@ class Room {
     this.turnMs = TURN_MS;      // 进度条的满格时长（延时后会变大）
     this.turnStart = 0;         // 本回合倒计时起始时刻（算进度条比例用）
     this.turnExtends = 0;       // 本回合点了几次「延时」
+    this.restoreGraceUntil = null; // 重启后的「重连窗口」截止时刻：这之前不代打（见 maybeEndRestoreGrace）
     this.autoTurnOnly = null;   // 回合超时兜底：只把「这一个回合」交给 AI 走完的玩家 id
     this.listings = [];         // 挂牌出售：{ tile, sellerId, price, at }，一块地最多一条
     this.difficulty = DEFAULT_DIFFICULTY;   // 人机难度：'casual' | 'standard'，房主在大厅切换
@@ -445,6 +452,7 @@ class Room {
       this.ensureTurnTimer();
       this.scheduleAutoPlay();
     }
+    this.maybeEndRestoreGrace();   // 真人都连齐了 → 立刻解除「重启后不代打」的窗口
     return p;
   }
 
@@ -561,6 +569,144 @@ class Room {
     this.timer = null; this.autoTimer = null; this.buildTimer = null; this.turnTimer = null;
     this.gambleTimer = null;
     this.turnDeadline = null;
+  }
+
+  /* ---------------- 状态快照：扛过一次「发版 / 进程重启」 ----------------
+     背景：房间全在内存里（server.js 的 `const rooms = new Map()`），进程一换就全没了 ——
+     所以每次发版，正在打的对局都会直接卡死（玩家界面还挂着旧棋盘，点什么服务端都查无此房）。
+
+     解法：把「可变状态」整套 dump 成 JSON 落盘，新进程起来先读盘重建房间，
+     玩家靠手里的 token 自动重连回座位，对局从原处继续（详见 src/store.js）。
+
+     两条铁律：
+     1. **只 dump 状态，不 dump 句柄**。定时器 / socket 都是进程内的东西：重建后一律按
+        绝对 deadline 重算剩余时间再排表（armAfterRestore），绝不把旧句柄带过来。
+     2. **结构版本对不上就整份丢弃**。宁可让一局重开，也不要带着半套字段（比如少个 board）
+        跑起来 —— 那种错会以「诡异的玩法 bug」形式冒出来，比直接重开难查十倍。
+  */
+
+  toSnapshot() {
+    return {
+      v: SNAPSHOT_VERSION,
+      id: this.id,
+      savedAt: Date.now(),
+      phase: this.phase,
+      createdAt: this.createdAt,
+      // socketId 是进程内的连接句柄，重启后必然失效；connected 一律存 false，等玩家自己连回来。
+      // token 必须留着 —— 那是玩家重连回座位的唯一凭据。
+      players: this.players.map((p) => ({ ...p, socketId: null, connected: false })),
+      board: this.board,
+      turnIndex: this.turnIndex,
+      round: this.round,
+      dice: this.dice,
+      pot: this.pot,
+      pending: this.pending,          // build / gamble 自带绝对 deadline，可以直接重排
+      doublesCount: this.doublesCount,
+      canRollAgain: this.canRollAgain,
+      logs: this.logs.slice(-60),
+      chats: this.chats.slice(-60),
+      turnDeadline: this.turnDeadline,
+      turnMs: this.turnMs,
+      turnStart: this.turnStart,
+      turnExtends: this.turnExtends,
+      autoTurnOnly: this.autoTurnOnly,
+      listings: this.listings,
+      difficulty: this.difficulty,
+      settlingLoan: this.settlingLoan,
+      mode: this.mode,
+      gambleSeq: this.gambleSeq,
+      deck: this.deck,                // 牌堆顺序也要存：不存的话重启后剩下的牌会重排，等于换了副牌
+      deckTop: this.deckTop,
+      gm: this.gm,
+    };
+    // 注意：这里返回的是活对象的引用，调用方必须**立刻** JSON.stringify（store.save 就是这么做的），
+    // 否则之后发生的状态变化会渗进这份快照里。
+  }
+
+  /**
+   * 从快照重建房间。io 由调用方注入（快照里没有、也不该有进程内对象）。
+   * 这里**不排任何定时器** —— 重排交给 armAfterRestore()，因为它必须等 io / rooms 都装好之后再做。
+   */
+  static fromSnapshot(io, snap) {
+    const r = new Room(snap.id, io);
+    r.phase = snap.phase || 'lobby';
+    r.createdAt = snap.createdAt || Date.now();
+    r.players = (snap.players || []).map((p) => ({
+      ...p,
+      socketId: null,
+      connected: false,               // 进程刚起来，谁都还没连上
+      disconnectedAt: Date.now(),
+    }));
+    r.board = snap.board || r.board;
+    r.turnIndex = snap.turnIndex || 0;
+    r.round = snap.round || 1;
+    r.dice = snap.dice || [0, 0];
+    r.pot = snap.pot || 0;
+    r.pending = snap.pending || null;
+    r.doublesCount = snap.doublesCount || 0;
+    r.canRollAgain = !!snap.canRollAgain;
+    r.logs = snap.logs || [];
+    r.chats = snap.chats || [];
+    r.turnDeadline = snap.turnDeadline || null;
+    r.turnMs = snap.turnMs || TURN_MS;
+    r.turnStart = snap.turnStart || 0;
+    r.turnExtends = snap.turnExtends || 0;
+    r.autoTurnOnly = snap.autoTurnOnly || null;
+    r.listings = snap.listings || [];
+    r.difficulty = snap.difficulty || DEFAULT_DIFFICULTY;
+    r.settlingLoan = !!snap.settlingLoan;
+    r.mode = snap.mode || DEFAULT_MODE;
+    r.gambleSeq = snap.gambleSeq || 0;
+    r.deck = snap.deck || [];
+    r.deckTop = snap.deckTop || 0;
+    r.gm = snap.gm || { dice: null, lock: false, byPlayer: {}, deck: null };
+    // ⚠️ 最容易漏、也最致命的一条：busy 是「正在播动画，等定时器收尾」的标记。
+    // 掉电那一刻如果正卡在动画中间，定时器跟着进程没了 —— busy 不清掉，这个房间此后
+    // 谁也动不了（所有操作都被 busy 挡住）= 永久卡死。这里一律清零。
+    r.busy = false;
+    r.aiActing = false;
+    return r;
+  }
+
+  /**
+   * 重启后把「计时」重新接上。状态是死的，定时器必须按绝对 deadline 重算剩余时间再排。
+   *
+   * 关键：刚重启的头十几秒所有人都还没连回来（Socket.IO 重连要几百毫秒到几秒），
+   * 这时候绝不能按「掉线托管」处理 —— 否则一开机 AI 就替真人把回合走了，玩家回来一脸懵。
+   * 所以所有 deadline 一律**下限补时**到 graceMs 之后，再排表；到点那一刻人早就回来了，
+   * 兜底逻辑看到的是「真人在线」，自然不会乱动。大家连齐了还会提前结束窗口。
+   */
+  armAfterRestore(graceMs = RESTORE_GRACE_MS) {
+    const now = Date.now();
+    this.restoreGraceUntil = now + graceMs;     // 这个窗口内不代打（见 scheduleAutoPlay）
+    // 回合倒计时：下限补时（跟 ensureTurnTime 一个套路，turnMs 一起长，进度条比例才不会爆）
+    if (this.turnDeadline && this.turnDeadline - now < graceMs) {
+      this.turnDeadline = now + graceMs;
+      this.turnMs = Math.max(this.turnMs, this.turnDeadline - this.turnStart);
+    }
+    // 面板自带 deadline 的只有 build / gamble（buy / jail / debt 都靠回合倒计时兜底）
+    if (this.pending && this.pending.deadline && this.pending.deadline - now < graceMs) {
+      this.pending.deadline = now + graceMs;
+      this.pending.ms = Math.max(this.pending.ms || 0, graceMs);
+    }
+    if (this.phase !== 'playing') return;
+    if (this.turnDeadline) this.armTurnTimeout();
+    if (this.pending && this.pending.type === 'build') this.armBuildTimeout();
+    if (this.pending && this.pending.type === 'gamble') this.armGambleTimeout();
+    this.scheduleAutoPlay();    // 机器人 / 托管 / 掉线的兜底：窗口内它只会把自己再排一次
+  }
+
+  /**
+   * 重启后所有真人都连回来了 → 提前结束「重连窗口」，游戏立刻继续，不用干等到窗口自然过期。
+   * 由 attachSocket 调用（返回是否真的提前结束了）。
+   */
+  maybeEndRestoreGrace() {
+    if (!this.restoreGraceUntil || Date.now() >= this.restoreGraceUntil) return false;
+    const humans = this.players.filter((p) => !p.left && !p.isBot);
+    if (humans.length === 0 || humans.some((p) => !p.connected)) return false;
+    this.restoreGraceUntil = null;
+    this.scheduleAutoPlay();
+    return true;
   }
 
   /* ---------------- 回合流程 ---------------- */
@@ -730,6 +876,14 @@ class Room {
     if (this.autoTimer) { clearTimeout(this.autoTimer); this.autoTimer = null; }
     const p = this.currentPlayer();
     if (!p) return;
+
+    // 刚重启的「重连窗口」内一律先不代打：人还在重连路上，AI 这一动手他就白丢一个回合。
+    // 到点再重排一次；真人连齐了会提前结束窗口（maybeEndRestoreGrace），不用干等到过期。
+    const wait = (this.restoreGraceUntil || 0) - Date.now();
+    if (wait > 0) {
+      this.autoTimer = setTimeout(() => { this.autoTimer = null; this.scheduleAutoPlay(); }, wait);
+      return;
+    }
 
     const isBot = !!p.isBot;
     const managed = !!p.auto;                                // 主动开启托管中的真人
@@ -2782,6 +2936,11 @@ class Room {
   /** 防止玩家一直不选导致整局卡住：超时自动跳过 */
   armBuildTimeout() {
     if (this.buildTimer) clearTimeout(this.buildTimer);
+    // 按 pending.deadline 算剩余 —— 重启恢复时这个 deadline 可能已经被「补时」推后过，
+    // 再用固定的 BUILD_OFFER_MS 排表，会出现「面板上还剩 12 秒，12 秒后却不动」的鬼状态。
+    const left = this.pending && this.pending.type === 'build' && this.pending.deadline
+      ? Math.max(0, this.pending.deadline - Date.now())
+      : BUILD_OFFER_MS;
     this.buildTimer = setTimeout(() => {
       this.buildTimer = null;
       if (this.phase !== 'playing') return;
@@ -2791,7 +2950,7 @@ class Room {
       this.log(`⏭ ${p ? p.name : '玩家'} 没有加盖，回合继续`, 'info');
       this.sendState();
       this.finishTurnIfReady(this.canRollAgain);
-    }, BUILD_OFFER_MS);
+    }, left);
   }
 
   /**
@@ -3257,6 +3416,8 @@ class Room {
 
 module.exports = {
   Room, MAX_PLAYERS, AVATARS, COLORS, START_MONEY,
+  // 状态快照：版本号给 server/store 做「对不上就丢弃」的校验，窗口时长给测试缩短用
+  SNAPSHOT_VERSION, RESTORE_GRACE_MS,
   // 贷款参数（后续调数值只改这几个；测试也直接从这儿取，避免两边写死不一致）
   BANK_MIN, BANK_RATE, BANK_TERMS, BANK_LIMIT_RATIO
 };
