@@ -671,6 +671,7 @@ function renderPlayers() {
         ${p.isBot ? '<span class="tag bot">🤖 人机</span>' : ''}
         ${p.jail ? `<span class="tag jail">监狱 ${p.jailTurns}/3</span>` : ''}
         ${p.jailCards > 0 ? `<span class="tag card">出狱卡 ×${p.jailCards}</span>` : ''}
+        ${p.parkTickets > 0 ? `<span class="tag card" title="可在个人信息面板使用">🎫 车票 ×${p.parkTickets}</span>` : ''}
         ${p.loan ? `<span class="tag loan" title="银行贷款，还清前不能再借">🏦 欠 ${fmt(p.loan.amount)}</span>` : ''}
         ${p.isHost ? '<span class="tag">房主</span>' : ''}
         ${!p.isBot && p.auto && !p.bankrupt ? '<span class="tag managed">🛡 托管中</span>' : ''}
@@ -716,6 +717,23 @@ function canManageAssets(p) {
   return !!(g && g.type === 'gamble' && (g.seats || []).some((s) => s.playerId === myId));
 }
 
+/**
+ * 🎫 游乐场车票能不能用（与服务端 useParkTicket 的守卫一一对应，只用于交互提示）。
+ * 口径：自己回合 + 还没掷骰 + 没有未处理待办 + 不在监狱。返回 null 表示现在能点。
+ */
+function parkTicketBlockReason(p) {
+  if (!S || !p) return '对局还没开始';
+  if (S.phase !== 'playing') return '对局还没开始';
+  if (p.bankrupt) return '已出局';
+  if (p.id !== myId) return '只能用自己的车票';
+  const cur = S.players[S.turnIndex];
+  if (!cur || cur.id !== myId) return `还没轮到你（等 ${cur ? cur.name : '别人'} 走完）`;
+  if (p.jail) return '在监狱里用不了';
+  if (S.pending) return '先把当前待办处理完';
+  if (S.dice[0]) return '本回合已经掷过骰子了 —— 下一回合掷骰前再用';
+  return null;
+}
+
 /** 与服务端 mortgage() 的守卫保持一致，仅用于交互提示 */
 function mortgageBlockReason(idx) {
   const t = BOARD[idx], cell = S.board[idx];
@@ -741,6 +759,13 @@ function openPlayerInfo(id) {
   if (tomatoCdLeft() > 0) startTomatoTicker();     // 🍅 冷却中：让按钮上的秒数实时走
 }
 
+/** 🎫 用一张游乐场车票：先关面板（好看清棋子一路走到游乐场），再让服务端开桌 */
+function useParkTicket() {
+  socket.emit('park:use');
+  closeModal();
+}
+window.useParkTicket = useParkTicket;
+
 function playerInfoHtml(id) {
   if (!S) return '';
   const p = S.players.find((x) => x.id === id);
@@ -748,6 +773,8 @@ function playerInfoHtml(id) {
 
   const props = S.board.map((c, i) => ({ c, i })).filter((x) => x.c.owner === p.id);
   const canManage = canManageAssets(p);
+  const tickets = p.parkTickets || 0;
+  const ticketReason = p.id === myId && tickets > 0 ? parkTicketBlockReason(p) : null;    // null = 现在能点
   const groups = {};
   props.forEach(({ c, i }) => {
     const t = BOARD[i];
@@ -780,6 +807,7 @@ function playerInfoHtml(id) {
     p.isHost ? '房主' : '',
     p.jail ? `🔒 监狱 ${p.jailTurns}/3` : '',
     p.jailCards > 0 ? `🎟 出狱卡 ×${p.jailCards}` : '',
+    p.parkTickets > 0 ? `🎫 游乐场车票 ×${p.parkTickets}` : '',
     p.bankrupt ? '💀 已出局' : '',
     (!p.isBot && !p.connected && !p.left) ? '💤 托管中' : ''
   ].filter(Boolean).join(' · ') || '正常';
@@ -831,7 +859,11 @@ function playerInfoHtml(id) {
     ${canManage && props.length ? '<p class="mc-sub pi-tip">👆 点任意一块地，就能<b>抵押换钱</b>、<b>赎回</b>、<b>拆房</b>或<b>挂牌出售</b></p>' : ''}
     ${!canManage && props.some((x) => listingOf(x.i)) ? '<p class="mc-sub pi-tip">🏷 带此标记的地正在挂牌出售，点开可以直接买下</p>' : ''}
     ${props.length ? `<div class="pi-groups">${rows}</div>` : '<p class="mc-sub">还没有任何地产</p>'}
+    ${p.id === myId && tickets > 0 ? `<p class="mc-sub pi-tip">🎫 你有 <b>${tickets}</b> 张游乐场车票（上限 ${S.parkTicketMax || 3}）${ticketReason ? ` —— 现在还不能用：${esc(ticketReason)}` : ' —— 现在就能用'}</p>` : ''}
     <div class="mc-actions" style="margin-top:16px">
+      ${p.id === myId && tickets > 0
+        ? `<button class="btn btn-blue" onclick="useParkTicket()"${ticketReason ? ' disabled' : ''} title="${esc(ticketReason || `立刻开一桌 21 点（用后还剩 ${tickets - 1} 张）`)}">🎫 使用车票 ×${tickets}</button>`
+        : ''}
       ${p.id === myId && !p.bankrupt ? '<button class="btn btn-blue" onclick="openBank()">🏦 银行</button>' : ''}
       <button class="btn btn-primary" onclick="closeModal()">知道了</button>
     </div>
@@ -2985,6 +3017,7 @@ function showRules() {
         <ol class="rule-list">
           <li><b>机会 / 命运</b>抽卡；<b>所得税 / 奢侈税</b>进奖池。</li>
           <li><b>游乐场 🎡</b>：停在左上角开一张 <b>21 点</b>牌桌，<b>庄家陪打</b>（注额与全场一致、钱由银行出，16 点以下必补、17 点停牌）—— <b>全场（含庄家）比点数，最大者通吃整池、同点平分</b>。注额<b>全桌统一</b>：谁定得多全桌就跟到那个数，点「跟注」即可（上限 = 当前现金，钱不够可以先抵押 / 贷款 / 卖挂牌筹钱）；<b>其他人也能入座</b>，一个人也能和庄家单挑。一桌最多 <b>3 把</b>，发牌后进不去。钱账：<b>庄家赢 → 玩家注金进奖池</b>；<b>玩家赢 → 直接分走整池，奖池一分不动</b>（不再凭空多出钱）。<b>每次踩中游乐场这一桌里赢够 2 把 → 当场领走全部奖池</b>。</li>
+          <li>两张<b>去游乐场</b>的牌：<b>机会</b>里能抽到「<b>游乐场车票 🎫</b>」—— 存着，轮到自己、掷骰前点开<b>个人信息面板</b>就能用，直接走到游乐场开桌（最多存 3 张，再多抽到折算 ¥100）；<b>命运</b>里能抽到「<b>乘坐发财车，直达游乐场</b>」—— 抽到就走过去开桌。</li>
           <li>进监狱：缴 <b>¥50</b> 保释、用<b>出狱卡</b>、或掷<b>双数</b>出狱；蹲满 3 回合强制缴保释金。在押期间收不到租。</li>
           <li>付不起账时<b>系统不碰你的地</b> —— 租金、税、机会 / 命运卡乃至<b>贷款到期</b>，都一样弹<b>筹钱面板</b>，自己选抵押 / 拆房 / 挂牌，凑够点「<b>付清</b>」。</li>
           <li>欠款期间不能掷骰、不能结束回合；倒计时归零仍未凑齐，系统才代为变卖，还不清就<b>破产出局</b>（资产归债主）。</li>

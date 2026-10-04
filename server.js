@@ -233,6 +233,9 @@ io.on('connection', (socket) => {
   socket.on('bank:loan', (amount) => withRoom((room) => room.borrowLoan(joined.playerId, Number(amount))));
   socket.on('bank:repay', () => withRoom((room) => room.repayLoan(joined.playerId)));
 
+  // 🎫 游乐场车票：机会卡抽到的库存道具，自己回合掷骰前从个人信息面板使用
+  socket.on('park:use', () => withRoom((room) => room.useParkTicket(joined.playerId)));
+
   // 🎡 游乐场 · 21 点（多人同桌）：入座 / 下注（跟注 / 加价）/ 本把旁观 / 提前开牌 / 要牌 / 停牌 / 再来一把 / 离席
   socket.on('gamble:join', () => withRoom((room) => room.gambleJoin(joined.playerId)));
   socket.on('gamble:bet', (amount) => withRoom((room) => room.gambleBet(joined.playerId, Number(amount))));

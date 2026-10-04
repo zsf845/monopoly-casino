@@ -131,6 +131,9 @@ const GAMBLE_BET_MS = 90000;          // 下注阶段：统一 90 秒，90 秒�
 const GAMBLE_PLAY_MS = 25000;         // 要牌阶段：有人操作就往后刷新（25 秒活跃制）
 const GAMBLE_RESULT_MS = 20000;       // 结算阶段：看完结果再来一把 / 散场
 const GAMBLE_EXTEND_MS = 30000;       // 下注阶段点一次「延时」往后推多久（可反复点、不限次数）
+// 🎫 游乐场车票（机会卡抽到的库存道具，个人信息面板里点用）
+const PARK_TICKET_MAX = 3;            // 持有上限：抽到第 4 张就折算成现金
+const PARK_TICKET_CASH = 100;         // 满仓时那张折算多少现金
 
 /* 互动：丢番茄（纯消费 —— 钱进银行，谁都不收，只为好玩） */
 const TOMATO_COST = 10;               // 单颗番茄的价格
@@ -308,6 +311,7 @@ class Room {
       turnMs: this.turnMs,
       turnExtendMs: TURN_EXTEND_MS,
       gambleExtendMs: GAMBLE_EXTEND_MS,     // 牌桌「延时」按钮一次加多少（前端文案用）
+      parkTicketMax: PARK_TICKET_MAX,       // 🎫 车票持有上限（前端文案用）
       listings: this.listings,
       board: this.board,
       logs: this.logs.slice(-60),
@@ -322,6 +326,7 @@ class Room {
         jail: p.jail,
         jailTurns: p.jailTurns,
         jailCards: p.jailCards,
+        parkTickets: p.parkTickets || 0,      // 🎫 游乐场车票张数（个人信息面板里点用）
         bankrupt: p.bankrupt,
         left: p.left,
         ready: p.ready,
@@ -378,6 +383,7 @@ class Room {
       jail: false,
       jailTurns: 0,
       jailCards: 0,
+      parkTickets: 0,        // 🎫 游乐场车票：机会卡抽到的库存，可在个人信息面板使用
       bankrupt: false,
       left: false,
       ready: isBot,          // 机器人默认已准备
@@ -569,6 +575,7 @@ class Room {
       p.jail = false;
       p.jailTurns = 0;
       p.jailCards = 0;
+      p.parkTickets = 0;      // 🎫 车票不带进新一局
       p.bankrupt = false;
       p.ready = !!p.isBot;
       p.loan = null;
@@ -590,7 +597,7 @@ class Room {
     this.players = this.players.filter((p) => !p.left);
     this.players.forEach((p) => {
       p.money = START_MONEY; p.pos = 0; p.jail = false; p.jailTurns = 0;
-      p.jailCards = 0; p.bankrupt = false; p.ready = !!p.isBot; p.auto = false; p.loan = null;
+      p.jailCards = 0; p.parkTickets = 0; p.bankrupt = false; p.ready = !!p.isBot; p.auto = false; p.loan = null;
     });
     this.clearTimers();
     this.log('房间已重置，等待房主开始新的一局', 'info');
@@ -1640,6 +1647,40 @@ class Room {
     this.openGamble(p);
   }
 
+  /**
+   * 🎫 使用「游乐场车票」：把当前回合玩家送进游乐场开一张 21 点牌桌。
+   *
+   * 口径（2026-10-05 用户确认）：**只能在自己回合、还没掷骰、且没有未处理待办时**点。
+   * 用过之后本回合就算「已经行动」—— 把 dice 置成非零（和 GM 开桌同一招），
+   * 掷骰按钮随之变灰，牌桌散场后点「结束回合」收尾。
+   * 一路走过去是有动画的（和命运卡的「发财车」一致），路过起点照发 ¥200。
+   */
+  async useParkTicket(playerId) {
+    this.releaseAuto(playerId);
+    if (this.phase !== 'playing' || this.busy) return;
+    const p = this.getPlayer(playerId);
+    const cur = this.currentPlayer();
+    if (!p || !cur || p.id !== cur.id) {
+      return this.io.to(this.id).emit('toast', '只能在自己回合使用游乐场车票');
+    }
+    if (!(p.parkTickets > 0)) return this.io.to(this.id).emit('toast', '你没有游乐场车票');
+    if (p.jail) return this.io.to(this.id).emit('toast', '在监狱里用不了车票');
+    if (this.pending) return this.io.to(this.id).emit('toast', '先把当前待办处理完，再用游乐场车票');
+    if (this.dice[0]) return this.io.to(this.id).emit('toast', '本回合已经掷过骰子了 —— 车票要在掷骰前用');
+
+    p.parkTickets--;
+    this.busy = true;
+    this.pending = null;
+    this.dice = [1, 1];                     // 车票代替了这次掷骰 → 本回合不能再掷骰
+    this.log(`🎫 ${p.name} 使用游乐场车票，直奔游乐场！`, 'action');
+    this.sendState();
+    if (p.pos !== 20) await this.moveTo(p, 20, { collectGo: true });   // 已经站在游乐场上就不绕圈了
+    await this.resolveLanding(p, this.dice);
+    this.busy = false;
+    this.sendState();
+    this.finishTurnIfReady(false);
+  }
+
   /** 房主在大厅切对局模式（开局后锁定） */
   setMode(playerId, mode) {
     if (!GAME_MODES.includes(mode)) return;
@@ -2523,6 +2564,25 @@ class Room {
         this.log(`🎟 ${p.name} 获得一张免费出狱卡`, 'good');
         break;
       }
+      case 'parkTicket': {
+        // 🎫 发一张游乐场车票（像出狱卡那样存着，玩家自己挑时机用）。
+        // 有上限：满仓后抽到的这张折算现金，免得有人囤一堆票攒着一次性用。
+        if ((p.parkTickets || 0) >= PARK_TICKET_MAX) {
+          p.money += PARK_TICKET_CASH;
+          this.fx({ type: 'money', playerId: p.id, amount: PARK_TICKET_CASH });
+          this.log(
+            `🎫 ${p.name} 的游乐场车票已满 ${PARK_TICKET_MAX} 张，这张折算成 ¥${PARK_TICKET_CASH}`,
+            'info'
+          );
+        } else {
+          p.parkTickets = (p.parkTickets || 0) + 1;
+          this.log(
+            `🎫 ${p.name} 获得一张「游乐场车票」（共 ${p.parkTickets} 张，可在个人信息面板随时使用）`,
+            'good'
+          );
+        }
+        break;
+      }
       case 'jail': {
         await this.goToJail(p, 'card');
         break;
@@ -2792,6 +2852,7 @@ class Room {
     p.bankrupt = true;
     p.jail = false;
     p.jailCards = 0;
+    p.parkTickets = 0;                   // 🎫 车票随破产作废
     p.loan = null;                       // 贷款随破产清算，不留负资产
     this.clearListingsOf(p.id);          // 名下的挂牌跟着作废
 

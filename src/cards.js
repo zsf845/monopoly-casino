@@ -1,6 +1,13 @@
 'use strict';
 
-/** 机会 / 命运 卡池 */
+/**
+ * 机会 / 命运 卡池。
+ *
+ * 两副牌各多了一张「通往游乐场」的卡（2026-10-05 加）—— 此前 32 张牌里**没有任何一张**
+ * 能把玩家送到第 20 格，进游乐场只能靠骰子刚好走到，概率低到几乎碰不上：
+ * - 机会：`parkTicket` 发一张库存车票（`p.parkTickets`），玩家自己挑时机用；
+ * - 命运：`move` to 20 直接走过去开桌（复用现有 move 类型，引擎零改动）。
+ */
 
 const CHANCE = [
   { text: '前进到「起点」，领取 ¥200',        type: 'move', to: 0 },
@@ -18,6 +25,7 @@ const CHANCE = [
   { text: '房屋大修：每栋房子付 ¥25，每间旅馆付 ¥100', type: 'repairs', house: 25, hotel: 100 },
   { text: '你被推选为董事长，支付每位玩家 ¥50', type: 'payEach', amount: 50 },
   { text: '获得一张「免费出狱卡」',             type: 'freeJail' },
+  { text: '获得一张「游乐场车票」，可在个人信息面板随手使用', type: 'parkTicket' },
   { text: '直接进监狱，不得经过起点',           type: 'jail' }
 ];
 
@@ -37,7 +45,8 @@ const CHEST = [
   { text: '直接进监狱，不得经过起点',           type: 'jail' },
   { text: '获得一张「免费出狱卡」',             type: 'freeJail' },
   { text: '度假基金到账，获得 ¥100',            type: 'money', amount: 100 },
-  { text: '投资失利，支付 ¥75',                 type: 'money', amount: -75 }
+  { text: '投资失利，支付 ¥75',                 type: 'money', amount: -75 },
+  { text: '乘坐发财车，直达游乐场开一桌',         type: 'move', to: 20 }
 ];
 
 function drawChance() {
