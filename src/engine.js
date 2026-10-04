@@ -1834,10 +1834,11 @@ class Room {
    */
   /**
    * 下注 / 跟注 / 加价 —— 全桌只有**一个统一注额**（g.stake）：
-   * · 第一个押的人定下这个数；
+   * · **定注**（注额还是 null 时定的那个数）**只归桌主** —— 就是踩中游乐场开这张桌的人；
+   *   别人先押不作数，只能等他把注额定下来，再「跟注」或「加价」；
    * · 押得比它少 → 自动抬到它（就是「跟注」，全场注额必须一致）；
    * · 押得比它多 → 加价：全桌注额抬到新高度，已经确认过的人**重新确认**才能开牌
-   *   （不想跟就点「本把旁观」，或者干脆离席）。
+   *   （跟不上就点「本把旁观」，或者干脆离席）。
    */
   gambleBet(playerId, amount) {
     this.releaseAutoIfCurrent(playerId);
@@ -1859,7 +1860,14 @@ class Room {
     const bet = Math.max(GAMBLE_MIN_BET, Math.min(want, limit));
     const cur = g.stake;
     if (cur == null) {
-      g.stake = bet;                                   // 第一个下注的人定注
+      // 定注权只归「踩中游乐场的那个人」（桌主）：别人先押也不作数 —— 他没有定注权，
+      // 只能等桌主把注额定下来之后「跟注」或「加价」。桌主自己凑不出下限就全桌等
+      // （到点由 timeoutGamble 兜底），或者他点「离席」把桌子交出去（gambleLeave 会移交 ownerId）。
+      if (playerId !== g.ownerId) {
+        const host = this.getPlayer(g.ownerId);
+        return this.io.to(this.id).emit('toast', `等 ${host ? host.name : '桌主'} 定注（注额由踩中游乐场的人定）`);
+      }
+      g.stake = bet;                                   // 桌主定注
       seat.stake = bet;
       this.log(`🎡 ${p.name} 定下本桌注额 ¥${bet}`, 'action');
     } else if (bet <= cur) {
@@ -1876,13 +1884,19 @@ class Room {
   }
 
   /**
-   * 本把旁观（不押）。除了「等倒计时到点自动旁观」，也是给**跟不起加价**的人一条明路：
-   * 不点这个，他就一直挂着「没确认」，桌主永远开不了牌。
+   * 本把旁观（不押）。**只有「别人把注额定下来了、自己还没跟上」时才给**：
+   * · 注额还没定（g.stake == null）→ 谁都不能溜：定注权归桌主，全桌等他把注额定下来；
+   * · 你已经定注 / 跟注 / 加价（stake 跟上了当前水位）→ **不能旁观** ——
+   *   下过注就得把这一把打完（想退出牌桌请点「离席」，那是把座位交出去）。
+   * 所以「旁观」实际就是**跟不上加价**的那条明路：不点它，你就会一直挂着「没确认」，桌主开不了牌。
+   * 旁观之后还能反悔：点「跟注」就回到牌局（gambleBet 会把 sitOut 清掉）。
    */
   gamblePass(playerId) {
     const g = this.pending;
     const seat = this.gambleSeat(playerId);
-    if (!g || g.type !== 'gamble' || !seat || g.phase !== 'bet') return;
+    if (!g || g.type !== 'gamble' || !seat || seat.sitOut || g.phase !== 'bet') return;
+    if (g.stake == null) return this.io.to(this.id).emit('toast', '注额还没定下来 —— 等桌主定注，大家都还不能旁观');
+    if (seat.stake != null) return this.io.to(this.id).emit('toast', '你已经下注了，这一把不能旁观（想退出牌桌点「离席」）');
     const p = this.getPlayer(playerId);
     seat.stake = null;
     seat.sitOut = true;
