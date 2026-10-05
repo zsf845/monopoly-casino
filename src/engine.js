@@ -67,6 +67,7 @@ const redeemPrice = (price) => Math.ceil((price * 11) / 20);
 function debtTitle(d) {
   if (!d || !Array.isArray(d.ows) || !d.ows.length) return null;
   if (d.loanDue) return '需偿还 🏦 银行贷款';
+  if (d.sharkDue) return '需偿还 🦈 高利贷';
   if (d.ows.length === 1) return null;
   const n = d.ows.filter((o) => o.toKind === 'player').length;
   return n === d.ows.length ? `需向 ${n} 位玩家支付` : `需向 ${d.ows.length} 个对象支付`;
@@ -75,15 +76,31 @@ function debtTitle(d) {
 /**
  * 🏦 银行贷款（「常驻银行按钮」背后的一套规则）
  * 单笔贷款按复利计息：**每「该玩家自己的回合结束」时把欠款 ×BANK_RATE**，
- * 满 BANK_TERMS 次（1.2⁵ ≈ 2.49 倍）即到期，强制结清（现金不够就地抵押 / 拆房，再不够破产）。
+ * 满 BANK_TERMS 次（1.15⁵ ≈ 2.01 倍）即到期，强制结清（现金不够就地抵押 / 拆房，再不够破产）。
  * 必须结清上一笔才能再借，杜绝以贷养贷。
  *
  * ⚠️ 数值后续可能要调：**只想动数字就只改这 4 个常量**，逻辑无需改动。
  */
 const BANK_MIN = 100;                             // 单笔贷款下限
-const BANK_RATE = 1.2;                            // 复利系数（1 × 1.2ⁿ）
+const BANK_RATE = 1.15;                           // 复利系数（1 × 1.15ⁿ）—— 2026-10-05 由 1.2 下调到 15%/回合
 const BANK_TERMS = 5;                             // 计息次数上限：满 5 次即到期强制结清
 const BANK_LIMIT_RATIO = 0.5;                     // 可借上限 = 该玩家总资产 × 50%
+
+/**
+ * 🦈 高利贷（银行面板的第二档）—— 给「押不出东西」的人一条应急通道。
+ *
+ * 与银行贷款的三点不同：
+ *   ① **无抵押**：额度不看总资产，净资产为 0 也能借满 —— 否则穷人永远借不到；
+ *   ② **一次性计息**：借 X 当场就欠 ⌈X × 1.4⌉，**不按回合复利**，提前还也不减免；
+ *   ③ **期限更短**：满 SHARK_TERMS 个「自己的回合」就强制结清（银行是 5 个）。
+ * 两档**互斥**：任一笔没结清都不能再借（沿用「杜绝以贷养贷」）。
+ *
+ * ⚠️ 只想动数字就只改这 4 个常量，逻辑无需改动。
+ */
+const SHARK_MIN = 100;                            // 单笔下限
+const SHARK_MAX = 500;                            // 固定上限（无抵押，不看总资产）
+const SHARK_RATE = 1.4;                           // 一次性费率：借 ¥100 → 欠 ¥140
+const SHARK_TERMS = 2;                            // 2 个自己的回合后强制结清
 
 /**
  * 对局模式：第 20 格（左上角）的行为二选一。
@@ -341,7 +358,10 @@ class Room {
         deckCount: (this.gm.deck || []).length,   // 只给数量，不泄露牌面顺序之外的信息
         deckHead: (this.gm.deck || []).slice(0, 6).map((c) => `${c.s}${c.r}`),
       },
-      bank: { min: BANK_MIN, rate: BANK_RATE, terms: BANK_TERMS, limitRatio: BANK_LIMIT_RATIO },
+      bank: {
+        min: BANK_MIN, rate: BANK_RATE, terms: BANK_TERMS, limitRatio: BANK_LIMIT_RATIO,
+        shark: { min: SHARK_MIN, max: SHARK_MAX, rate: SHARK_RATE, terms: SHARK_TERMS },
+      },
       canRollAgain: this.canRollAgain,
       turnDeadline: this.turnDeadline,
       turnMs: this.turnMs,
@@ -375,14 +395,17 @@ class Room {
         casino: { wins: (p.casino || {}).wins || 0, open: !!(p.casino || {}).open },
         // 🍅 丢番茄的冷却：距离下次能丢还有多少毫秒（0 = 现在就能丢），前端拿它画按钮上的倒计时
         tomatoCd: Math.max(0, (p.tomatoReadyAt || 0) - Date.now()),
-        // 贷款：欠款额 / 已计息次数 / 是否到期 / 现在还能再借多少（0 = 借不了）
+        // 贷款：欠款额 / 已计息次数 / 现在还能再借多少（0 = 借不了）
         loan: p.loan ? { principal: p.loan.principal, amount: p.loan.amount, terms: p.loan.terms } : null,
-        loanLimit: this.borrowLimit(p)
+        loanLimit: this.borrowLimit(p),
+        // 🦈 高利贷：amount 从借出那一刻就已经是「本金 + 40%」，不随回合变化，只数还剩几回合
+        shark: p.shark ? { principal: p.shark.principal, amount: p.shark.amount, terms: p.shark.terms } : null,
+        sharkLimit: this.sharkLimit(p)
       }))
     };
   }
 
-  /** 总资产 = 现金 + 地产（抵押中的按半价） + 建筑作价 - 未还清的贷款 */
+  /** 总资产 = 现金 + 地产（抵押中的按半价） + 建筑作价 - 未还清的银行贷款 / 高利贷 */
   netWorth(p) {
     let total = p.money;
     this.board.forEach((cell, i) => {
@@ -391,13 +414,19 @@ class Room {
       total += cell.mortgaged ? mortgagePrice(tile.price) : tile.price;
       if (cell.houses > 0) total += Math.min(cell.houses, 4) * GROUPS[tile.group].houseCost;
     });
-    return total - (p.loan ? p.loan.amount : 0);
+    return total - (p.loan ? p.loan.amount : 0) - (p.shark ? p.shark.amount : 0);
   }
 
-  /** 当前还能借多少：已有未结清贷款 → 0；否则 = 总资产的 50% */
+  /** 当前还能借多少：已有未结清贷款（银行或高利贷）→ 0；否则 = 总资产的 50% */
   borrowLimit(p) {
-    if (!p || p.bankrupt || p.left || p.loan) return 0;
+    if (!p || p.bankrupt || p.left || p.loan || p.shark) return 0;
     return Math.max(0, Math.floor(this.netWorth(p) * BANK_LIMIT_RATIO));
+  }
+
+  /** 🦈 高利贷额度：**无抵押**，人人都是 ¥SHARK_MAX —— 已有任一笔未结清则为 0 */
+  sharkLimit(p) {
+    if (!p || p.bankrupt || p.left || p.loan || p.shark) return 0;
+    return SHARK_MAX;
   }
 
   /**
@@ -479,7 +508,8 @@ class Room {
       style: isBot ? style : null,
       chatter: 0,            // 机器人说话频控
       casino: { wins: 0, open: false },   // 🎡 领奖进度：本次踩中已赢几把 / 领奖窗口还开着吗
-      loan: null             // 银行贷款：{ principal, amount, terms }，null = 无欠款
+      loan: null,            // 🏦 银行贷款：{ principal, amount, terms }，null = 无欠款
+      shark: null            // 🦈 高利贷：amount 从借出起就已含 40% 一次性利息，只数还剩几回合
     };
     this.players.push(player);
     this.log(`${player.emoji} ${player.name} 加入了房间`, 'join');
@@ -663,6 +693,7 @@ class Room {
       p.bankrupt = false;
       p.ready = !!p.isBot;
       p.loan = null;
+      p.shark = null;         // 🦈 高利贷也不带进新一局
     });
     this.log('🎲 游戏开始！祝各位好运', 'good');
     this.io.to(this.id).emit('game:start', { first: this.currentPlayer().id });
@@ -681,7 +712,8 @@ class Room {
     this.players = this.players.filter((p) => !p.left);
     this.players.forEach((p) => {
       p.money = START_MONEY; p.pos = 0; p.jail = false; p.jailTurns = 0;
-      p.jailCards = 0; p.parkTickets = 0; p.bankrupt = false; p.ready = !!p.isBot; p.auto = false; p.loan = null;
+      p.jailCards = 0; p.parkTickets = 0; p.bankrupt = false; p.ready = !!p.isBot; p.auto = false;
+      p.loan = null; p.shark = null;
     });
     this.clearTimers();
     this.log('房间已重置，等待房主开始新的一局', 'info');
@@ -1236,10 +1268,16 @@ class Room {
     this.pending = null;
     this.canRollAgain = false;
 
-    // 🏦 贷款复利：在「这个人的回合结束」时计一次息；满 BANK_TERMS 次即到期强制结清
+    // 🏦 银行贷款：在「这个人的回合结束」时计一次息；满 BANK_TERMS 次即到期强制结清
+    // 🦈 高利贷：同样在回合末走一格倒计时（它不计息，只数还剩几个回合）
+    // 两档互斥，所以这里最多只会命中一个分支。
     const ending = this.currentPlayer();
-    if (ending && !ending.bankrupt && ending.loan) {
-      if (this.accrueLoanInterest(ending)) { this.settleLoanDue(ending); return; }
+    if (ending && !ending.bankrupt) {
+      if (ending.shark) {
+        if (this.accrueShark(ending)) { this.settleLoanDue(ending, 'shark'); return; }
+      } else if (ending.loan) {
+        if (this.accrueLoanInterest(ending)) { this.settleLoanDue(ending, 'bank'); return; }
+      }
     }
 
     this.advanceTurn();
@@ -1257,20 +1295,22 @@ class Room {
   }
 
   /**
-   * 贷款到期：现金够就直接扣掉，不够时 ——
-   * - **真人手动玩家**：挂成「贷款到期」催缴单，交给他自己抵押 / 拆房 / 挂牌筹钱
+   * 贷款到期（银行 / 高利贷共用，靠 kind 区分）：现金够就直接扣掉，不够时 ——
+   * - **真人手动玩家**：挂成「到期」催缴单，交给他自己抵押 / 拆房 / 挂牌筹钱
    *   （和租金 / 税付不起时完全一致，系统一根手指都不碰他的地）；
    * - 人机 / 托管中 / 掉线玩家：沿用自动变卖兜底。
    * 结清（或破产）之后才把回合推进下去。
    */
-  async settleLoanDue(p) {
+  async settleLoanDue(p, kind = 'bank') {
+    const debt = kind === 'shark' ? p.shark : p.loan;
+    if (!debt) { this.advanceTurn(); return; }   // 双保险：债务已被别处结掉时别把回合卡住
     this.settlingLoan = true;
     this.busy = true;
     this.sendState();
     // 真人手动且现金不足 → 这笔账交给他自己处理，不做自动变卖
-    const deferToPlayer = this.isManual(p) && p.money < p.loan.amount;
+    const deferToPlayer = this.isManual(p) && p.money < debt.amount;
     try {
-      if (!deferToPlayer) await this.forceRepayLoan(p);
+      if (!deferToPlayer) await this.forceRepayLoan(p, kind);
     } finally {
       this.busy = false;
       this.settlingLoan = false;
@@ -1278,7 +1318,7 @@ class Room {
     if (deferToPlayer) {
       // 注意必须在 busy 复位**之后**再挂单：否则前端会一直停在「结算中…」，
       // 筹钱面板根本渲染不出来（busy 的判定排在面板前面）。
-      this.openLoanDebt(p);
+      this.openLoanDebt(p, kind);
       return;
     }
     this.sendState();
@@ -1291,24 +1331,32 @@ class Room {
    * 所以这里必须**手动重新挂上倒计时**，否则 `ensureTurnTime()` 会直接跳过 ——
    * 那样这笔债就永远没有超时兜底，挂机的玩家能把整局卡死。
    */
-  openLoanDebt(p) {
-    const amount = p.loan.amount;
+  openLoanDebt(p, kind = 'bank') {
+    const shark = kind === 'shark';
+    const amount = shark ? p.shark.amount : p.loan.amount;
     this.pending = {
       type: 'debt',
       playerId: p.id,
-      title: '需偿还 🏦 银行贷款',
-      ows: [{ toKind: 'bank', toId: null, toName: '银行（贷款到期）', toEmoji: '🏦', amount }],
+      title: shark ? '需偿还 🦈 高利贷' : '需偿还 🏦 银行贷款',
+      ows: [{
+        toKind: 'bank', toId: null,
+        toName: shark ? '高利贷（到期）' : '银行（贷款到期）',
+        toEmoji: shark ? '🦈' : '🏦',
+        amount,
+      }],
       owe: amount,
       notices: [],
-      loanDue: true,
+      loanDue: !shark,
+      sharkDue: shark,
     };
     this.turnStart = Date.now();
     this.turnMs = PANEL_GRACE_MS;
     this.turnDeadline = Date.now() + PANEL_GRACE_MS;
     this.armTurnTimeout();
-    this.log(`⏰ ${p.name} 的贷款到期，需偿还 ¥${amount} —— 请自行抵押 / 拆房 / 挂牌筹钱`, 'warn');
-    this.fx({ type: 'toast', text: `🏦 贷款到期，需偿还 ¥${amount}`, kind: 'warn' });
-    this.notifyDeed('loanDue', p, null, { amount });
+    const what = shark ? '高利贷' : '贷款';
+    this.log(`⏰ ${p.name} 的${what}到期，需偿还 ¥${amount} —— 请自行抵押 / 拆房 / 挂牌筹钱`, 'warn');
+    this.fx({ type: 'toast', text: `${shark ? '🦈' : '🏦'} ${what}到期，需偿还 ¥${amount}`, kind: 'warn' });
+    this.notifyDeed(shark ? 'sharkDue' : 'loanDue', p, null, { amount });
     this.sendState();
   }
 
@@ -1320,7 +1368,7 @@ class Room {
   afterDebt(d) {
     if (!d) { this.scheduleAutoPlay(); return; }
     const p = this.getPlayer(d.playerId);
-    if (d.loanDue || (p && p.bankrupt)) this.advanceTurn();
+    if (d.loanDue || d.sharkDue || (p && p.bankrupt)) this.advanceTurn();
     else this.scheduleAutoPlay();
   }
 
@@ -2764,7 +2812,9 @@ class Room {
     if (p.money < d.owe) return this.io.to(this.id).emit('toast', `现金还差 ¥${d.owe - p.money}`);
     this.payDebt(p);
     this.log(
-      d.loanDue ? `✅ ${p.name} 凑齐 ¥${d.owe}，还清了银行贷款` : `✅ ${p.name} 凑齐并付清了 ¥${d.owe}`,
+      (d.loanDue || d.sharkDue)
+        ? `✅ ${p.name} 凑齐 ¥${d.owe}，还清了${d.sharkDue ? '高利贷' : '银行贷款'}`
+        : `✅ ${p.name} 凑齐并付清了 ¥${d.owe}`,
       'good'
     );
     this.sendState();
@@ -2784,6 +2834,11 @@ class Room {
     if (d.loanDue && p.loan) {
       p.loan = null;
       this.notifyDeed('loanRepaid', p, null, { amount: d.owe });
+    }
+    // 🦈 高利贷到期同理（两档互斥，不会同时命中）
+    if (d.sharkDue && p.shark) {
+      p.shark = null;
+      this.notifyDeed('sharkRepaid', p, null, { amount: d.owe });
     }
     (d.notices || []).forEach((n) => this.notifyDeed(n.kind, p, n.tile == null ? null : n.tile, n.extra || {}));
     return true;
@@ -2815,8 +2870,11 @@ class Room {
     await this.raiseCash(p, d.owe);
     if (p.money >= d.owe) {
       this.payDebt(p);
+      const isLoan = d.loanDue || d.sharkDue;
       this.log(
-        d.loanDue ? `⚡ ${p.name} 一键凑钱，还清了银行贷款 ¥${d.owe}` : `⚡ ${p.name} 一键凑钱，付清了 ¥${d.owe}`,
+        isLoan
+          ? `⚡ ${p.name} 一键凑钱，还清了${d.sharkDue ? '高利贷' : '银行贷款'} ¥${d.owe}`
+          : `⚡ ${p.name} 一键凑钱，付清了 ¥${d.owe}`,
         'good'
       );
       this.sendState();
@@ -2840,7 +2898,9 @@ class Room {
     if (!p.bankrupt && p.money >= d.owe) {
       this.payDebt(p, d);
       this.log(
-        d.loanDue ? `✅ ${p.name} 变卖资产后还清了银行贷款 ¥${d.owe}` : `✅ ${p.name} 变卖资产后付清了 ¥${d.owe}`,
+        (d.loanDue || d.sharkDue)
+          ? `✅ ${p.name} 变卖资产后还清了${d.sharkDue ? '高利贷' : '银行贷款'} ¥${d.owe}`
+          : `✅ ${p.name} 变卖资产后付清了 ¥${d.owe}`,
         'good'
       );
     }
@@ -2939,7 +2999,8 @@ class Room {
     p.jail = false;
     p.jailCards = 0;
     p.parkTickets = 0;                   // 🎫 车票随破产作废
-    p.loan = null;                       // 贷款随破产清算，不留负资产
+    p.loan = null;                       // 贷款 / 高利贷随破产清算，不留负资产
+    p.shark = null;
     this.clearListingsOf(p.id);          // 名下的挂牌跟着作废
 
     // 全房间播报：谁出局了、剩下的资产归了谁 —— 这件事以前只有一句没名没姓的 toast
@@ -3354,6 +3415,9 @@ class Room {
     if (p.loan) {
       return this.io.to(this.id).emit('toast', `先还清上一笔贷款（¥${p.loan.amount}）才能再借`);
     }
+    if (p.shark) {
+      return this.io.to(this.id).emit('toast', `先还清高利贷（¥${p.shark.amount}）才能到银行借`);
+    }
     const limit = this.borrowLimit(p);
     if (limit < BANK_MIN) {
       return this.io.to(this.id).emit('toast', `总资产不足（最多只能借 ¥${limit}）`);
@@ -3399,13 +3463,14 @@ class Room {
     this.sendState();
   }
 
-  /** 扣款 + 清账 + 播报（主动还款与到期强制结清共用） */
-  payOff(p, amount) {
+  /** 扣款 + 清账 + 播报（主动还款与到期强制结清共用；银行 / 高利贷共用，靠 kind 区分） */
+  payOff(p, amount, kind = 'bank') {
+    const shark = kind === 'shark';
     p.money -= amount;
     this.fx({ type: 'money', playerId: p.id, amount: -amount });
-    p.loan = null;
-    this.log(`✅ ${p.name} 还清银行贷款 ¥${amount}`, 'good');
-    this.notifyDeed('loanRepaid', p, null, { amount });
+    if (shark) p.shark = null; else p.loan = null;
+    this.log(`✅ ${p.name} 还清${shark ? '高利贷' : '银行贷款'} ¥${amount}`, 'good');
+    this.notifyDeed(shark ? 'sharkRepaid' : 'loanRepaid', p, null, { amount });
   }
 
   /**
@@ -3428,24 +3493,99 @@ class Room {
     return due;
   }
 
-  /** 到期强制结清：现金够就扣，不够就地抵押 / 拆房，仍不够 → 破产（地产收归银行） */
-  async forceRepayLoan(p) {
-    const amount = p.loan.amount;
-    this.log(`⏰ ${p.name} 的贷款到期，需偿还 ¥${amount}`, 'warn');
-    this.fx({ type: 'toast', text: `🏦 贷款到期，需偿还 ¥${amount}`, kind: 'warn' });
+  /**
+   * 到期强制结清（银行 / 高利贷共用）：
+   * 现金够就扣，不够就地抵押 / 拆房，仍不够 → 破产（地产收归银行）。
+   */
+  async forceRepayLoan(p, kind = 'bank') {
+    const shark = kind === 'shark';
+    const debt = shark ? p.shark : p.loan;
+    if (!debt) return;
+    const amount = debt.amount;
+    const what = shark ? '高利贷' : '贷款';
+    this.log(`⏰ ${p.name} 的${what}到期，需偿还 ¥${amount}`, 'warn');
+    this.fx({ type: 'toast', text: `${shark ? '🦈' : '🏦'} ${what}到期，需偿还 ¥${amount}`, kind: 'warn' });
     if (p.money < amount) {
       this.log(`⚠️ ${p.name} 现金不足，系统代为变卖资产还贷……`, 'warn');
       this.clearListingsOf(p.id);
       await this.raiseCash(p, amount);
     }
     if (p.money >= amount) {
-      this.payOff(p, amount);
+      this.payOff(p, amount, kind);
       return;
     }
     const short = amount - p.money;
-    p.loan = null;                       // 债务随破产一起清算，避免留下负资产
-    this.log(`💀 ${p.name} 无力偿还贷款，还差 ¥${short}，宣告破产`, 'bad');
+    if (shark) p.shark = null; else p.loan = null;   // 债务随破产一起清算，避免留下负资产
+    this.log(`💀 ${p.name} 无力偿还${what}，还差 ¥${short}，宣告破产`, 'bad');
     this.bankrupt(p, 'bank');
+  }
+
+  /* ---------------- 🦈 高利贷 ---------------- */
+
+  /**
+   * 借高利贷。**不看总资产、不要抵押** —— 这正是它存在的理由：
+   * 净资产为 0 的人去银行贷款一分钱都借不到（额度 = 总资产 × 50%），
+   * 这一档是他唯一的应急通道，代价是 40% 一次性利息 + 只有 2 个回合的期限。
+   * 与银行贷款互斥；和 borrowLoan 一样刻意**不调用 releaseAuto**（借钱不是回合内决策）。
+   */
+  borrowShark(playerId, amount) {
+    const p = this.getPlayer(playerId);
+    if (!p || this.phase !== 'playing' || p.bankrupt || p.left) return;
+    if (this.busy) return this.io.to(this.id).emit('toast', '正在结算，稍等一下');
+    if (p.loan) {
+      return this.io.to(this.id).emit('toast', `先还清银行贷款（¥${p.loan.amount}）才能借高利贷`);
+    }
+    if (p.shark) {
+      return this.io.to(this.id).emit('toast', `先还清上一笔高利贷（¥${p.shark.amount}）才能再借`);
+    }
+    const want = Math.floor(Number(amount));
+    if (!Number.isFinite(want) || want <= 0) return this.io.to(this.id).emit('toast', '请输入借款金额');
+    if (want < SHARK_MIN) return this.io.to(this.id).emit('toast', `高利贷单笔最低 ¥${SHARK_MIN}`);
+    if (want > SHARK_MAX) return this.io.to(this.id).emit('toast', `高利贷最多只能借 ¥${SHARK_MAX}`);
+
+    const due = Math.ceil(want * SHARK_RATE);
+    p.shark = { principal: want, amount: due, terms: 0 };
+    p.money += want;
+    this.fx({ type: 'money', playerId: p.id, amount: want });
+    this.log(
+      `🦈 ${p.name} 借了高利贷 ¥${want}　一次性利息 ${Math.round((SHARK_RATE - 1) * 100)}%，` +
+      `${SHARK_TERMS} 个回合内必须还 ¥${due}`,
+      'warn',
+    );
+    this.notifyDeed('shark', p, null, { amount: want, fee: due - want, due, terms: SHARK_TERMS });
+    this.sendState();
+  }
+
+  /** 主动还清高利贷（一次性）。还清后额度恢复，两档都能再借。 */
+  repayShark(playerId) {
+    const p = this.getPlayer(playerId);
+    if (!p || this.phase !== 'playing' || p.bankrupt || p.left) return;
+    if (this.busy) return this.io.to(this.id).emit('toast', '正在结算，稍等一下');
+    // 与 repayLoan 同理：到期的催缴单优先结掉，别让筹钱面板赖在屏幕上不走
+    const d = this.pending;
+    if (d && d.type === 'debt' && d.sharkDue && d.playerId === playerId) return this.settleDebt(playerId);
+    if (!p.shark) return this.io.to(this.id).emit('toast', '你目前没有未结清的高利贷');
+    const amount = p.shark.amount;
+    if (p.money < amount) {
+      return this.io.to(this.id).emit('toast', `现金不足，还差 ¥${amount - p.money}（可先抵押 / 拆房筹钱）`);
+    }
+    this.payOff(p, amount, 'shark');
+    this.sendState();
+  }
+
+  /**
+   * 回合末的高利贷倒计时：**不计息**（40% 在借出那一刻就已经算进 amount 了），只数回合。
+   * @returns {boolean} 是否已满 SHARK_TERMS 个回合（true = 到期，需强制结清）
+   */
+  accrueShark(p) {
+    const l = p.shark;
+    l.terms += 1;
+    if (l.terms >= SHARK_TERMS) return true;   // 到期那一次不单独播报，交给 forceRepay / 催缴单
+    const left = SHARK_TERMS - l.terms;
+    this.log(`🦈 ${p.name} 的高利贷还剩 ${left} 个回合（需还 ¥${l.amount}）`, 'warn');
+    this.fx({ type: 'toast', text: `🦈 高利贷还剩 ${left} 个回合，需还 ¥${l.amount}`, kind: 'warn' });
+    this.notifyDeed('sharkTick', p, null, { owe: l.amount, terms: l.terms, termsMax: SHARK_TERMS, left });
+    return false;
   }
 
   /* ---------------- 挂牌交易 ---------------- */
@@ -3643,5 +3783,6 @@ module.exports = {
   // 状态快照：版本号给 server/store 做「对不上就丢弃」的校验，窗口时长给测试缩短用
   SNAPSHOT_VERSION, RESTORE_GRACE_MS,
   // 贷款参数（后续调数值只改这几个；测试也直接从这儿取，避免两边写死不一致）
-  BANK_MIN, BANK_RATE, BANK_TERMS, BANK_LIMIT_RATIO
+  BANK_MIN, BANK_RATE, BANK_TERMS, BANK_LIMIT_RATIO,
+  SHARK_MIN, SHARK_MAX, SHARK_RATE, SHARK_TERMS
 };

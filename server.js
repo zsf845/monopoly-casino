@@ -233,6 +233,10 @@ io.on('connection', (socket) => {
   socket.on('bank:loan', (amount) => withRoom((room) => room.borrowLoan(joined.playerId, Number(amount))));
   socket.on('bank:repay', () => withRoom((room) => room.repayLoan(joined.playerId)));
 
+  // 🦈 高利贷：银行面板的第二档 —— 无抵押、40% 一次性、2 个回合内强制结清
+  socket.on('bank:shark', (amount) => withRoom((room) => room.borrowShark(joined.playerId, Number(amount))));
+  socket.on('shark:repay', () => withRoom((room) => room.repayShark(joined.playerId)));
+
   // 🎫 游乐场车票：机会卡抽到的库存道具，自己回合掷骰前从个人信息面板使用
   socket.on('park:use', () => withRoom((room) => room.useParkTicket(joined.playerId)));
 
