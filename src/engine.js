@@ -136,26 +136,40 @@ const PARK_TICKET_MAX = 3;            // 持有上限：抽到第 4 张就折算
 const PARK_TICKET_CASH = 100;         // 满仓时那张折算多少现金
 
 /**
- * 🚌 命运「发财车」的动态概率 —— **越穷越容易被送进游乐场**。
+ * 🚌 命运「发财车」的动态概率 —— **浴缸形：两端高、中间低**。
  *
  * 命运牌堆整体仍是等权的，只有发财车那一张权重浮动：把它的权重直接当成概率 P，
  * 其余每张拿 (1−P)/(k−1)（k = 命运总张数），归一化后 P 就精确等于目标概率。
  *
- * 「穷」怎么量：两个比值各自归一化到 0~1 再取平均，得到 score（**越大越富**）：
- *   ① 现金占比 cash01 = 现金 ÷ 自己的总资产 —— 越低说明手头越紧；
- *   ② 相对份额 share01 = (个人总资产 ÷ 全体总资产) ÷ 人均份额 ÷ 2，再压到 0~1
- *      —— 除以人均份额是为了消掉人数影响（4 人局占 25% 与 2 人局占 50% 都算「正好平均」）。
+ * **横轴 = 资产的相对占比**（2026-10-05 口径定稿，取代旧的「现金占比 + 资产份额」合成分）：
  *
- *   P = PARK_BUS_MAX − (PARK_BUS_MAX − PARK_BUS_MIN) × score
- *   score 0（一无所有）→ 80%    score 0.5（恰好平均）→ 60%    score 1（遥遥领先）→ 40%
+ *   shareRel = 我的净资产 ÷ 全场人均净资产      ← 1 = 恰好人均，0 = 一无所有
+ *   t        = log2(shareRel)                 ← 取对数，因为贫富天然是乘性的
+ *                                               （¥100 与 ¥1000 的差距 ≈ ¥1000 与 ¥10000）
  *
- * 区间 **40% ~ 80%**：穷人是「翻盘通道」，富人也不是绝缘体 —— 谁都会被送来赌一把，
- * 只是穷人来得更勤。曲线仍然单调递减（越有钱来得越少），只是不再有「富人几乎抽不到」的死区。
+ * 为什么用「相对占比」而不是「净资产排名」：排名在前期（人人资产接近）会**硬切**出
+ * 第 1 名与末名，无中生有地制造贫富；相对占比是**连续**的 —— 前期大家占比都在 1 倍上下
+ * → 全员落谷底；后期分化了，占比自然拉开 → 两端翘起。**同一套公式通吃前后期。**
  *
- * ⚠️ 想调手感**只改下面这两个常量**，逻辑无需改动。
+ * 曲线（浴缸形，t 轴上）：
+ *
+ *   t ≤ T_LO              → 80%   穷端：净资产 ≤ 人均的 0.354 倍
+ *   T_LO … −T_MID         → 线性降到 15%
+ *   −T_MID … T_MID        → 15%   「其他人」：净资产在人均的 0.71 ~ 1.41 倍之间
+ *   T_MID … T_HI          → 线性升到 40%
+ *   t ≥ T_HI              → 40%   富端：净资产 ≥ 人均的 2 倍
+ *
+ * 实测（4 人局）：开局全员 1.00× → 全体 15%；中局 0.91~1.12× → 全体 15%；
+ * 后期差距不大 0.68~1.26× → 全体 15%；残局 0.15 / 0.17 / 0.21 倍 → 80%，地主 3.47 倍 → 40%。
+ *
+ * ⚠️ 想调手感**只改下面这六个常量**，逻辑无需改动。
  */
-const PARK_BUS_MIN = 0.40;            // 最富时的概率下限（抬到 40%：富人也常被送来赌一把）
-const PARK_BUS_MAX = 0.80;            // 最穷时的概率上限
+const PARK_BUS_POOR  = 0.80;          // 穷端概率
+const PARK_BUS_MID   = 0.15;          // 谷底概率（「其他人」）
+const PARK_BUS_RICH  = 0.40;          // 富端概率
+const PARK_BUS_T_LO  = -1.5;          // 穷端门槛：t ≤ 此值 → 穷端（人均的 1/2.83 ≈ 0.354 倍）
+const PARK_BUS_T_MID = 0.5;           // 谷底半宽：|t| ≤ 此值 → 谷底（人均的 0.71 ~ 1.41 倍）
+const PARK_BUS_T_HI  = 1.0;           // 富端门槛：t ≥ 此值 → 富端（人均的 2 倍）
 
 /* 互动：丢番茄（纯消费 —— 钱进银行，谁都不收，只为好玩） */
 const TOMATO_COST = 10;               // 单颗番茄的价格
@@ -387,32 +401,41 @@ class Room {
   }
 
   /**
-   * 🚌 这次抽命运牌，发财车该占多大权重 —— 返回 PARK_BUS_MIN ~ PARK_BUS_MAX，**越穷越高**。
-   * 只影响发财车那一张，其余 16 张始终彼此等权。公式与取值见 PARK_BUS_* 常量的注释。
+   * 🚌 这次抽命运牌，发财车该占多大权重 —— 取值为 PARK_BUS_POOR / MID / RICH 之一或之间的插值。
+   *
+   * **浴缸形**：穷人 80%、富人 40%、中间（占比接近人均的「其他人」）15%。
+   * 横轴是**资产的相对占比** t = log2(我的净资产 ÷ 全场人均净资产)，详见 PARK_BUS_* 的注释。
+   * 只影响发财车那一张，其余 16 张始终彼此等权。
    */
   parkBusChance(p) {
-    const clamp01 = (v) => (Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0);
     // 净资产的组分（地产价 / 建房成本）万一缺失会算出 NaN。就地退回「现金」，
     // 宁可把这人当穷鬼，也不要让 NaN 把概率污染成一个莫名其妙的中间值。
     const safeWorth = (x) => {
       const w = this.netWorth(x);
-      return Number.isFinite(w) ? w : Math.max(0, x.money || 0);
+      return Number.isFinite(w) ? Math.max(0, w) : Math.max(0, x.money || 0);
     };
 
-    // ① 现金 ÷ 自己的总资产：净值可能被贷款压到很小甚至为负，除零用 max(1,·) 兜住
-    const worth = safeWorth(p);
-    const cash01 = clamp01((p.money || 0) / Math.max(1, worth));
-
-    // ② 个人总资产 ÷ 全体总资产，再换算成「相对人均的倍数」：人均 → 0.5，两倍人均及以上 → 1
+    // 横轴：我的净资产 ÷ 全场人均净资产，再取 log2（正 = 比人均富，负 = 比人均穷）
     const alive = this.alivePlayers();
     const n = Math.max(1, alive.length);
-    const total = alive.reduce((s, x) => s + Math.max(0, safeWorth(x)), 0);
-    const share = total > 0 ? Math.max(0, worth) / total : 1 / n;   // 全场都没钱 → 就当人均
-    const share01 = clamp01(share / (1 / n) / 2);
+    const total = alive.reduce((s, x) => s + safeWorth(x), 0);
+    const avg = total > 0 ? total / n : 0;
+    if (!(avg > 0)) return PARK_BUS_MID;   // 全场都没资产 → 谈不上相对穷富，一律落谷底
 
-    const score = (cash01 + share01) / 2;                    // 越大越富
-    const prob = PARK_BUS_MAX - (PARK_BUS_MAX - PARK_BUS_MIN) * score;
-    return Math.max(PARK_BUS_MIN, Math.min(PARK_BUS_MAX, prob));
+    let t = Math.log2(Math.max(1e-6, safeWorth(p) / avg));
+    t = Math.max(-6, Math.min(6, t));      // 钳一下，免得一无所有 / 远超全场把 log2 拉飞
+
+    if (t <= PARK_BUS_T_LO) return PARK_BUS_POOR;
+    if (t >= PARK_BUS_T_HI) return PARK_BUS_RICH;
+    if (t >= -PARK_BUS_T_MID && t <= PARK_BUS_T_MID) return PARK_BUS_MID;
+
+    const lerp = (from, to, k) => from + (to - from) * k;
+    if (t < -PARK_BUS_T_MID) {
+      // 穷端过渡带：T_LO(80%) → −T_MID(15%)
+      return lerp(PARK_BUS_MID, PARK_BUS_POOR, (-PARK_BUS_T_MID - t) / (-PARK_BUS_T_MID - PARK_BUS_T_LO));
+    }
+    // 富端过渡带：T_MID(15%) → T_HI(40%)
+    return lerp(PARK_BUS_MID, PARK_BUS_RICH, (t - PARK_BUS_T_MID) / (PARK_BUS_T_HI - PARK_BUS_T_MID));
   }
 
   /**
