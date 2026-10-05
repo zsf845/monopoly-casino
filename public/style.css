@@ -1288,3 +1288,14 @@ input { font-family: inherit; }
   .pcard { width: auto; }
   #sidePanel { height: 88vh; }
 }
+/* ===== 🦈 贷款双档（2026-10-05：银行贷款 + 高利贷） ===== */
+/* 选中的 tab：实心金，和旁边「可点的」.ab-chip 拉开区别 */
+.ab-chip.on {
+  color: #2a1e02; background: linear-gradient(180deg, #ffd977, #eda930);
+  border-color: #ffd977; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .28);
+}
+/* 高利贷欠款标签：橙红，和银行贷款那条粉红标签区分开 */
+.tag.shark { background: rgba(251, 146, 60, .2); color: #ffd7b0; }
+/* 播报里的高利贷事件（左侧色条 + 边框） */
+.an-shark .ln-band { background: #fb923c; }
+.an-shark { border-color: rgba(251, 146, 60, .4); }

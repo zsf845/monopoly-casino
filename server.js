@@ -152,6 +152,10 @@ io.on('connection', (socket) => {
   socket.on('bank:loan', (amount) => withRoom((room) => room.borrowLoan(joined.playerId, Number(amount))));
   socket.on('bank:repay', () => withRoom((room) => room.repayLoan(joined.playerId)));
 
+  // 🦈 高利贷：银行面板的第二档 —— 无抵押、40% 一次性、2 个回合内强制结清
+  socket.on('bank:shark', (amount) => withRoom((room) => room.borrowShark(joined.playerId, Number(amount))));
+  socket.on('shark:repay', () => withRoom((room) => room.repayShark(joined.playerId)));
+
   socket.on('build', (idx) => withRoom((room) => room.build(joined.playerId, Number(idx))));
   socket.on('passBuild', () => withRoom((room) => room.passBuild(joined.playerId)));
   socket.on('sellHouse', (idx) => withRoom((room) => room.sellHouse(joined.playerId, Number(idx))));

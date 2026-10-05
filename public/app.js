@@ -37,6 +37,8 @@ let joinedSocketId = null;      // 已经在这条 socket 连接上回过房（�
 let soundOn = localStorage.getItem('mpg_sound') !== '0';
 let bankOpen = false;     // 🏦 银行面板开着吗（状态刷新时用它决定要不要重绘）
 let bankDraft = null;     // 银行输入框草稿，重绘时不丢玩家已经填的数字
+let bankTab = 'bank';     // 银行面板当前看的是哪一档：'bank'（银行贷款）/ 'shark'（🦈 高利贷）
+let sharkDraft = null;    // 🦈 高利贷输入框草稿
 
 const tileEls = [];
 const tokenEls = {};
@@ -648,6 +650,7 @@ function renderPlayers() {
         ${p.jail ? `<span class="tag jail">监狱 ${p.jailTurns}/3</span>` : ''}
         ${p.jailCards > 0 ? `<span class="tag card">出狱卡 ×${p.jailCards}</span>` : ''}
         ${p.loan ? `<span class="tag loan" title="银行贷款，还清前不能再借">🏦 欠 ${fmt(p.loan.amount)}</span>` : ''}
+        ${p.shark ? `<span class="tag shark" title="高利贷，2 个回合内必须还清">🦈 欠 ${fmt(p.shark.amount)}</span>` : ''}
         ${p.isHost ? '<span class="tag">房主</span>' : ''}
         ${!p.isBot && p.auto && !p.bankrupt ? '<span class="tag managed">🛡 托管中</span>' : ''}
         ${!p.isBot && !p.connected && !p.left ? '<span class="tag jail">💤 掉线</span>' : ''}
@@ -801,6 +804,7 @@ function playerInfoHtml(id) {
       <div class="mc-row"><span>现金</span><b>${fmt(p.money)}</b></div>
       <div class="mc-row"><span>总资产</span><b>${fmt(p.netWorth)}</b></div>
       ${p.loan ? `<div class="mc-row"><span>🏦 银行贷款（已从总资产扣除）</span><b class="bad">-${fmt(p.loan.amount)}</b></div>` : ''}
+      ${p.shark ? `<div class="mc-row"><span>🦈 高利贷（已从总资产扣除）</span><b class="bad">-${fmt(p.shark.amount)}</b></div>` : ''}
       <div class="mc-row"><span>持有地产</span><b>${props.length} 块${mortgagedCount ? ` · 抵押中 ${mortgagedCount}` : ''}</b></div>
       ${canManage && props.length ? `<div class="mc-row"><span>全部变现可得</span><b class="up">${fmt(cashable)}</b></div>` : ''}
     </div>
@@ -1392,14 +1396,25 @@ function renderActionBar() {
 
     // 🏦 银行的用武之地：先借一笔把账付掉，房子和街区就不用被拆散
     const minLoan = (S.bank || {}).min || 100;
-    const loanBtn = el('button', 'btn btn-blue', me.loan ? `🏦 已欠 ${fmt(me.loan.amount)}` : '🏦 借款救急');
-    if (me.loan) loanBtn.title = `上一笔还欠 ¥${me.loan.amount}，还清后才能再借（点开可还款）`;
+    const owing = me.loan || me.shark || null;
+    const loanBtn = el('button', 'btn btn-blue',
+      owing ? `${me.shark ? '🦈' : '🏦'} 已欠 ${fmt(owing.amount)}` : '🏦 借款救急');
+    if (owing) loanBtn.title = `还欠 ¥${owing.amount}，还清后才能再借（点开可还款）`;
     else if ((me.loanLimit || 0) < minLoan) {
-      loanBtn.disabled = true;
-      loanBtn.title = '总资产不足，暂时借不到钱';
-    } else loanBtn.title = `最多可借 ¥${me.loanLimit}，每回合末计息 20%，5 回合后强制结清`;
-    loanBtn.onclick = () => openBank();
+      loanBtn.disabled = true;   // 银行看总资产，这时确实借不到 —— 但高利贷那条路还在，见右边的 🦈
+      loanBtn.title = `银行要总资产 ≥ ¥${minLoan * 2}，暂时借不到`;
+    } else loanBtn.title = `最多可借 ¥${me.loanLimit}（总资产的 ${Math.round(bankCfg().limitRatio * 100)}%），每回合末 +${bankPct()}%`;
+    loanBtn.onclick = () => openBank('bank');
     bar.appendChild(loanBtn);
+
+    // 🦈 高利贷：不看总资产 —— 正是「银行借不到」时那条应急通道，所以并排放
+    const sharkBtn = el('button', 'btn btn-danger', '🦈 借高利贷');
+    if (owing) {
+      sharkBtn.disabled = true;
+      sharkBtn.title = '两档只能欠一笔，先还清手上的';
+    } else sharkBtn.title = `无抵押最多 ¥${sharkCfg().max}，当场 +${sharkPct()}%，${sharkCfg().terms} 个回合内强制还清`;
+    sharkBtn.onclick = () => openBank('shark');
+    bar.appendChild(sharkBtn);
 
     const pay = el('button', 'btn btn-good', lack > 0 ? `付清 · 还差 ${fmt(lack)}` : `✅ 付清 ${fmt(d.owe)}`);
     pay.disabled = lack > 0;
@@ -1755,27 +1770,43 @@ function refreshLiveModal() {
    前端只负责把「借多少 → 到期要还多少」提前摆给玩家看。
    ========================================================= */
 
-const BANK_FALLBACK = { min: 100, rate: 1.2, terms: 5, limitRatio: 0.5 };
+const BANK_FALLBACK = {
+  min: 100, rate: 1.15, terms: 5, limitRatio: 0.5,
+  shark: { min: 100, max: 500, rate: 1.4, terms: 2 },
+};
 
 const bankCfg = () => (S && S.bank) || BANK_FALLBACK;
+/** 🦈 高利贷那一档的配置（服务端下发，缺了就用兜底） */
+const sharkCfg = () => bankCfg().shark || BANK_FALLBACK.shark;
 const bankMe = () => (S ? S.players.find((p) => p.id === myId) : null);
 /** 计息 n 次后的欠款 —— 与引擎同一套算法（向上取整），别用整数除法省事 */
 const bankAfter = (amount, n) => Math.ceil(amount * Math.pow(bankCfg().rate, n));
 const bankPct = () => Math.round((bankCfg().rate - 1) * 100);
+const sharkPct = () => Math.round((sharkCfg().rate - 1) * 100);
+/** 🦈 高利贷应还额：一次性费率，**不按回合复利**（与 engine.borrowShark 对齐） */
+const sharkDue = (principal) => Math.ceil(principal * sharkCfg().rate);
 
 /** 顶栏银行角标：自己有欠款就亮一个点 */
 function renderBankDot() {
   const me = bankMe();
-  const loan = me && me.loan ? me.loan : null;
+  const loan = me ? (me.loan || me.shark || null) : null;   // 🦈 两档任一有欠款都亮灯
   const dot = $('#bankDot');
   if (dot) dot.classList.toggle('hidden', !loan);
   const btn = $('#btnBank');
-  if (btn) btn.title = loan ? `银行 · 欠款 ${fmt(loan.amount)}` : '银行';
+  if (btn) {
+    btn.title = loan
+      ? `${me.shark && !me.loan ? '🦈 高利贷' : '🏦 银行'} · 欠款 ${fmt(loan.amount)}`
+      : '银行';
+  }
 }
 
-function openBank() {
+/** tab 可指定打开哪一档；不传就自动停在「有欠款的那一档」，都没有则停在银行 */
+function openBank(tab) {
   if (!S) return;
+  const me = bankMe();
+  bankTab = tab || (me && me.shark && !me.loan ? 'shark' : 'bank');
   bankDraft = null;
+  sharkDraft = null;
   openModal(bankHtml());
   bankOpen = true;          // 必须在 openModal 之后（openModal 会把标记清掉）
 }
@@ -1786,7 +1817,7 @@ function refreshBankIfOpen() {
   const card = $('#modalCard');
   if (!card || $('#modal').classList.contains('hidden')) { bankOpen = false; return; }
   const active = document.activeElement;
-  if (active && active.id === 'bankAmount') return;
+  if (active && (active.id === 'bankAmount' || active.id === 'sharkAmount')) return;
   card.innerHTML = bankHtml();
 }
 
@@ -1802,6 +1833,18 @@ function bankPreviewHtml(v) {
     `（第 1 回合末 ${fmt(bankAfter(n, 1))} · ${mult.toFixed(2)} 倍）`;
 }
 
+/** 🦈 高利贷的预览：40% 是「一次性」的，所以只报「到手多少 / 到期还多少」 */
+function sharkPreviewHtml(v) {
+  const SH = sharkCfg();
+  const n = Math.floor(Number(v));
+  if (!Number.isFinite(n) || n < SH.min) {
+    return `<span class="muted">单笔最低 ${fmt(SH.min)}</span>`;
+  }
+  const due = sharkDue(n);
+  return `到手 <b>${fmt(n)}</b>，${SH.terms} 个回合内需还 <b class="bad">${fmt(due)}</b>` +
+    `（利息 ${fmt(due - n)} · 一次性 ${sharkPct()}%，提前还也不减）`;
+}
+
 window.setBankDraft = (v) => {
   bankDraft = v;
   const out = document.getElementById('bankPreview');
@@ -1813,6 +1856,25 @@ window.pickBankAmount = (v) => {
   const inp = document.getElementById('bankAmount');
   if (inp) inp.value = v;
   window.setBankDraft(v);
+};
+
+window.setSharkDraft = (v) => {
+  sharkDraft = v;
+  const out = document.getElementById('sharkPreview');
+  if (out) out.innerHTML = sharkPreviewHtml(v);
+};
+
+window.pickSharkAmount = (v) => {
+  const inp = document.getElementById('sharkAmount');
+  if (inp) inp.value = v;
+  window.setSharkDraft(v);
+};
+
+/** 切换 🏦 银行贷款 / 🦈 高利贷（只重绘卡内容，模态框不关） */
+window.pickBankTab = (t) => {
+  bankTab = t === 'shark' ? 'shark' : 'bank';
+  const card = $('#modalCard');
+  if (card) card.innerHTML = bankHtml();
 };
 
 function bankBorrow() {
@@ -1830,8 +1892,26 @@ function bankRepay() {
   if (sfx && sfx.coin) sfx.coin();
   socket.emit('bank:repay');
 }
+
+function sharkBorrow() {
+  const raw = sharkDraft != null && sharkDraft !== ''
+    ? sharkDraft
+    : (($('#sharkAmount') || {}).value);
+  const v = Math.floor(Number(raw));
+  if (!Number.isFinite(v) || v <= 0) return toast('先填一个借款金额', 'bad');
+  if (sfx && sfx.buy) sfx.buy();
+  socket.emit('bank:shark', v);
+}
+
+function sharkRepay() {
+  sharkDraft = null;
+  if (sfx && sfx.coin) sfx.coin();
+  socket.emit('shark:repay');
+}
 window.bankBorrow = bankBorrow;
 window.bankRepay = bankRepay;
+window.sharkBorrow = sharkBorrow;
+window.sharkRepay = sharkRepay;
 
 function bankHtml() {
   if (!S) return '';
@@ -1839,16 +1919,24 @@ function bankHtml() {
   const me = bankMe();
   if (!me) return '<p class="mc-sub">数据已变化，请重新打开</p>';
 
+  const tabs = `
+    <div class="ab-chips" style="margin:12px 0 0">
+      <button type="button" class="ab-chip${bankTab === 'bank' ? ' on' : ''}" onclick="pickBankTab('bank')">🏦 银行贷款</button>
+      <button type="button" class="ab-chip${bankTab === 'shark' ? ' on' : ''}" onclick="pickBankTab('shark')">🦈 高利贷</button>
+    </div>`;
   const head = `
-    <h3 class="mc-title" style="margin:0 0 5px">🏦 银行</h3>
-    <p class="mc-sub" style="margin:0">贷款每回合末计息 <b>${bankPct()}%</b>（复利 ×${B.rate}），
-      ${B.terms} 回合后强制结清；<b>上一笔没还清就不能再借</b>。</p>`;
+    <h3 class="mc-title" style="margin:0 0 5px">${bankTab === 'shark' ? '🦈 高利贷' : '🏦 银行'}</h3>
+    <p class="mc-sub" style="margin:0">🎯 <b>同时只能欠一笔</b> —— 把手上那笔还清，才能再借（银行 / 高利贷都一样）。</p>
+    ${tabs}`;
 
   if (me.bankrupt) {
     return `${head}
       <p class="mc-sub" style="margin-top:12px">你已经出局了，银行不再受理。</p>
       <div class="mc-actions"><button class="btn btn-primary" onclick="closeModal()">知道了</button></div>`;
   }
+
+  // 🦈 高利贷那一档：整套换成另一个面板（两条产品线只共用这个 modal 外壳）
+  if (bankTab === 'shark') return `${head}${sharkHtml(me)}`;
 
   /* ---- 有欠款：只显示账单 + 还款 ---- */
   const loan = me.loan;
@@ -1870,12 +1958,26 @@ function bankHtml() {
       </div>
       <p class="mc-sub">${urgent
         ? '⏰ 下一次回合结束就是强制结清日：届时现金不够，会弹<b>筹钱面板</b>交给你自己抵押 / 拆房 / 挂牌；<b>实在凑不齐才破产</b>（名下地产收归银行、不会转给对手）。'
-        : '提前还清没有罚息，随时都能还 —— 每多撑一个回合就多 20%，越早还越便宜。'}</p>
+        : `提前还清没有罚息，随时都能还 —— 每多撑一个回合就多 ${bankPct()}%，越早还越便宜。`}</p>
       <div class="mc-actions">
         <button class="btn btn-good" onclick="bankRepay()"${lack > 0 ? ' disabled' : ''}>
           ${lack > 0 ? `还清 · 还差 ${fmt(lack)}` : `✅ 还清 ${fmt(loan.amount)}`}
         </button>
         <button class="btn btn-ghost" onclick="closeModal()">稍后再说</button>
+      </div>`;
+  }
+
+  /* ---- 欠着高利贷：两档互斥，先还了再来 ---- */
+  if (me.shark) {
+    return `${head}
+      <div class="mc-rows" style="margin:14px 0 12px">
+        <div class="mc-row"><span>你的总资产</span><b>${fmt(me.netWorth)}</b></div>
+        <div class="mc-row mc-row-debt"><span>🦈 未结清高利贷</span><b class="bad">${fmt(me.shark.amount)}</b></div>
+      </div>
+      <p class="mc-sub">你已经欠着高利贷了 —— <b>两档只能欠一笔</b>。先把它还掉，才能再到银行借。</p>
+      <div class="mc-actions">
+        <button class="btn btn-blue" onclick="pickBankTab('shark')">🦈 去看高利贷</button>
+        <button class="btn btn-ghost" onclick="closeModal()">知道了</button>
       </div>`;
   }
 
@@ -1917,7 +2019,105 @@ function bankHtml() {
         <button class="btn btn-ghost" onclick="closeModal()">先不借</button>
       </div>
     ` : `
-      <p class="mc-sub">总资产还太少（可借上限要至少 ${fmt(B.min)}），暂时借不到钱。</p>
+      <p class="mc-sub">总资产还太少（可借上限要至少 ${fmt(B.min)}），银行暂时借不到。</p>
+      <p class="mc-sub">💡 但<b>高利贷不看总资产</b> —— 切到「🦈 高利贷」还能借到 ¥${fmt(sharkCfg().max)}。</p>
+      <div class="mc-actions">
+        <button class="btn btn-blue" onclick="pickBankTab('shark')">🦈 看看高利贷</button>
+        <button class="btn btn-ghost" onclick="closeModal()">知道了</button>
+      </div>
+    `}`;
+}
+
+/**
+ * 🦈 高利贷面板（银行 modal 的第二档）。
+ * 与银行贷款的差别就三条：**无抵押**（额度固定 ¥max，净资产 0 也能借）、
+ * **利息一次性**（借出那一刻就按 40% 落定，提前还不减）、**2 个回合强制结清**。
+ */
+function sharkHtml(me) {
+  const SH = sharkCfg();
+  const s = me.shark;
+
+  /* ---- 有欠款：账单 + 还款 ---- */
+  if (s) {
+    const left = Math.max(0, SH.terms - s.terms);
+    const lack = Math.max(0, s.amount - me.money);
+    const urgent = left <= 1;
+    return `
+      <div class="mc-rows" style="margin:14px 0 12px">
+        <div class="mc-row"><span>本金</span><b>${fmt(s.principal)}</b></div>
+        <div class="mc-row"><span>一次性利息</span><b class="bad">+${fmt(s.amount - s.principal)}（${sharkPct()}%）</b></div>
+        <div class="mc-row mc-row-debt"><span>当前欠款</span><b class="bad">${fmt(s.amount)}</b></div>
+        <div class="mc-row"><span>已过回合</span><b>${s.terms}/${SH.terms}</b></div>
+        <div class="mc-row${urgent ? ' mc-row-debt' : ''}">
+          <span>强制结清 · 还剩 ${left} 个回合</span><b class="bad">${fmt(s.amount)}</b>
+        </div>
+        <div class="mc-row"><span>你手上的现金</span><b>${fmt(me.money)}</b></div>
+      </div>
+      <p class="mc-sub">${urgent
+        ? '⏰ 下一次回合结束就是强制结清日：届时现金不够，会弹<b>筹钱面板</b>交给你自己抵押 / 拆房 / 挂牌；<b>实在凑不齐才破产</b>。'
+        : `这 ${sharkPct()}% 是<b>借出时就固定</b>的，提前还也<b>不减</b> —— 早还只是早点了结。欠着它期间，银行那档也借不了。`}</p>
+      <div class="mc-actions">
+        <button class="btn btn-good" onclick="sharkRepay()"${lack > 0 ? ' disabled' : ''}>
+          ${lack > 0 ? `还清 · 还差 ${fmt(lack)}` : `✅ 还清 ${fmt(s.amount)}`}
+        </button>
+        <button class="btn btn-ghost" onclick="closeModal()">稍后再说</button>
+      </div>`;
+  }
+
+  /* ---- 欠着银行贷款：两档互斥 ---- */
+  if (me.loan) {
+    return `
+      <div class="mc-rows" style="margin:14px 0 12px">
+        <div class="mc-row"><span>你的总资产</span><b>${fmt(me.netWorth)}</b></div>
+        <div class="mc-row mc-row-debt"><span>🏦 未结清银行贷款</span><b class="bad">${fmt(me.loan.amount)}</b></div>
+      </div>
+      <p class="mc-sub">你已经欠着银行贷款了 —— <b>两档只能欠一笔</b>。先把它还掉，才能借高利贷。</p>
+      <div class="mc-actions">
+        <button class="btn btn-blue" onclick="pickBankTab('bank')">🏦 去看银行贷款</button>
+        <button class="btn btn-ghost" onclick="closeModal()">知道了</button>
+      </div>`;
+  }
+
+  /* ---- 无欠款：借款表单 ---- */
+  const limit = me.sharkLimit || 0;
+  const canBorrow = limit >= SH.min;
+  const draft = sharkDraft != null && sharkDraft !== '' && Number.isFinite(Math.floor(Number(sharkDraft)))
+    ? Math.max(SH.min, Math.min(limit, Math.floor(Number(sharkDraft))))
+    : limit;
+
+  const quick = [];
+  const addQuick = (label, val) => {
+    const v = Math.floor(val);
+    if (v >= SH.min && v <= limit && !quick.some((q) => q.v === v)) quick.push({ label, v });
+  };
+  addQuick(`借满 ${fmt(limit)}`, limit);
+  addQuick(`一半 ${fmt(limit / 2)}`, limit / 2);
+  addQuick(`最低 ${fmt(SH.min)}`, SH.min);
+
+  return `
+    <div class="mc-rows" style="margin:14px 0 12px">
+      <div class="mc-row"><span>你的总资产</span><b>${fmt(me.netWorth)}</b></div>
+      <div class="mc-row"><span>抵押要求</span><b class="up">无 · 没钱也能借</b></div>
+      <div class="mc-row"><span>可借区间</span><b>${canBorrow ? `${fmt(SH.min)} ~ ${fmt(limit)}` : '——'}</b></div>
+      <div class="mc-row"><span>代价</span><b class="bad">当场 +${sharkPct()}% · ${SH.terms} 个回合内必须还清</b></div>
+    </div>
+    ${canBorrow ? `
+      <div class="field" style="margin-bottom:10px">
+        <label>借多少？</label>
+        <input id="sharkAmount" type="number" min="${SH.min}" max="${limit}" step="50"
+               value="${draft}" oninput="setSharkDraft(this.value)" />
+      </div>
+      <div class="ab-chips" style="margin-bottom:10px">
+        ${quick.map((q) => `<button type="button" class="ab-chip" onclick="pickSharkAmount(${q.v})">${q.label}</button>`).join('')}
+      </div>
+      <p class="mc-sub" id="sharkPreview">${sharkPreviewHtml(draft)}</p>
+      <p class="mc-sub">⚠️ 利息<b>借出时就落定</b>，提前还也不减；${SH.terms} 个回合后到期，届时现金不够会弹<b>筹钱面板</b>让你自己筹，实在凑不齐就<b>破产</b>。</p>
+      <div class="mc-actions">
+        <button class="btn btn-blue" onclick="sharkBorrow()">🦈 借入</button>
+        <button class="btn btn-ghost" onclick="closeModal()">先不借</button>
+      </div>
+    ` : `
+      <p class="mc-sub">你现在借不了，先把手上的欠款还清。</p>
       <div class="mc-actions"><button class="btn btn-primary" onclick="closeModal()">知道了</button></div>
     `}`;
 }
@@ -2259,6 +2459,10 @@ const DEED_STYLE = {
   loanInterest: { tag: '📈 贷款计息', cls: 'an-tax' },
   loanRepaid: { tag: '✅ 还清贷款', cls: 'an-redeem' },
   loanDue: { tag: '⏰ 贷款到期', cls: 'an-tax' },
+  shark: { tag: '🦈 借高利贷', cls: 'an-shark' },
+  sharkTick: { tag: '⏳ 高利贷催收', cls: 'an-shark' },
+  sharkRepaid: { tag: '✅ 还清高利贷', cls: 'an-redeem' },
+  sharkDue: { tag: '⏰ 高利贷到期', cls: 'an-shark' },
 };
 
 /* 进监狱的三种由头 */
@@ -2297,6 +2501,14 @@ function showActionNotice(n) {
   } else if (n.kind === 'loanRepaid') {
     sub = `还清 <b>-${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
   } else if (n.kind === 'loanDue') {
+    sub = `需偿还 <b>${fmt(n.amount)}</b>　现金不够可以抵押 / 拆房 / 挂牌筹钱`;
+  } else if (n.kind === 'shark') {
+    sub = `借入 <b>+${fmt(n.amount)}</b>　一次性利息 <b>+${fmt(n.fee)}</b>　${n.terms} 个回合内需还 <b>${fmt(n.due)}</b>　余额 ${fmt(n.money)}`;
+  } else if (n.kind === 'sharkTick') {
+    sub = `还剩 <b>${n.left}</b> 个回合　需还 <b>${fmt(n.owe)}</b>　（第 ${n.terms}/${n.termsMax} 个回合末）`;
+  } else if (n.kind === 'sharkRepaid') {
+    sub = `还清 <b>-${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
+  } else if (n.kind === 'sharkDue') {
     sub = `需偿还 <b>${fmt(n.amount)}</b>　现金不够可以抵押 / 拆房 / 挂牌筹钱`;
   } else if (n.kind === 'build') {
     if (n.hotel) tag = '🏨 升级旅馆';
@@ -2519,11 +2731,12 @@ function showRules() {
         </ol>
       </section>
       <section class="rule-sec">
-        <h4 class="rule-sec-h">🏦 银行贷款</h4>
+        <h4 class="rule-sec-h">🏦 贷款（两档，同时只能欠一笔）</h4>
         <ol class="rule-list">
-          <li>点顶栏 <b>🏦 银行</b> 就能借：<b>¥100 起</b>，上限是<b>总资产的 50%</b>，金额自定。</li>
-          <li>每当<b>你自己的回合结束</b>，欠款 <b>×1.2</b>（+20% 复利）；<b>满 5 个回合强制结清</b>，届时现金不够会弹<b>筹钱面板</b>让你自己抵押 / 拆房 / 挂牌，实在凑不齐才<b>破产</b>（地产收归银行）。</li>
-          <li>还清前不能再借，提前还款无罚息；「总资产」显示的是<b>扣除欠款后</b>的数字。</li>
+          <li>点顶栏 <b>🏦 银行</b> 切换两档：<b>🏦 银行贷款</b>（要抵押）和 <b>🦈 高利贷</b>（不要抵押）。<b>同时只能欠一笔</b>，还清才能再借。</li>
+          <li><b>🏦 银行贷款</b>：<b>¥100 起</b>，上限是<b>总资产的 50%</b>，金额自定；每当<b>你自己的回合结束</b>，欠款 <b>×1.15</b>（+15% 复利），<b>满 5 个回合强制结清</b>。提前还款无罚息，越早还越便宜。</li>
+          <li><b>🦈 高利贷</b>：<b>不看总资产、不用抵押</b>，净资产为 0 也能借，上限固定 <b>¥500</b>；借出当场就欠 <b>本金 +40%</b>（一次性，提前还也不减），<b>2 个回合</b>内必须还清 —— 急用钱时最快、也最贵的一条路。</li>
+          <li>两档到期时现金不够，都会弹<b>筹钱面板</b>让你自己抵押 / 拆房 / 挂牌，实在凑不齐才<b>破产</b>（地产收归银行）。「总资产」显示的都是<b>扣除欠款后</b>的数字。</li>
         </ol>
       </section>
     </div>
