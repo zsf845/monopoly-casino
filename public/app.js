@@ -2699,32 +2699,29 @@ function gambleHtml() {
       const canPass = !seat.sitOut && seat.stake == null && uni != null;
       // 输入框预填：自己已表态就填自己的，否则填本把统一注额；桌主在定注时预填**上一把**的数额
       const prefill = seat.stake != null ? seat.stake : (uni != null ? uni : (isOwner && lastStake ? lastStake : ''));
-      // 操作区下方那行说明，按当前处境挑一句最贴切的
+      // 操作区下方那行说明，按当前处境挑一句最贴切的（只留当下该做什么）
       let betHint;
       if (lockBet) {
-        betHint = `等 <b>${esc(ownerName)}</b> 定<b>这一把</b>的注额（每把都由踩中游乐场的人重新定）—— 定完你就能跟注或加价`
-          + (broke ? `；你现在现金只剩 ${fmt(limit)}，顺手点「💰 回棋盘筹钱」凑够 <b>${fmt(minBet)}</b>` : '');
+        betHint = `等 <b>${esc(ownerName)}</b> 定这一把的注额 —— 定完就能跟注`
+          + (broke ? `；现金只剩 ${fmt(limit)}，先点「回棋盘筹钱」凑够 <b>${fmt(minBet)}</b>` : '');
       } else if (broke) {
-        betHint = `现金只剩 ${fmt(limit)}，凑够 <b>${fmt(minBet)}</b> 才能下注 —— 点「💰 回棋盘筹钱」抵押 / 拆房 / 挂牌 / 贷款都行`;
+        betHint = `现金只剩 ${fmt(limit)}，凑够 <b>${fmt(minBet)}</b> 才能下注 —— 点「回棋盘筹钱」抵押 / 拆房 / 挂牌 / 贷款都行`;
       } else if (called) {
-        betHint = `你已跟注 <b>${fmt(seat.stake)}</b> —— 想加价就改上面的数字（已经下注，这一把不能再旁观、也不能离席，得把它打完）`;
+        betHint = `已跟注 <b>${fmt(seat.stake)}</b> —— 想加价就改上面的数字（下过注，这一把不能旁观、也不能离席）`;
       } else if (seat.sitOut) {
-        betHint = `你本把在旁观摩 —— 想回来就点「跟注 <b>${fmt(uni)}</b>」（随时能反悔）`;
+        betHint = `本把观战中 —— 点「跟注 <b>${fmt(uni)}</b>」可回牌局`;
       } else if (uni == null) {
-        betHint = `你是踩中游乐场的人 —— <b>这一把的注额由你定</b>（下限 ${fmt(minBet)}，上限 ${fmt(limit)} = 当前现金），全桌跟着你走`
-          + (lastStake ? `；上一把是 <b>${fmt(lastStake)}</b>，已经帮你填在框里了，沿用就直接点「定注」` : '');
+        betHint = `你是桌主 —— <b>这一把的注额由你定</b>（下限 ${fmt(minBet)}，上限 ${fmt(limit)} = 现金）`
+          + (lastStake ? `；上把 <b>${fmt(lastStake)}</b> 已填好，沿用就点「定注」` : '');
       } else {
         betHint = `跟注 <b>${fmt(uni)}</b> 参战；不押就点「本把旁观」`;
       }
       actions = `
         <div class="bj-quick">本桌统一注额：<b>${uni == null
-            ? (isOwner ? '这一把还没定 —— 你来定' : `这一把还没定 —— 等 ${esc(ownerName)} 定注`)
-            : fmt(uni)}</b>
-          ${uni == null
-            ? (isOwner
-              ? `（每一把都由你来定 —— 是你踩中的游乐场；下限 ${fmt(minBet)}，上限 ${fmt(limit)} = 当前现金）`
-              : `（每一把都由踩中游乐场的 <b>${esc(ownerName)}</b> 重新定：他定完，你才能跟注或加价）`)
-            : '（全场必须一致：点「跟注」，或者加价把全桌抬上去）'}</div>
+            ? (isOwner ? '这一把还没定 —— 你来定' : `这一把还没定 —— 等 ${esc(ownerName)} 定`)
+            : fmt(uni)}</b>${uni == null
+            ? (isOwner ? `　下限 ${fmt(minBet)} / 上限 ${fmt(limit)}` : '')
+            : '　全场一致；点「跟注」，或加价把全桌抬上去'}</div>
         <div class="bj-betrow">
           <input id="bjAmount" class="bj-input" type="number" inputmode="numeric" min="${minBet}" max="${limit}"
                  value="${prefill}"
@@ -2739,9 +2736,9 @@ function gambleHtml() {
         </div>`}
         <div class="bj-quick">${betHint}<br>
           ${idle.length
-            ? `<b>${idleNames}</b> 还没表态（跟注或旁观）—— 全员表态后桌主才能提前开牌；到点会自动开，没表态的人<b>留座观战</b>`
-            : `${readyCount} 家已跟注（注额 ${uni == null ? '—' : fmt(uni)}）—— 桌主可以开牌了`}
-          <br>庄家会陪打（同样注额，钱由银行出）：<b>全场点数最大者通吃，同点平分</b></div>
+            ? `<b>${idleNames}</b> 还没表态 —— 全员表态后可提前开牌，到点自动开（没表态的留座观战）`
+            : `${readyCount} 家已跟注 —— 可以开牌了`}
+          <br>庄家陪打（同注额，银行出）：<b>全场点数最大者通吃，同点平分</b></div>
         <div class="mc-actions">
           ${isOwner
             ? (idle.length
@@ -2760,21 +2757,21 @@ function gambleHtml() {
           <button class="btn btn-primary" onclick="bjJoin()">加入牌桌</button>
           <button class="btn btn-ghost" onclick="bjClose()">关闭</button>
         </div>
-        <div class="bj-quick">发牌后就进不去了 —— 想玩趁现在。入座后跟注到本桌注额
-          （${uni == null ? `注额下限 ${fmt(minBet)}，等桌主定注` : `当前 <b>${fmt(uni)}</b>`}），
-          <b>全场（含庄家）点数最大者通吃</b>，同点平分</div>`;
+        <div class="bj-quick">发牌后就进不去了 —— 想玩趁现在；入座跟注到本桌注额
+          （${uni == null ? `下限 ${fmt(minBet)}，等桌主定` : `当前 <b>${fmt(uni)}</b>`}），
+          <b>全场（含庄家）最大者通吃、同点平分</b></div>`;
     }
   } else if (g.phase === 'play') {
     if (seat && seat.sitOut) {
       actions = `<div class="mc-actions"><button class="btn btn-ghost" onclick="bjClose()">关闭</button></div>
-                 <div class="bj-quick">本把没下注，在旁观摩 —— 下一把可以重新押</div>`;
+                 <div class="bj-quick">本把没下注，旁观中 —— 下一把可重押</div>`;
     } else if (seat && !seat.stood && !seat.bust) {
       actions = `<div class="mc-actions">
         <button class="btn btn-blue" onclick="bjHit()">要牌</button>
         <button class="btn btn-primary" onclick="bjStand()">停牌</button>
       </div>`;
     } else if (seat) {
-      actions = `<div class="bj-quick">已停牌，等其他玩家……</div>`;
+      actions = `<div class="bj-quick">已停牌，等其他人……</div>`;
     } else {
       actions = `<div class="mc-actions"><button class="btn btn-ghost" onclick="bjClose()">关闭</button></div>
                  <div class="bj-quick">观战中</div>`;
@@ -2796,10 +2793,10 @@ function gambleHtml() {
         ${canLeave ? '<button class="btn btn-ghost" onclick="bjLeave()" title="退出牌桌：下一把不再带你（本把赢的照拿）">离席（退出下一把）</button>' : ''}
       </div>
       <div class="bj-quick">${!seat
-        ? '你人不在牌桌上 —— 看完结果关掉就行'
+        ? '你不在牌桌上 —— 关掉就行'
         : seat.sitOut
-          ? '本把没下注，没输也没赢 —— 等桌主决定，下一把可以重新押'
-          : '等桌主决定要不要再来一把 —— 想接着玩就等着，别点「离席」（那是退出牌桌）'}</div>`;
+          ? '本把没下注，没输没赢 —— 下一把可重押'
+          : '等桌主决定 —— 想接着玩就等着，别点「离席」（那是退桌）'}</div>`;
     }
   }
 
@@ -2810,10 +2807,10 @@ function gambleHtml() {
     const hostName = seatName(g.ownerId);
     if (left > 0) {
       notice = isOwner
-        ? `<div class="bj-notice host">🎬 第 ${g.round}/${g.maxRounds} 把结束 —— 你来决定：<b>再来一把</b>（还剩 ${left} 把）或 <b>散场</b><br>下一把的注额还是由你重新定</div>`
-        : `<div class="bj-notice">🎬 第 ${g.round}/${g.maxRounds} 把结束 —— 等 <b>${esc(hostName)}</b> 决定要不要再来一把（还剩 ${left} 把）<br>想接着玩就等着，<b>先别点离席</b>；他开下一把会重新定注</div>`;
+        ? `<div class="bj-notice host">🎬 第 ${g.round}/${g.maxRounds} 把结束 —— 你来决定：<b>再来一把</b>（还剩 ${left} 把）或 <b>散场</b>；下一把注额还由你定</div>`
+        : `<div class="bj-notice">🎬 第 ${g.round}/${g.maxRounds} 把结束 —— 等 <b>${esc(hostName)}</b> 决定要不要再来一把（还剩 ${left} 把）· 想接着玩别点「离席」</div>`;
     } else {
-      notice = `<div class="bj-notice">🏁 本轮 ${g.maxRounds} 把已全部打完 —— 等 <b>${esc(hostName)}</b> 散场收摊</div>`;
+      notice = `<div class="bj-notice">🏁 本轮 ${g.maxRounds} 把已全部打完 —— 等 <b>${esc(hostName)}</b> 散场</div>`;
     }
   }
 
@@ -2827,23 +2824,22 @@ function gambleHtml() {
       <div class="bj-timerrow">
         <div class="bj-timer"><span id="bjTimerFill"></span></div>
         ${seated && g.phase === 'bet'
-          ? `<button class="bj-extend" onclick="bjExtend()" title="把下注倒计时往后推 ${Math.round((S.gambleExtendMs || 30000) / 1000)} 秒，可以反复点">延时</button>`
+          ? `<button class="bj-extend" onclick="bjExtend()" title="下注倒计时 +${Math.round((S.gambleExtendMs || 30000) / 1000)} 秒（可反复点）">延时</button>`
           : ''}
       </div>
       <div class="bj-dealer">
         <div class="bj-label">${g.phase === 'bet' ? '待下注' : (g.phase === 'play' ? '本把底池' : '上把底池')}</div>
         <div class="bj-pot-num">${fmt(stakeTotal)}</div>
-        <div class="bj-none">各家注金 + 庄家那份${uni ? `（含庄家 ${fmt(uni)}，银行出）` : ''} · 全场最大者通吃</div>
+        <div class="bj-none">注金合计${uni ? ` · 含庄家 ${fmt(uni)}（银行出）` : ''} · 全场最大者通吃</div>
       </div>
       <div class="bj-seats">
         ${bjDealerRow(g)}
         ${(g.seats || []).map((s) => bjSeatRow(g, s)).join('')}
       </div>
       <div class="bj-meta">🎡 奖池 ${fmt(S.pot)}　·　我的现金 ${fmt(me.money)}</div>
-      <div class="bj-meta">领奖进度（我）：本次踩中已赢 <b>${myProg.wins}/${jp.wins}</b> 把 ——
-        ${myProg.open
-          ? `这一桌最多 ${jp.rounds} 把，赢够 ${jp.wins} 把就领走全部奖池`
-          : `（只有自己踩中那次才计数）下次踩中游乐场重新数，赢 ${jp.wins} 把领走全部奖池`}</div>
+      <div class="bj-meta">领奖：本次踩中已赢 <b>${myProg.wins}/${jp.wins}</b> 把${myProg.open
+        ? ` · 本桌赢够 ${jp.wins} 把领走全部奖池（最多 ${jp.rounds} 把）`
+        : ` · 下次踩中游乐场重新数`}</div>
       ${notice}
       ${actions}
     </div>`;
@@ -3207,21 +3203,20 @@ function showRules() {
         <h4 class="rule-sec-h">🎲 回合与掷骰</h4>
         <ol class="rule-list">
           <li>轮流掷骰前进：无主地可<b>买下</b>，别人的地要<b>付租</b>。</li>
-          <li>一回合只掷一次，掷出<b>双数</b>可再掷（连三次双数进监狱）。掷完非双数，掷骰键<b>变灰</b>。</li>
-          <li>掷过骰才能点「<b>结束回合</b>」，没掷过时它是灰的。</li>
-          <li>回合 <b>60 秒</b>：超时系统替你掷一次再交回合；不够就点「<b>延时</b>」（+30 秒，可反复）。</li>
+          <li>掷出<b>双数</b>可再掷（连三次进监狱）；掷完非双数，掷骰键变灰。</li>
+          <li>掷过骰才能点「<b>结束回合</b>」。</li>
+          <li>回合 <b>60 秒</b>：超时系统代掷并交回合；不够点「<b>延时</b>」（+30 秒，可反复）。</li>
         </ol>
       </section>
 
       <section class="rule-sec">
         <h4 class="rule-sec-h">🏠 地产与建筑</h4>
         <ol class="rule-list">
-          <li>经过起点、或正好停在起点，都领 <b>¥200</b>。</li>
-          <li><b>钱不够也不会被跳过</b>：买地、加盖照样弹面板，可点「<b>🏦 抵押筹钱</b>」当场换现金。</li>
-          <li>只有<b>重复走到自己的地</b>才能加盖，<b>一次落点最多 2 栋</b>；满 <b>4 栋</b>后升级为<b>旅馆 🏨</b>。</li>
-          <li>集齐街区后加盖要<b>均衡推进</b>（先给楼少的那块盖）。</li>
-          <li>集齐同街区（同色）全部地块 → 该街区<b>所有档位过路费 ×2</b>（含房子与旅馆）。</li>
-          <li>抵押拿<b>半价</b>、赎回付<b>半价 +10%</b>、拆房回收<b>一半</b>建筑费。抵押中收不到租；拆掉的房子要再停到这块地才能重建。</li>
+          <li>经过或停在起点，都领 <b>¥200</b>。</li>
+          <li><b>钱不够照样弹面板</b>：可点「<b>🏦 抵押筹钱</b>」当场换现金。</li>
+          <li>只有<b>重复走到自己的地</b>才能加盖，<b>一次落点最多 2 栋</b>；满 <b>4 栋</b>升级为<b>旅馆 🏨</b>；集齐街区后要<b>均衡推进</b>（先给楼少的盖）。</li>
+          <li>集齐同街区（同色）全部地块 → 该街区<b>过路费 ×2</b>（含房子与旅馆）。</li>
+          <li>抵押拿<b>半价</b>、赎回付<b>半价 +10%</b>、拆房回收<b>一半</b>建筑费；抵押中收不到租，拆掉的房子要再停到这块地才能重建。</li>
         </ol>
       </section>
 
@@ -3229,12 +3224,11 @@ function showRules() {
         <h4 class="rule-sec-h">💰 钱、卡片与监狱</h4>
         <ol class="rule-list">
           <li><b>机会 / 命运</b>抽卡；<b>所得税 / 奢侈税</b>进奖池。</li>
-          <li><b>游乐场 🎡</b>：停在左上角开一张 <b>21 点</b>牌桌，<b>庄家陪打</b>（注额与全场一致、钱由银行出，16 点以下必补、17 点停牌）—— <b>全场（含庄家）比点数，最大者通吃整池、同点平分</b>。注额<b>全桌统一</b>：谁定得多全桌就跟到那个数，点「跟注」即可（上限 = 当前现金，钱不够可以先抵押 / 贷款 / 卖挂牌筹钱）；<b>其他人也能入座</b>，一个人也能和庄家单挑。一桌最多 <b>3 把</b>，发牌后进不去。钱账：<b>庄家赢 → 玩家注金进奖池</b>；<b>玩家赢 → 直接分走整池，奖池一分不动</b>（不再凭空多出钱）。<b>每次踩中游乐场这一桌里赢够 2 把 → 当场领走全部奖池</b>。</li>
-          <li>两张<b>去游乐场</b>的牌：<b>机会</b>里能抽到「<b>游乐场车票 🎫</b>」（共 2 张）—— 存着，轮到自己、掷骰前点开<b>个人信息面板</b>就能用，直接走到游乐场开桌（最多存 3 张，再多抽到折算 ¥100）；<b>命运</b>里能抽到「<b>乘坐发财车，直达游乐场</b>」—— 抽到就走过去开桌。</li>
-          <li><b>发财车「两端高、中间低」</b>：它的中奖率不是固定值，而是按你的<b>身家相对全场人均的倍数</b>实时浮动 —— 绝大多数人被压在 <b>15%</b>，只有<b>两头</b>翘起来：身家不到人均 <b>三分之一</b>的穷人 <b>80%</b>、超过人均 <b>两倍</b>的土豪 <b>40%</b>。开局大家身家接近，基本没人被送进赌场；后期穷富分明，最穷和最富的就一起被送来。</li>
+          <li><b>游乐场 🎡</b>：停在左上角开一张 <b>21 点</b>桌，<b>庄家陪打</b>（注额同全场、钱由银行出，17 点停牌）—— <b>全场（含庄家）比点数，最大者通吃整池、同点平分</b>。注额<b>全桌统一</b>，点「跟注」跟上（上限 = 现金），<b>其他人也能入座</b>。一桌最多 <b>3 把</b>，发牌后进不去。钱账：<b>庄家赢 → 玩家注金进奖池</b>；<b>玩家赢 → 分走整池，奖池不动</b>。<b>踩中这一桌赢够 2 把 → 当场领走全部奖池</b>。</li>
+          <li>两张<b>去游乐场</b>的牌：<b>机会</b>里抽到「<b>游乐场车票 🎫</b>」（2 张）—— 轮到自己、掷骰前在<b>个人信息面板</b>使用，走去游乐场开桌（最多存 3 张，多的折 ¥100）；<b>命运</b>里抽到「<b>乘坐发财车，直达游乐场</b>」—— 抽到即开桌。</li>
+          <li><b>发财车「两端高、中间低」</b>：中奖率按你的<b>身家相对全场人均的倍数</b>实时浮动 —— 多数人压在 <b>15%</b>，两头翘起：不到人均 <b>1/3</b> 的穷人 <b>80%</b>、超过人均 <b>2 倍</b>的土豪 <b>40%</b>。开局身家接近，基本没人进赌场；后期穷富分明，两头一起被送来。</li>
           <li>进监狱：缴 <b>¥50</b> 保释、用<b>出狱卡</b>、或掷<b>双数</b>出狱；蹲满 3 回合强制缴保释金。在押期间收不到租。</li>
-          <li>付不起账时<b>系统不碰你的地</b> —— 租金、税、机会 / 命运卡乃至<b>贷款到期</b>，都一样弹<b>筹钱面板</b>，自己选抵押 / 拆房 / 挂牌，凑够点「<b>付清</b>」。</li>
-          <li>欠款期间不能掷骰、不能结束回合；倒计时归零仍未凑齐，系统才代为变卖，还不清就<b>破产出局</b>（资产归债主）。</li>
+          <li>付不起账时<b>系统不碰你的地</b> —— 租金、税、卡片乃至<b>贷款到期</b>，都弹<b>筹钱面板</b>，自己抵押 / 拆房 / 挂牌凑够再点「<b>付清</b>」；欠款期间不能掷骰、不能结束回合，倒计时归零才代为变卖，还不清就<b>破产出局</b>（资产归债主）。</li>
           <li>活到最后的人就是<b>地产大亨</b>！</li>
         </ol>
       </section>
@@ -3251,9 +3245,9 @@ function showRules() {
       <section class="rule-sec">
         <h4 class="rule-sec-h">🤖 托管与人机</h4>
         <ol class="rule-list">
-          <li>点顶栏 <b>🤖</b> 一键托管：AI 替你掷骰、买地、加盖、赎回；点「<b>接管</b>」或随手点一下操作即收回。</li>
-          <li><b>掉线 / 切后台</b>给 <b>20 秒</b>缓冲，超时才临时接管；人一回来立刻交回，倒计时也补回来。</li>
-          <li>房间号记在这台设备上：切后台、刷新、重开浏览器都会自动回到原局，也可点首页「<b>▶ 继续上一局</b>」。</li>
+          <li>点顶栏 <b>🤖</b> 一键托管：AI 替你掷骰、买地、加盖、赎回；点「<b>接管</b>」或随手点一下即收回。</li>
+          <li><b>掉线 / 切后台</b>给 <b>20 秒</b>缓冲，超时才临时接管；人回来立刻交回，倒计时也补回来。</li>
+          <li>房间号记在本机：切后台、刷新、重开浏览器都自动回原局，也可点首页「<b>▶ 继续上一局</b>」。</li>
           <li>房主可在大厅「<b>＋ 添加人机</b>」并选<b>难度</b>：<b>休闲</b>不抢地、买地与盖房都看心情（陪新手玩）；<b>标准</b>会抢关键地、会加盖（性格分激进 / 均衡 / 保守）。一个人也能开局。</li>
         </ol>
       </section>
@@ -3261,9 +3255,9 @@ function showRules() {
         <h4 class="rule-sec-h">🏦 贷款（两档，同时只能欠一笔）</h4>
         <ol class="rule-list">
           <li>点顶栏 <b>🏦 银行</b> 切换两档：<b>🏦 银行贷款</b>（要抵押）和 <b>🦈 高利贷</b>（不要抵押）。<b>同时只能欠一笔</b>，还清才能再借。</li>
-          <li><b>🏦 银行贷款</b>：<b>¥100 起</b>，上限是<b>总资产的 50%</b>，金额自定；每当<b>你自己的回合结束</b>，欠款 <b>×1.15</b>（+15% 复利），<b>满 5 个回合强制结清</b>。提前还款无罚息，越早还越便宜。</li>
-          <li><b>🦈 高利贷</b>：<b>不看总资产、不用抵押</b>，净资产为 0 也能借，上限固定 <b>¥500</b>；借出当场就欠 <b>本金 +40%</b>（一次性，提前还也不减），<b>2 个回合</b>内必须还清 —— 急用钱时最快、也最贵的一条路。</li>
-          <li>两档到期时现金不够，都会弹<b>筹钱面板</b>让你自己抵押 / 拆房 / 挂牌，实在凑不齐才<b>破产</b>（地产收归银行）。「总资产」显示的都是<b>扣除欠款后</b>的数字。</li>
+          <li><b>🏦 银行贷款</b>：<b>¥100 起</b>，上限 = <b>总资产的 50%</b>；每当<b>自己的回合结束</b>，欠款 <b>×1.15</b>（+15% 复利），<b>满 5 回合强制结清</b>。提前还无罚息，越早越便宜。</li>
+          <li><b>🦈 高利贷</b>：<b>不看总资产、不用抵押</b>，净资产为 0 也能借，<b>上限固定 ¥500</b>；借出当场就欠 <b>本金 +40%</b>（一次性，提前还也不减），<b>2 个回合</b>内必须还清 —— 最快也最贵。</li>
+          <li>两档到期时现金不够，都弹<b>筹钱面板</b>让你自己抵押 / 拆房 / 挂牌，实在凑不齐才<b>破产</b>（地产收归银行）。「总资产」都是<b>扣除欠款后</b>的数字。</li>
         </ol>
       </section>
     </div>
