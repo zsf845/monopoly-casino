@@ -1968,6 +1968,7 @@ function bankHtml() {
       <div class="mc-row"><span>你的总资产</span><b>${fmt(me.netWorth)}</b></div>
       <div class="mc-row"><span>可借区间</span><b>${canBorrow ? `${fmt(B.min)} ~ ${fmt(limit)}` : '——'}</b></div>
       <div class="mc-row"><span>上限算法</span><b>总资产 × ${Math.round(B.limitRatio * 100)}%</b></div>
+      <div class="mc-row"><span>利息</span><b class="bad">每回合末 +${bankPct()}%（复利）</b></div>
     </div>
     ${canBorrow ? `
       <div class="field" style="margin-bottom:10px">
