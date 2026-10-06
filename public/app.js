@@ -979,20 +979,26 @@ function pcardEl(id) {
   return [...list.querySelectorAll('.pcard')].find((c) => c.dataset.pid === id) || null;
 }
 
-/** 卡中心的视口坐标；卡片被滑出屏幕（手机端玩家条可横滑）时返回 null，交给降级处理 */
-function cardCenter(id) {
+/** 目标卡片的视口矩形；不在 DOM 或已被滑出屏幕（手机端玩家条可横滑）时返回 null */
+function visibleCardRect(id) {
   const c = pcardEl(id);
   if (!c) return null;
   const r = c.getBoundingClientRect();
   if (!r.width || r.right < 0 || r.left > innerWidth || r.bottom < 0 || r.top > innerHeight) return null;
-  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  return r;
 }
 
-/** 击中特效炸开：番茄是红色汁液、玫瑰是粉色花瓣 —— DOM 结构一样，只换 class 与配色 */
-function splatAt(pos, cls = 'tomato-splat') {
+/** 卡中心的视口坐标；不可见时返回 null，交给降级处理 */
+function cardCenter(id) {
+  const r = visibleCardRect(id);
+  return r ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+}
+
+/** 🍅 击中特效：红色汁液炸开 */
+function splatAt(pos) {
   const layer = $('#fxLayer');
   if (!layer) return;
-  const s = el('div', cls);
+  const s = el('div', 'tomato-splat');
   s.style.left = pos.x + 'px';
   s.style.top = pos.y + 'px';
   let inner = '';
@@ -1007,7 +1013,9 @@ function splatAt(pos, cls = 'tomato-splat') {
 }
 
 /**
- * 一件礼物（🍅 番茄 / 🌹 玫瑰）沿抛物线从起点飞到落点，命中处炸开、目标卡抖一下。
+ * 一件礼物（🍅 番茄 / 🌹 玫瑰）沿抛物线从起点飞到落点。
+ * 🍅 落地炸开 + 目标卡抖一下（砸人的爽感）；🌹 只是**干净落地** —— 玫瑰是「送」不是「砸」，
+ * 不炸开也不抖卡，收尾由 roseRing() 围一圈完成。
  * `batch > 1` 表示这是连发里的其中一个：起落点各加一点抖动、字号有点大小差，
  * 免得 10 个完全重叠成一个；音效同时压低，否则十连会糊成一团噪音。
  */
@@ -1036,22 +1044,77 @@ async function flyGift(layer, start, hit, toId, batch, kind) {
 
   await new Promise((r) => { anim.onfinish = r; setTimeout(r, 900); });
   fly.remove();
-  splatAt({ x: hx, y: hy }, rose ? 'rose-splat' : 'tomato-splat');
-  if (rose) sfx.petal(batch > 1 ? 0.5 : 1);    // fx 是广播的 → 全房间都听得到
-  else sfx.splat(batch > 1 ? 0.55 : 1);
+  if (rose) return;                          // 🌹 落地就走：不炸开、不抖卡，交给 roseRing 围圈
+  splatAt({ x: hx, y: hy });
+  sfx.splat(batch > 1 ? 0.55 : 1);           // fx 是广播的 → 全房间都听得到
   const card = pcardEl(toId);
   if (card) {
-    card.classList.remove('hit', 'rose-hit');
-    void card.offsetWidth;                      // 重置一下，连发时每一个都抖得出来
+    card.classList.remove('hit');
+    void card.offsetWidth;                   // 重置一下，连丢时每一颗都抖得出来
     card.classList.add('hit');
-    if (rose) card.classList.add('rose-hit');   // 玫瑰闪的是粉色，番茄保持红色
-    setTimeout(() => card.classList.remove('hit', 'rose-hit'), 560);
+    setTimeout(() => card.classList.remove('hit'), 560);
+  }
+}
+
+/**
+ * 🌹 玫瑰圈：花朵落地后，一圈玫瑰环绕目标卡片绽放（用户要的「画一个 🌹 圈」）。
+ * 不炸开、不抖卡 —— 玫瑰是「送」不是「砸」；卡片只点一层淡粉高亮（rose-glow，不做位移）。
+ * 环的形状是**贴着卡片外沿的圆角矩形**：玩家卡是宽扁的横条，正圆会飘到很外面、
+ * 椭圆又会让斜角那几朵压到卡面文字上（E2E 的 outsideCard 实测踩到）。
+ * 朵数按轮廓周长算，卡片小就少几朵，免得挤成一坨。卡片滑出视口时降级成屏幕中央的固定环。
+ */
+function roseRing(toId) {
+  const layer = $('#fxLayer');
+  if (!layer) return;
+  const card = pcardEl(toId);
+  const r = visibleCardRect(toId);
+  const cx = r ? r.left + r.width / 2 : innerWidth / 2;
+  const cy = r ? r.top + r.height / 2 : innerHeight / 2;
+  const w = r ? r.width : 190, h = r ? r.height : 96;
+  const pad = 24;                                        // 花心离卡边多远（花本身还有十几像素半径）
+  const rc = card ? (parseFloat(getComputedStyle(card).borderTopLeftRadius) || 0) : 0;
+  const RW = w / 2 + pad, RH = h / 2 + pad;
+  /* 角的圆弧必须和**卡片自己的圆角同心**（半径 = 卡片圆角 + pad），圈才会处处贴着卡边等距。
+     图省事把半径直接写成 pad 的话，卡片圆角越大、弧越会切进卡片角里（实测花会贴到卡面上只剩 3px）。 */
+  const R = Math.max(2, Math.min(rc + pad, RH - 2, RW - 2));
+  const per = 4 * (RW + RH);                             // 圆角矩形的周长
+  const n = Math.max(8, Math.min(20, Math.round(per / 48)));   // 太疏不像圈、太密糊成一片
+
+  const ring = el('div', 'rose-ring');
+  ring.style.left = cx + 'px';
+  ring.style.top = cy + 'px';
+  let html = '';
+  for (let i = 0; i < n; i++) {
+    let t = (i / n) * per, x, y;
+    if (t < RW) { x = t; y = -RH; }                              // 上边：从中点向右
+    else if ((t -= RW) < 2 * RH) { x = RW; y = -RH + t; }         // 右边：上 → 下
+    else if ((t -= 2 * RH) < 2 * RW) { x = RW - t; y = RH; }      // 下边：右 → 左
+    else { t -= 2 * RW; x = -RW; y = RH - t; }                    // 左边：下 → 上
+    if (Math.abs(x) > RW - R && Math.abs(y) > RH - R) {           // 落在角上 → 收进圆弧，别戳出尖角
+      const ax = (x < 0 ? -1 : 1) * (RW - R), ay = (y < 0 ? -1 : 1) * (RH - R);
+      const dx = x - ax, dy = y - ay, len = Math.hypot(dx, dy) || 1;
+      x = ax + (dx / len) * R;
+      y = ay + (dy / len) * R;
+    }
+    html += `<span style="--x:${x.toFixed(1)}px;--y:${y.toFixed(1)}px;--d:${i * 40}ms">🌹</span>`;
+  }
+  ring.innerHTML = html;
+  layer.appendChild(ring);
+  sfx.petal(1);                                          // 圈成型时响一声「叮咚」（fx 是广播的）
+  setTimeout(() => ring.remove(), 2800);
+
+  if (card) {                                            // 卡片只点亮一层淡粉，不做位移/抖动
+    card.classList.remove('rose-glow');
+    void card.offsetWidth;
+    card.classList.add('rose-glow');
+    setTimeout(() => card.classList.remove('rose-glow'), 1300);
   }
 }
 
 /**
  * 礼物从送出方那张卡飞向目标的卡；count > 1 时一个接一个连着发（间隔 130ms）。
  * 起/终点任一不在视口里就落到屏幕中央 —— 至少音效和战报还在。
+ * 🌹 会等最后一朵落地再围圈（不然花还没到就开始摆圈，很出戏）。
  */
 async function giftAnim(fromId, toId, count, kind) {
   const layer = $('#fxLayer');
@@ -1061,11 +1124,17 @@ async function giftAnim(fromId, toId, count, kind) {
   const bulk = kind === 'rose' ? ROSE_BULK : TOMATO_BULK;
   const n = Math.max(1, Math.min(bulk, (count | 0) || 1));
 
-  if (n === 1) return flyGift(layer, start, hit, toId, 1, kind);
-  for (let i = 0; i < n; i++) {
-    flyGift(layer, start, hit, toId, n, kind);  // 不 await：让几颗在空中叠着飞，更像一捧砸过去
-    if (i < n - 1) await new Promise((r) => setTimeout(r, 130));
+  if (n === 1) {
+    await flyGift(layer, start, hit, toId, 1, kind);
+  } else {
+    let last = null;
+    for (let i = 0; i < n; i++) {
+      last = flyGift(layer, start, hit, toId, n, kind);  // 不 await：让几朵在空中叠着飞，更像一捧送过去
+      if (i < n - 1) await new Promise((r) => setTimeout(r, 130));
+    }
+    await last;                                          // 等最后一朵落地
   }
+  if (kind === 'rose') roseRing(toId);
 }
 
 const throwTomatoAnim = (fromId, toId, count = 1) => giftAnim(fromId, toId, count, 'tomato');
