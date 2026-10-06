@@ -167,6 +167,8 @@ io.on('connection', (socket) => {
   socket.on('chat', (text) => withRoom((room) => room.chat(joined.playerId, text)));
   socket.on('player:tomato', (toId, count) => withRoom((room) => room.throwTomato(joined.playerId, toId, count)));
 
+  socket.on('player:rose', (toId, count) => withRoom((room) => room.throwRose(joined.playerId, toId, count)));
+
   function withRoom(fn) {
     if (!joined) return;
     const room = getRoom(joined.code);

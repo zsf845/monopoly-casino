@@ -85,10 +85,16 @@ const BANK_TERMS = 5;                             // 计息次数上限：满 5 
 const BANK_LIMIT_RATIO = 0.5;                     // 可借上限 = 该玩家总资产 × 50%
 
 /* 互动：丢番茄（纯消费 —— 钱进银行，谁都不收，只为好玩） */
-const TOMATO_COST = 10;               // 单颗番茄的价格
+const TOMATO_COST = 1;                // 单颗番茄的价格
 const TOMATO_BULK = 10;               // 「🍅×10」一次连丢几颗（只认这个数，别的一律当 1 颗）
 const TOMATO_COOLDOWN_MS = 1500;      // 单颗投掷后要等多久才能再丢（防连点刷屏）
 const TOMATO_BULK_COOLDOWN_MS = 8000; // 连丢一整串之后的间隔：够动画飞完，也够别人喘口气
+
+/* 互动：送玫瑰（送礼 —— 钱**全额转给**被送的人，不凭空产生也不消失） */
+const ROSE_COST = 2;                  // 单朵玫瑰的价格
+const ROSE_BULK = 10;                 // 「🌹×10」一次送几朵（同样只认这个数）
+const ROSE_COOLDOWN_MS = 1500;        // 单朵之后的间隔（与番茄**各自独立**，互不牵制）
+const ROSE_BULK_COOLDOWN_MS = 8000;   // 连送一整束之后的间隔：够动画飞完
 const AVATARS = ['🐼', '🦊', '🐯', '🐰', '🐨', '🐵', '🦁', '🐸', '🦢', '🀄️', '🐷', '🛵', '🎱'];
 // 玩家色盘：刻意避开红/绿色系 —— 绿色专供普通房屋(#4ade80)、红色专供旅馆(#f87171)，
 // 否则地皮上的业主色环会和建筑标识撞色。（旧的 #f43f5e 红 / #22c55e 绿 / #84cc16 黄绿已移除）
@@ -238,6 +244,8 @@ class Room {
         netWorth: this.netWorth(p),
         // 🍅 丢番茄的冷却：距离下次能丢还有多少毫秒（0 = 现在就能丢），前端拿它画按钮上的倒计时
         tomatoCd: Math.max(0, (p.tomatoReadyAt || 0) - Date.now()),
+        // 🌹 送玫瑰的冷却（与番茄各自独立）
+        roseCd: Math.max(0, (p.roseReadyAt || 0) - Date.now()),
         // 贷款：欠款额 / 已计息次数 / 是否到期 / 现在还能再借多少（0 = 借不了）
         loan: p.loan ? { principal: p.loan.principal, amount: p.loan.amount, terms: p.loan.terms } : null,
         loanLimit: this.borrowLimit(p)
@@ -2256,6 +2264,36 @@ class Room {
       ? `🍅 ${from.name} 朝 ${to.name} 连丢 ${n} 颗番茄（-¥${cost}）`
       : `🍅 ${from.name} 朝 ${to.name} 丢了一颗番茄（-¥${cost}）`, 'action');
     this.fx({ type: 'tomato', from: from.id, to: to.id, count: n });
+    this.sendState();
+  }
+
+  /**
+   * 送别人玫瑰：**送礼**（钱从送出方**全额转给**接收方 —— 不凭空产生，也不进银行）。
+   * 校验与冷却口径与番茄完全一致（不受回合限制、各自独立冷却），唯一区别是钱的去处。
+   * `count` 同样只认 1 和 ROSE_BULK（10）—— 前端传别的值一律按 1 朵算。
+   */
+  throwRose(fromId, toId, count = 1) {
+    if (this.phase !== 'playing') return;
+    const from = this.getPlayer(fromId);
+    const to = this.getPlayer(toId);
+    if (!from || !to || from.id === to.id) return;
+    const deny = (msg) => this.io.to(this.id).emit('toast', msg);
+    if (from.bankrupt || from.left) return;
+    if (to.bankrupt || to.left) return deny(`${to.name} 已经不在牌局里了`);
+    const n = count >= ROSE_BULK ? ROSE_BULK : 1;                 // 只认 1 或 10
+    const cost = n * ROSE_COST;
+    if (from.money < cost) return deny(`现金只剩 ${from.money}，送不起 ¥${cost} 的玫瑰`);
+    const now = Date.now();
+    if (now < (from.roseReadyAt || 0)) return;                    // 冷却中：静默忽略，别弹提示烦人
+    from.roseReadyAt = now + (n > 1 ? ROSE_BULK_COOLDOWN_MS : ROSE_COOLDOWN_MS);
+    from.money -= cost;                    // 送出方掏钱
+    to.money += cost;                      // 接收方**全额**收下 —— 这是与番茄唯一的区别
+    this.fx({ type: 'money', playerId: from.id, amount: -cost });
+    this.fx({ type: 'money', playerId: to.id, amount: cost });
+    this.log(n > 1
+      ? `🌹 ${from.name} 送给 ${to.name} ${n} 朵玫瑰（-¥${cost}）`
+      : `🌹 ${from.name} 送给 ${to.name} 一朵玫瑰（-¥${cost}）`, 'action');
+    this.fx({ type: 'rose', from: from.id, to: to.id, count: n });
     this.sendState();
   }
 
