@@ -132,6 +132,8 @@ const DEFAULT_MODE = 'casino';
  *
  * 奖池大奖：**每次踩中游乐场**开的那张牌桌（最多 GAMBLE_MAX_ROUNDS 把）里
  * 赢够 GAMBLE_JACKPOT_WINS 把 → 当场领走奖池全部；没赢够这次作废，下次重新数。
+ * 胜局口径（2026-10-07 起）：**独占最大 / 黑杰克 / 并列最大（打平）** 各算一把 ——
+ * 「打平」以前被净赚 > 0 挡在门外，单挑庄家打平（净赚恰为 0）会赢牌却不记进度。
  */
 const GAMBLE_MIN_BET = 50;            // 单注下限：凑不够不能下注（只能旁观）
 const GAMBLE_BET_CAP_RATIO = 1;       // 单注上限 = 现金 × 该系数（1 = 可梭哈）
@@ -1918,7 +1920,7 @@ class Room {
       phase: 'bet',                   // bet | play | result
       dealer: [],                     // 庄家手牌（dealerHidden 时只露第一张）
       dealerHidden: true,
-      dealerResult: null,             // 上一把庄家的结果：win | lose | void（前端渲染用）
+      dealerResult: null,             // 上一把庄家的结果：win | push | lose | void（前端渲染用）
       dealerTake: 0,                  // 上一把庄家赢走的钱
       // 座位：stake=null 表示还没跟注；stood/bust 决定这一手还能不能操作
       // sitOut：本把没确认注额 → 留座旁观（下一把可重新下注）；away：临时回棋盘筹钱
@@ -1956,6 +1958,7 @@ class Room {
   /**
    * 每把结算后记一次胜局：**只算自己踩中那张桌的牌局**（别人开桌、自己只是入座的，
    * 不计进度，因为「踩中」才是触发条件）。赢够就把奖池整池领走并关窗。
+   * `won` 由调用方按 result 判定 —— **独占最大 / 黑杰克 / 并列最大（打平）都算一把**。
    */
   settleCasinoRound(p, won) {
     const c = p.casino;
@@ -2307,6 +2310,9 @@ class Room {
    *     不再出现「输的进池子 + 赢的由银行印」的双份凭空多钱；
    *   · 黑杰克：赢家额外从银行拿「注额 × 0.5」的奖励；
    *   · 全场爆牌（含庄家）→ 各自退回本金，谁都不赚不亏，奖池也不动。
+   *
+   * 「打平」（并列最大）：整池按并列的家数平分，结果记 `push`（不再记 `win`）——
+   * **打平同样算一把胜局，计入领奖进度**（详见下方逐座位播报处的 won 判据）。
    */
   settleGambleTable() {
     const g = this.pending;
@@ -2328,7 +2334,11 @@ class Room {
     const alive = all.filter((x) => !x.bust);
     const bestValue = alive.length ? Math.max(...alive.map((x) => x.v)) : 0;
     const winners = alive.filter((x) => x.v === bestValue);
-    g.dealerResult = dealerOn ? (winners.includes(dealer) ? 'win' : 'lose') : null;
+    // 并列最大（最高点不止一家）→ 这一把算「打平」：
+    // 跟「独占最大」分开记账，玩家一眼看得出自己是通吃还是跟人分；
+    // 并且**打平同样计入领奖进度**（见下方 won 判据）。
+    const tied = winners.length > 1;
+    g.dealerResult = dealerOn ? (winners.includes(dealer) ? (tied ? 'push' : 'win') : 'lose') : null;
     g.dealerTake = 0;
 
     if (!winners.length) {
@@ -2361,7 +2371,9 @@ class Room {
         const bonus = isBlackjack(x.s.hand) ? Math.round((x.s.stake || 0) * GAMBLE_BLACKJACK_BONUS) : 0;
         x.p.money += take + bonus;
         this.fx({ type: 'money', playerId: x.p.id, amount: take + bonus });
-        x.s.result = bonus ? 'blackjack' : 'win';
+        // 并列最大的记 'push'（打平），不分黑杰克 —— 两家同时站上最高点时，
+        // 「谁通吃」这件事本身就不成立，标成赢会让人以为独占。
+        x.s.result = tied ? 'push' : (bonus ? 'blackjack' : 'win');
         x.s.profit = take + bonus - (x.s.stake || 0);
         if (bonus) this.log(`🂡 ${x.p.name} 黑杰克！额外从银行拿 ¥${bonus} 奖励`, 'good');
       }
@@ -2375,29 +2387,46 @@ class Room {
         this.fx({ type: 'pot', value: this.pot });
       }
       const dealerWin = winners.some((x) => x.dealer);
-      this.log(
-        dealerWin
-          ? `🏦 庄家 ${dealerV} 点通吃整池 ¥${pool}，玩家的注金进奖池（现 ¥${this.pot}）`
-          : `🏦 玩家通吃整池 ¥${pool}（含庄家 ¥${dealer.stake}，由银行掏）—— 奖池不动`,
-        dealerWin ? 'warn' : 'good'
-      );
+      if (tied) {
+        // 打平不再谎报「通吃整池、注金进奖池」—— 只有庄家分到的那部分（扣掉它自己的
+        // 银行本金）才是玩家注金，才进奖池；其余按家数平分。
+        this.log(
+          `🏦 ${dealerWin ? '庄家与玩家' : '多名玩家'}并列最大（${bestValue} 点）—— ` +
+          `整池 ¥${pool} 按 ${winners.length} 家平分` +
+          (potGain > 0 ? `，庄家分得的玩家注金 ¥${potGain} 进奖池（现 ¥${this.pot}）` : '，奖池不动'),
+          dealerWin ? 'warn' : 'good'
+        );
+      } else if (dealerWin) {
+        this.log(
+          `🏦 庄家 ${dealerV} 点通吃整池 ¥${pool}，玩家的注金进奖池（现 ¥${this.pot}）`,
+          'warn'
+        );
+      } else {
+        this.log(
+          `🏦 玩家通吃整池 ¥${pool}（含庄家 ¥${dealer.stake}，由银行掏）—— 奖池不动`,
+          'good'
+        );
+      }
     }
 
     // 逐座位播报 + 记领奖进度（庄家不参与领奖）
     for (const x of seats) {
-      const won = x.s.profit > 0;
+      // 胜局判据：**独占最大 / 黑杰克 / 并列最大（打平）** 都算赢。
+      // 以前用 profit > 0 判，单挑庄家打平（净赚恰为 0）就被漏记 —— 现在按 result 判，
+      // 打平也照记领奖进度（用户口径：打平参与计数）。
+      const won = ['win', 'blackjack', 'push'].includes(x.s.result);
       const resLabel = { win: '赢了', blackjack: '黑杰克赢', push: '打平', lose: '输了', void: '退回本金' }[x.s.result];
       const beatBy = winners.filter((w) => !w.dealer).map((w) => w.p.name).join('、');
       const detail = !winners.length
         ? (x.bust ? `爆牌（${x.v} 点），本金退回` : `${x.v} 点，本金退回`)
         : winners.includes(x)
-          ? `全场最大（${x.v} 点，庄家 ${dealerV} 点）`
+          ? `${tied ? '并列' : '全场'}最大（${x.v} 点，庄家 ${dealerV} 点）`
           : x.bust
             ? `爆牌（${x.v} 点）`
             : `${x.v} 点，最大是 ${winners.some((w) => w.dealer) ? '庄家 ' : ''}${bestValue} 点${beatBy ? `（${beatBy}）` : ''}`;
       this.log(
         `🎡 ${x.p.name} ${resLabel}：${detail}，${x.s.profit >= 0 ? '+' : ''}¥${x.s.profit}`,
-        x.s.result === 'lose' ? 'warn' : 'good'
+        x.s.result === 'lose' ? 'warn' : (x.s.result === 'push' ? 'info' : 'good')
       );
       this.notifyDeed('gamble', x.p, 20, { result: x.s.result, profit: x.s.profit, stake: x.s.stake });
       this.settleCasinoRound(x.p, won);                      // 记胜局 / 结算领奖池进度

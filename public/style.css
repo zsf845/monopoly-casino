@@ -1376,6 +1376,7 @@ input { font-family: inherit; }
 .bj-seat-foot { font-size: 11.5px; color: var(--muted); text-align: center; margin-top: 5px; }
 .bj-seat-foot .pos { color: #7ff0c0; }
 .bj-seat-foot .neg { color: #f3a8a8; }
+.bj-seat-foot .mid { color: #cbd5e1; }   /* 打平：钱数中性色，别染绿/红 */
 .bj-none { font-size: 11.5px; color: var(--muted); }
 
 .bj-betrow { display: flex; gap: 8px; align-items: stretch; }
@@ -1409,6 +1410,9 @@ input { font-family: inherit; }
 /* 本把点数最大的赢家：金边高亮，一眼看出谁通吃 */
 .bj-seat.win { border-color: var(--gold); box-shadow: 0 0 0 1px rgba(250, 204, 21, .35) inset; }
 .bj-tag.crown { background: #fbbf24; color: #2a1e04; }
+/* 并列最大（打平）：不打金边、不挂皇冠 —— 中性灰边框 + 「打平」标，和「通吃」区分开 */
+.bj-seat.push { border-color: rgba(148, 163, 184, .58); }
+.bj-tag.push { background: #94a3b8; color: #0f172a; }
 /* 中央底池（互比模式取代了庄家牌位） */
 .bj-pot-num { font-size: 26px; font-weight: 900; color: var(--gold); line-height: 1.15; }
 /* 牌桌里的禁用按钮：只给 opacity 的话，金色按钮半透明看着仍像能点 —— 明确铺灰底 */

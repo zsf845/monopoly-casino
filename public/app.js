@@ -2728,13 +2728,18 @@ function bjSeatRow(g, s) {
   }
   else if (s.sitOut) foot = '本把观战（没下注）';
   else if (s.bust) foot = `${v} 点 · 爆牌`;
-  else if (s.result) foot = `${bjResultText(s.result)}　<span class="${s.profit >= 0 ? 'pos' : 'neg'}">${bjSigned(s.profit)}</span>`;
+  else if (s.result) {
+    // 打平走中性色（钱数常为 ¥0，染成绿/红都会误导），文案沿用已有的 push:'打平'
+    const cls = s.result === 'push' ? 'mid' : (s.profit >= 0 ? 'pos' : 'neg');
+    foot = `${bjResultText(s.result)}　<span class="${cls}">${bjSigned(s.profit)}</span>`;
+  }
   else foot = `${v} 点 · ${s.stood ? '已停牌' : '要牌中'}`;
   const isWin = s.result === 'win' || s.result === 'blackjack';
+  const isPush = s.result === 'push';        // 并列最大：不打皇冠，挂个中性「打平」标
   return `
-    <div class="bj-seat${mine ? ' mine' : ''}${s.away ? ' away' : ''}${s.sitOut ? ' out' : ''}${isWin ? ' win' : ''}">
+    <div class="bj-seat${mine ? ' mine' : ''}${s.away ? ' away' : ''}${s.sitOut ? ' out' : ''}${isWin ? ' win' : ''}${isPush ? ' push' : ''}">
       <div class="bj-seat-head">
-        <span class="bj-who">${p.emoji} ${esc(p.name)}${mine ? ' <span class="bj-tag">我</span>' : ''}${s.playerId === g.ownerId ? ' <span class="bj-tag host">桌主</span>' : ''}${isWin ? ' <span class="bj-tag crown">最大</span>' : ''}</span>
+        <span class="bj-who">${p.emoji} ${esc(p.name)}${mine ? ' <span class="bj-tag">我</span>' : ''}${s.playerId === g.ownerId ? ' <span class="bj-tag host">桌主</span>' : ''}${isWin ? ' <span class="bj-tag crown">最大</span>' : ''}${isPush ? ' <span class="bj-tag push">打平</span>' : ''}</span>
         <span class="bj-stake">${s.stake == null ? '—' : fmt(s.stake)}</span>
       </div>
       <div class="bj-row">${s.sitOut ? '<span class="bj-none">👀 本把观战中</span>' : ((s.hand || []).map((c) => bjCard(c)).join('') || '<span class="bj-none">未发牌</span>')}</div>
@@ -2755,6 +2760,7 @@ function bjDealerRow(g) {
   if (g.phase === 'bet') foot = stake ? `注 ${fmt(stake)}（银行出）` : '等桌主定注再陪打';
   else if (g.phase === 'play') foot = `${v} 点 · 暗牌未翻`;
   else if (g.dealerResult === 'void') foot = `${v} 点 · 全场爆牌，注金退回`;
+  else if (g.dealerResult === 'push') foot = `${v} 点 · 与玩家并列最大，分得 ${fmt(g.dealerTake || 0)}`;
   else if (g.dealerResult === 'win') foot = `<span class="pos">${v} 点 · 通吃 ${fmt(g.dealerTake || 0)}</span>`;
   else foot = `${v} 点 · 被玩家通吃`;
   const win = g.phase === 'result' && g.dealerResult === 'win';
@@ -2946,7 +2952,8 @@ function gambleHtml() {
       <div class="bj-meta">🎡 奖池 ${fmt(S.pot)}　·　我的现金 ${fmt(me.money)}</div>
       <div class="bj-meta">领奖：本次踩中已赢 <b>${myProg.wins}/${jp.wins}</b> 把${myProg.open
         ? ` · 本桌赢够 ${jp.wins} 把领走全部奖池（最多 ${jp.rounds} 把）`
-        : ` · 下次踩中游乐场重新数`}</div>
+        : ` · 下次踩中游乐场重新数`}
+        <span class="bj-none">（通吃 / 黑杰克 / 打平 都算一把）</span></div>
       ${notice}
       ${actions}
     </div>`;
@@ -3331,7 +3338,7 @@ function showRules() {
         <h4 class="rule-sec-h">💰 钱、卡片与监狱</h4>
         <ol class="rule-list">
           <li><b>机会 / 命运</b>抽卡；<b>所得税 / 奢侈税</b>进奖池。</li>
-          <li><b>游乐场 🎡</b>：停在左上角开一张 <b>21 点</b>桌，<b>庄家陪打</b>（注额同全场、钱由银行出）—— <b>全场（含庄家）比点数，最大者通吃整池、同点平分</b>。注额<b>全桌统一</b>，点「跟注」跟上（上限 = 现金），<b>其他人也能入座</b>。一桌最多 <b>3 把</b>，发牌后进不去。钱账：<b>庄家赢 → 玩家注金进奖池</b>；<b>玩家赢 → 分走整池，奖池不动</b>。<b>踩中这一桌赢够 2 把 → 当场领走全部奖池</b>。</li>
+          <li><b>游乐场 🎡</b>：停在左上角开一张 <b>21 点</b>桌，<b>庄家陪打</b>（注额同全场、钱由银行出）—— <b>全场（含庄家）比点数，最大者通吃整池、同点平分</b>。注额<b>全桌统一</b>，点「跟注」跟上（上限 = 现金），<b>其他人也能入座</b>。一桌最多 <b>3 把</b>，发牌后进不去。钱账：<b>庄家赢 → 玩家注金进奖池</b>；<b>玩家赢 → 分走整池，奖池不动</b>。<b>踩中这一桌赢够 2 把 → 当场领走全部奖池</b> —— 只有<b>踩中游乐场的那个人</b>有资格领，<b>通吃 / 黑杰克 / 打平</b>（并列最大）各算一把；他中途退桌这桌就作废，别人赢再多也拿不到。</li>
           <li>两张<b>去游乐场</b>的牌：<b>机会</b>里抽到「<b>游乐场车票 🎫</b>」—— 轮到自己、掷骰前在<b>个人信息面板</b>使用，走去游乐场开桌（最多存 3 张，多的折 ¥100）；<b>命运</b>里抽到「<b>乘坐发财车，直达游乐场</b>」—— 抽到即开桌。</li>
           <li>进监狱：缴 <b>¥50</b> 保释、用<b>出狱卡</b>、或掷<b>双数</b>出狱；蹲满 3 回合强制缴保释金。在押期间收不到租。</li>
           <li>付不起账时<b>系统不碰你的地</b> —— 租金、税、卡片乃至<b>贷款到期</b>，都弹<b>筹钱面板</b>，自己抵押 / 拆房 / 挂牌凑够再点「<b>付清</b>」；欠款期间不能掷骰、不能结束回合，倒计时归零才代为变卖，还不清就<b>破产出局</b>（资产归债主）。</li>
