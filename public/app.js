@@ -962,9 +962,15 @@ async function flyGift(layer, start, hit, toId, batch, kind) {
 /**
  * 🌹 玫瑰圈：花朵落地后，一圈玫瑰环绕目标卡片绽放（用户要的「画一个 🌹 圈」）。
  * 不炸开、不抖卡 —— 玫瑰是「送」不是「砸」；卡片只点一层淡粉高亮（rose-glow，不做位移）。
- * 环的形状是**贴着卡片外沿的圆角矩形**：玩家卡是宽扁的横条，正圆会飘到很外面、
- * 椭圆又会让斜角那几朵压到卡面文字上（E2E 的 outsideCard 实测踩到）。
- * 朵数按轮廓周长算，卡片小就少几朵，免得挤成一坨。卡片滑出视口时降级成屏幕中央的固定环。
+ *
+ * 形状是**正圆**，花朵**等角分布**（圆上等角 = 等弧长 = 相邻花心间距全等）。
+ * 半径 = 卡片半对角线 + PAD：这是「包住整张卡片、且任何方向都不压卡」的最小正圆 ——
+ * 于是四角留白最小（正好 = PAD）、左右次之、上下最大（卡片是宽扁的横条，这是一定会有的代价）。
+ *
+ * ⚠️ 别改回 2026-10-06 那版「贴着卡边的圆角矩形」：它是按**直角矩形周长**等分取点、再把角上的点
+ * 投影到圆弧上，结果点被挤到角里、接缝处留个大洞 —— 桌面实测相邻间距 6.9 ~ 99.3px（差 14.4 倍）、
+ * 手机 16.1 ~ 67.9px（差 4.2 倍），屏幕上就是「一圈花疏密不匀」。用户 2026-10-07 拍板改成正圆。
+ * 卡片滑出视口时降级成屏幕中央的固定圆（同样等角，不偏心）。
  */
 function roseRing(toId) {
   const layer = $('#fxLayer');
@@ -974,31 +980,17 @@ function roseRing(toId) {
   const cx = r ? r.left + r.width / 2 : innerWidth / 2;
   const cy = r ? r.top + r.height / 2 : innerHeight / 2;
   const w = r ? r.width : 190, h = r ? r.height : 96;
-  const pad = 24;                                        // 花心离卡边多远（花本身还有十几像素半径）
-  const rc = card ? (parseFloat(getComputedStyle(card).borderTopLeftRadius) || 0) : 0;
-  const RW = w / 2 + pad, RH = h / 2 + pad;
-  /* 角的圆弧必须和**卡片自己的圆角同心**（半径 = 卡片圆角 + pad），圈才会处处贴着卡边等距。
-     图省事把半径直接写成 pad 的话，卡片圆角越大、弧越会切进卡片角里（实测花会贴到卡面上只剩 3px）。 */
-  const R = Math.max(2, Math.min(rc + pad, RH - 2, RW - 2));
-  const per = 4 * (RW + RH);                             // 圆角矩形的周长
-  const n = Math.max(8, Math.min(20, Math.round(per / 48)));   // 太疏不像圈、太密糊成一片
+  const PAD = 16;                                        // 四角（最窄方向）花心离卡边多远；花本身还有十几像素半径
+  const R = Math.hypot(w / 2, h / 2) + PAD;               // 外接圆 + 留白 = 不压卡的最小正圆
+  const n = Math.max(8, Math.min(20, Math.round((2 * Math.PI * R) / 48)));   // 太疏不像圈、太密糊成一片
 
   const ring = el('div', 'rose-ring');
   ring.style.left = cx + 'px';
   ring.style.top = cy + 'px';
   let html = '';
   for (let i = 0; i < n; i++) {
-    let t = (i / n) * per, x, y;
-    if (t < RW) { x = t; y = -RH; }                              // 上边：从中点向右
-    else if ((t -= RW) < 2 * RH) { x = RW; y = -RH + t; }         // 右边：上 → 下
-    else if ((t -= 2 * RH) < 2 * RW) { x = RW - t; y = RH; }      // 下边：右 → 左
-    else { t -= 2 * RW; x = -RW; y = RH - t; }                    // 左边：下 → 上
-    if (Math.abs(x) > RW - R && Math.abs(y) > RH - R) {           // 落在角上 → 收进圆弧，别戳出尖角
-      const ax = (x < 0 ? -1 : 1) * (RW - R), ay = (y < 0 ? -1 : 1) * (RH - R);
-      const dx = x - ax, dy = y - ay, len = Math.hypot(dx, dy) || 1;
-      x = ax + (dx / len) * R;
-      y = ay + (dy / len) * R;
-    }
+    const a = -Math.PI / 2 + (i / n) * Math.PI * 2;        // 从正上方起、顺时针一圈；等角 → 等间距
+    const x = Math.cos(a) * R, y = Math.sin(a) * R;
     html += `<span style="--x:${x.toFixed(1)}px;--y:${y.toFixed(1)}px;--d:${i * 40}ms">🌹</span>`;
   }
   ring.innerHTML = html;
