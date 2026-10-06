@@ -1225,6 +1225,42 @@ class Room {
     this.fx({ type: 'move', playerId: p.id, path: [target], teleport: true });
   }
 
+  /**
+   * 「最近」类动态目标（机会卡的铁路 / 公用事业）：顺行进方向（只向前、不后退）
+   * 找最近的一格 —— 与 moveTo 的步数口径保持一致。
+   * 早先这张卡写死「前进到京广铁路（5 号）」，玩家站在机会 7 时会被 moveTo 算成
+   * 「向前 38 格」绕大半张盘过去，与牌面的「最近」二字对不上。
+   * 从下一格开始找，最多绕一圈；找不到时返回原位（理论上不会发生）。
+   * @param {number} cur  当前格下标
+   * @param {string} type 目标格类型（'railroad' / 'utility'）
+   * @returns {number} 目标格下标
+   */
+  nearestAhead(cur, type) {
+    for (let k = 1; k <= 40; k++) {
+      const i = (cur + k) % 40;
+      if (BOARD[i].type === type) return i;
+    }
+    return cur;
+  }
+
+  /**
+   * 把「最近」类动态牌的目标格算出来（幂等：已经算过就直接沿用）。
+   * 只写 `card.to`，不改 `card.text` —— 牌面的原始文案要留给展示层拼地名，
+   * 改文案会让「同一张牌被算两次 → 地名拼两遍」。
+   */
+  fillNearestCard(p, card) {
+    if (!card || card.type !== 'nearest') return card;
+    if (card.to == null) card.to = this.nearestAhead(p.pos, card.kind);
+    return card;
+  }
+
+  /** 展示用文案：动态目标牌把真实地名拼进卡面，玩家不必等棋子停下才知道去哪 */
+  cardTextFor(card) {
+    return card.type === 'nearest' && card.to != null
+      ? `${card.text}「${BOARD[card.to].name}」`
+      : card.text;
+  }
+
   /* ---------------- 落点结算 ---------------- */
 
   async resolveLanding(p, dice) {
@@ -1311,9 +1347,13 @@ class Room {
 
       case 'chance':
       case 'chest': {
+        // 「最近铁路 / 最近公用事业」是动态目标牌：先按当前位置算出真实落点，
+        // 再把地名拼进卡面，玩家才会在弹窗一眼看到被送去哪一条。
         const card = tile.type === 'chance' ? drawChance() : drawChest();
-        this.fx({ type: 'card', deck: tile.type, text: card.text });
-        this.log(`${tile.type === 'chance' ? '🎴 机会' : '📦 命运'}：${card.text}`, 'card');
+        this.fillNearestCard(p, card);
+        const shown = this.cardTextFor(card);
+        this.fx({ type: 'card', deck: tile.type, text: shown });
+        this.log(`${tile.type === 'chance' ? '🎴 机会' : '📦 命运'}：${shown}`, 'card');
         await sleep(CARD_MS);
         await this.applyCard(p, card);
         break;
@@ -1354,6 +1394,15 @@ class Room {
         break;
       }
       case 'move': {
+        await this.moveTo(p, card.to, { collectGo: true });
+        await sleep(200);
+        await this.resolveLanding(p, this.dice[0] ? this.dice : [3, 4]);
+        break;
+      }
+      case 'nearest': {
+        // 目标在抽卡时（resolveLanding）已经算好；这里兜一手是给「直接 applyCard 注入卡」
+        // 的调用方（GM 调试台 / 测试服的 test:card），保证不依赖外面先算过。
+        this.fillNearestCard(p, card);
         await this.moveTo(p, card.to, { collectGo: true });
         await sleep(200);
         await this.resolveLanding(p, this.dice[0] ? this.dice : [3, 4]);
