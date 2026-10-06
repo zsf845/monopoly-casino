@@ -12,10 +12,14 @@ const HOP_MS = 165;
 const AVATARS = ['🐼', '🦊', '🐯', '🐰', '🐨', '🐵', '🦁', '🐸', '🦢', '🀄️', '🐷', '🛵', '🎱'];
 // 与服务端 engine.js 保持一致：避开红/绿（红=旅馆、绿=房屋）
 const COLORS = ['#6366f1', '#3b82f6', '#06b6d4', '#f59e0b', '#a855f7', '#d946ef', '#ec4899', '#94a3b8'];
-const TOMATO_COST = 10;      // 与服务端 TOMATO_COST 保持一致：丢一颗番茄的花费
+const TOMATO_COST = 1;       // 与服务端 TOMATO_COST 保持一致：丢一颗番茄的花费（钱进银行）
 const TOMATO_BULK = 10;      // 与服务端 TOMATO_BULK 保持一致：「🍅×10」一次连丢几颗
 const TOMATO_COOLDOWN_MS = 1500;       // 单颗丢完的解禁时间（与服务端一致）
 const TOMATO_BULK_COOLDOWN_MS = 8000;  // 连丢一整串之后的解禁时间（与服务端一致）
+const ROSE_COST = 2;         // 与服务端 ROSE_COST 保持一致：送一朵玫瑰的花费（钱转给对方）
+const ROSE_BULK = 10;        // 与服务端 ROSE_BULK 保持一致：「🌹×10」一次送几朵
+const ROSE_COOLDOWN_MS = 1500;         // 单朵送完的解禁时间（与番茄各自独立）
+const ROSE_BULK_COOLDOWN_MS = 8000;    // 连送一整束之后的解禁时间
 
 const socket = io({ reconnectionDelay: 600, reconnectionDelayMax: 4000 });
 
@@ -111,7 +115,9 @@ const sfx = {
       src.start();
     } catch (e) { /* ignore */ }
     beep(150, 0.09, 'sine', 0.09 * vol);
-  }
+  },
+  /** 🌹 送花命中：一串清脆的上行「叮咚」（纯合成）；vol 用于连送时压低 */
+  petal: (vol = 1) => { [1046.5, 1318.5, 1568].forEach((f, i) => setTimeout(() => beep(f, 0.14, 'sine', 0.04 * vol), i * 85)); }
 };
 
 /* =========================================================
@@ -759,7 +765,7 @@ function demolishBlockReason(idx) {
 function openPlayerInfo(id) {
   if (!S) return;
   openModalLive(() => playerInfoHtml(id));
-  if (tomatoCdLeft() > 0) startTomatoTicker();     // 🍅 冷却中：让按钮上的秒数实时走
+  if (tomatoCdLeft() > 0 || roseCdLeft() > 0) startGiftTicker();   // 🍅/🌹 冷却中：让按钮上的秒数实时走
 }
 
 /** 🎫 用一张游乐场车票：先关面板（好看清棋子一路走到游乐场），再让服务端开桌 */
@@ -824,24 +830,26 @@ function playerInfoHtml(id) {
     return sum + v;
   }, 0);
   const mortgagedCount = props.filter((x) => x.c.mortgaged).length;
-  // 🍅 丢番茄：只能砸别人，且双方都还在局里；按钮挂在面板右上角，一打开就看得见。
-  // 冷却期间按钮上直接显示剩余秒数（首帧在这里给，之后由 paintTomatoBtns 的 ticker 实时走）
+  // 🍅 丢番茄 / 🌹 送玫瑰：只能对别人，且双方都还在局里；按钮挂在面板右上角，一打开就看得见。
+  // 冷却期间按钮上直接显示剩余秒数（首帧在这里给，之后由 paintGiftBtns 的 ticker 实时走）。
+  // 两套冷却**各自独立**：丢完番茄不影响送玫瑰，反之亦然。
   const me = S.players.find((x) => x.id === myId);
-  const canTomato = p.id !== myId && !p.bankrupt && !p.left && !!me && !me.bankrupt;
-  const cdNow = tomatoCdLeft();
-  const tomatoBtn = (n) => {
-    const cost = TOMATO_COST * n;
-    const label = n > 1 ? `🍅×${n}` : '🍅';
-    const cooling = cdNow > 0;
-    const sec = (cdNow / 1000).toFixed(1) + 's';
+  const canGift = p.id !== myId && !p.bankrupt && !p.left && !!me && !me.bankrupt;
+  const giftBtn = (kind, n) => {
+    const G = GIFTS[kind];
+    const cost = G.cost * n;
+    const label = n > 1 ? `${G.emoji}×${n}` : G.emoji;
+    const cd = G.cdFn();
+    const cooling = cd > 0;
+    const sec = (cd / 1000).toFixed(1) + 's';
     const poor = !!me && me.money < cost;
     const txt = cooling ? `${label} ${sec}` : `${label} ¥${cost}`;
-    const tip = cooling ? `${sec} 后才能再丢番茄`
+    const tip = cooling ? `${sec} 后才能再${G.act}`
       : poor ? `现金不足 ¥${cost}`
-        : n > 1 ? `花 ¥${cost} 连丢 ${n} 颗番茄` : `花 ¥${cost} 朝他丢一颗番茄`;
-    return `<button class="btn btn-tomato sm" data-n="${n}" data-cost="${cost}"${(cooling || poor) ? ' disabled' : ''} onclick="throwTomato('${p.id}', ${n})" title="${tip}">${txt}</button>`;
+        : n > 1 ? G.many(cost, n) : G.one(cost);
+    return `<button class="btn ${G.cls} sm" data-gift="${kind}" data-n="${n}" data-cost="${cost}"${(cooling || poor) ? ' disabled' : ''} onclick="${G.fn}('${p.id}', ${n})" title="${tip}">${txt}</button>`;
   };
-  const tomatoBtns = !canTomato ? '' : `<div class="pi-tomato">${tomatoBtn(1)}${tomatoBtn(TOMATO_BULK)}</div>`;
+  const giftBtns = !canGift ? '' : `<div class="pi-gifts">${giftBtn('tomato', 1)}${giftBtn('rose', 1)}${giftBtn('tomato', TOMATO_BULK)}${giftBtn('rose', ROSE_BULK)}</div>`;
 
   return `
     <div class="pi-head">
@@ -850,7 +858,7 @@ function playerInfoHtml(id) {
         <h3 class="mc-title" style="margin:0 0 3px">${esc(p.name)}${p.id === myId ? ' <span class="muted">(你)</span>' : ''}</h3>
         <p class="mc-sub" style="margin:0">${status}</p>
       </div>
-      ${tomatoBtns}
+      ${giftBtns}
     </div>
     <div class="mc-rows" style="margin:14px 0 12px">
       <div class="mc-row"><span>现金</span><b>${fmt(p.money)}</b></div>
@@ -875,63 +883,94 @@ function playerInfoHtml(id) {
 }
 
 /* =========================================================
-   🍅 丢番茄（纯消费 ¥10、钱进银行；扣钱在服务端，这里只发指令 + 播动画）
-   冷却以服务端为准（随 state 下发 tomatoCd），本地记一个「解禁时刻」，
+   🍅 丢番茄 / 🌹 送玫瑰（扣钱与入账都在服务端，这里只发指令 + 播动画）
+   —— 番茄是**纯消费**（¥1，钱进银行）；玫瑰是**送礼**（¥2，钱全额转给被送的人）。
+   冷却以服务端为准（随 state 下发 tomatoCd / roseCd），本地各记一个「解禁时刻」，
    面板开着时把剩余秒数实时画到按钮上 —— 不然玩家会以为按钮坏了（点了没反应）。
+   两套冷却**各自独立**，互不牵制。
    ========================================================= */
-let tomatoReadyAt = 0;                                  // 本地解禁时刻（服务端下发换算 + 每次丢完立刻设）
-let tomatoTick = null;                                  // 按钮上倒计时的刷新器
+let tomatoReadyAt = 0;                                  // 番茄的本地解禁时刻（服务端下发换算 + 每次丢完立刻设）
+let roseReadyAt = 0;                                    // 玫瑰的本地解禁时刻
+let giftTick = null;                                    // 按钮上倒计时的刷新器（两组共用一个）
 const tomatoCdLeft = () => Math.max(0, tomatoReadyAt - Date.now());
+const roseCdLeft = () => Math.max(0, roseReadyAt - Date.now());
 
-/** 把剩余秒数画到面板右上角那两颗按钮上；冷却走完就恢复成「🍅 ¥10 / 🍅×10 ¥100」 */
-function paintTomatoBtns() {
-  const btns = [...document.querySelectorAll('#modalCard .pi-tomato .btn')];
+/** 礼物元数据：价格 / 每档数量 / 冷却 / 按钮样式 / 文案 —— 两套只差这几个字段 */
+const GIFTS = {
+  tomato: {
+    emoji: '🍅', cls: 'btn-tomato', fn: 'throwTomato', act: '丢番茄',
+    cost: TOMATO_COST, bulk: TOMATO_BULK, cdFn: tomatoCdLeft,
+    one: (c) => `花 ¥${c} 朝他丢一颗番茄`,
+    many: (c, n) => `花 ¥${c} 连丢 ${n} 颗番茄`,
+  },
+  rose: {
+    emoji: '🌹', cls: 'btn-rose', fn: 'throwRose', act: '送玫瑰',
+    cost: ROSE_COST, bulk: ROSE_BULK, cdFn: roseCdLeft,
+    one: (c) => `花 ¥${c} 送他一朵玫瑰`,
+    many: (c, n) => `花 ¥${c} 连送 ${n} 朵玫瑰`,
+  },
+};
+
+/** 把剩余秒数画到面板右上角那四颗按钮上；冷却走完就恢复成「🍅 ¥1 / 🌹 ¥2 / …×10」 */
+function paintGiftBtns() {
+  const btns = [...document.querySelectorAll('#modalCard .pi-gifts .btn')];
   if (!btns.length) return false;                       // 面板关了 / 当前不是别人的面板
   const me = S && S.players.find((x) => x.id === myId);
-  const cd = tomatoCdLeft();
-  const sec = (cd / 1000).toFixed(1) + 's';
   btns.forEach((b) => {
+    const G = GIFTS[b.dataset.gift];
+    if (!G) return;
     const n = Number(b.dataset.n) || 1;
-    const cost = Number(b.dataset.cost) || TOMATO_COST * n;
-    const label = n > 1 ? `🍅×${n}` : '🍅';
+    const cost = Number(b.dataset.cost) || G.cost * n;
+    const label = n > 1 ? `${G.emoji}×${n}` : G.emoji;
+    const cd = G.cdFn();
     if (cd > 0) {                                       // 冷却中：按钮变倒计时 + 置灰
+      const sec = (cd / 1000).toFixed(1) + 's';
       b.textContent = `${label} ${sec}`;
       b.disabled = true;
-      b.title = `${sec} 后才能再丢番茄`;
+      b.title = `${sec} 后才能再${G.act}`;
     } else {
       const poor = !!me && me.money < cost;
       b.textContent = `${label} ¥${cost}`;
       b.disabled = poor;
-      b.title = poor ? `现金不足 ¥${cost}`
-        : n > 1 ? `花 ¥${cost} 连丢 ${n} 颗番茄` : `花 ¥${cost} 朝他丢一颗番茄`;
+      b.title = poor ? `现金不足 ¥${cost}` : n > 1 ? G.many(cost, n) : G.one(cost);
     }
   });
   return true;
 }
 
-function startTomatoTicker() {
-  if (tomatoTick) return;
-  tomatoTick = setInterval(() => {
-    if (!paintTomatoBtns() || tomatoCdLeft() <= 0) stopTomatoTicker();   // 面板关了 / 冷却走完就收工
+function startGiftTicker() {
+  if (giftTick) return;
+  giftTick = setInterval(() => {
+    // 面板关了 / 两组冷却都走完 → 收工
+    if (!paintGiftBtns() || (tomatoCdLeft() <= 0 && roseCdLeft() <= 0)) stopGiftTicker();
   }, 100);
 }
-function stopTomatoTicker() { if (tomatoTick) { clearInterval(tomatoTick); tomatoTick = null; } }
+function stopGiftTicker() { if (giftTick) { clearInterval(giftTick); giftTick = null; } }
 
-/** 面板右上角那两颗「丢番茄」按钮点下来：先关面板（好看清番茄飞过去），再让服务端扣钱广播 */
-function throwTomato(id, count = 1) {
-  if (!S) return;
+/**
+ * 右上角礼物按钮点下来：先关面板（好看清东西飞过去），再让服务端扣钱广播。
+ * 本地先按自己的解禁时刻拦一道（服务端也会拦，这里只是为了反馈更快）。
+ */
+function sendGift(kind, id, count) {
+  if (!S) return false;
+  const G = GIFTS[kind];
   const me = S.players.find((x) => x.id === myId);
   const to = S.players.find((x) => x.id === id);
-  if (!me || !to || me.id === to.id) return;
-  const n = count >= TOMATO_BULK ? TOMATO_BULK : 1;   // 和服务端一致：只认 1 或 10
-  const cost = n * TOMATO_COST;
-  if (me.money < cost) return toast(`现金不足 ¥${cost}，丢不起`, 'bad');
-  const cd = tomatoCdLeft();
-  if (cd > 0) return toast(`🍅 还在冷却，${(cd / 1000).toFixed(1)} 秒后才能再丢`, 'bad');
-  tomatoReadyAt = Date.now() + (n > 1 ? TOMATO_BULK_COOLDOWN_MS : TOMATO_COOLDOWN_MS);
+  if (!G || !me || !to || me.id === to.id) return false;
+  const n = count >= G.bulk ? G.bulk : 1;             // 和服务端一致：只认 1 或 10
+  const cost = n * G.cost;
+  if (me.money < cost) { toast(`现金不足 ¥${cost}，${kind === 'rose' ? '送不起' : '丢不起'}`, 'bad'); return false; }
+  const cd = G.cdFn();
+  if (cd > 0) { toast(`${G.emoji} 还在冷却，${(cd / 1000).toFixed(1)} 秒后才能再${G.act}`, 'bad'); return false; }
+  if (kind === 'rose') roseReadyAt = Date.now() + (n > 1 ? ROSE_BULK_COOLDOWN_MS : ROSE_COOLDOWN_MS);
+  else tomatoReadyAt = Date.now() + (n > 1 ? TOMATO_BULK_COOLDOWN_MS : TOMATO_COOLDOWN_MS);
   closeModal();
-  socket.emit('player:tomato', id, n);
+  socket.emit(kind === 'rose' ? 'player:rose' : 'player:tomato', id, n);
+  return true;
 }
+
+function throwTomato(id, count = 1) { return sendGift('tomato', id, count); }
+function throwRose(id, count = 1) { return sendGift('rose', id, count); }
 
 /** 玩家列表里某人的那张卡 */
 function pcardEl(id) {
@@ -949,11 +988,11 @@ function cardCenter(id) {
   return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
 }
 
-/** 番茄汁炸开：中心红晕 + 一圈随机方向飞溅的小点 */
-function splatAt(pos) {
+/** 击中特效炸开：番茄是红色汁液、玫瑰是粉色花瓣 —— DOM 结构一样，只换 class 与配色 */
+function splatAt(pos, cls = 'tomato-splat') {
   const layer = $('#fxLayer');
   if (!layer) return;
-  const s = el('div', 'tomato-splat');
+  const s = el('div', cls);
   s.style.left = pos.x + 'px';
   s.style.top = pos.y + 'px';
   let inner = '';
@@ -968,18 +1007,19 @@ function splatAt(pos) {
 }
 
 /**
- * 一颗番茄沿抛物线从起点飞到落点，命中处炸开、目标卡抖一下。
- * `batch > 1` 表示这是连丢里的其中一颗：起落点各加一点抖动、字号有点大小差，
- * 免得 10 颗完全重叠成一颗；音效同时压低，否则十连「啪」会糊成一团噪音。
+ * 一件礼物（🍅 番茄 / 🌹 玫瑰）沿抛物线从起点飞到落点，命中处炸开、目标卡抖一下。
+ * `batch > 1` 表示这是连发里的其中一个：起落点各加一点抖动、字号有点大小差，
+ * 免得 10 个完全重叠成一个；音效同时压低，否则十连会糊成一团噪音。
  */
-async function flyTomato(layer, start, hit, toId, batch) {
-  const jitter = batch > 1 ? 18 : 0;            // 连丢时起点散开一点
+async function flyGift(layer, start, hit, toId, batch, kind) {
+  const rose = kind === 'rose';
+  const jitter = batch > 1 ? 18 : 0;            // 连发时起点散开一点
   const sx = start.x + (Math.random() - 0.5) * jitter;
   const sy = start.y + (Math.random() - 0.5) * jitter;
   const hx = hit.x + (Math.random() - 0.5) * (batch > 1 ? 36 : 0);
   const hy = hit.y + (Math.random() - 0.5) * (batch > 1 ? 24 : 0);
 
-  const fly = el('div', 'tomato', '🍅');
+  const fly = el('div', rose ? 'rose' : 'tomato', rose ? '🌹' : '🍅');
   fly.style.left = sx + 'px';
   fly.style.top = sy + 'px';
   if (batch > 1) fly.style.fontSize = (23 + Math.random() * 9).toFixed(0) + 'px';
@@ -996,34 +1036,40 @@ async function flyTomato(layer, start, hit, toId, batch) {
 
   await new Promise((r) => { anim.onfinish = r; setTimeout(r, 900); });
   fly.remove();
-  splatAt({ x: hx, y: hy });
-  sfx.splat(batch > 1 ? 0.55 : 1);              // fx 是广播的 → 全房间都听得到
+  splatAt({ x: hx, y: hy }, rose ? 'rose-splat' : 'tomato-splat');
+  if (rose) sfx.petal(batch > 1 ? 0.5 : 1);    // fx 是广播的 → 全房间都听得到
+  else sfx.splat(batch > 1 ? 0.55 : 1);
   const card = pcardEl(toId);
   if (card) {
-    card.classList.remove('hit');
-    void card.offsetWidth;                      // 重置一下，连丢时每一颗都抖得出来
+    card.classList.remove('hit', 'rose-hit');
+    void card.offsetWidth;                      // 重置一下，连发时每一个都抖得出来
     card.classList.add('hit');
-    setTimeout(() => card.classList.remove('hit'), 560);
+    if (rose) card.classList.add('rose-hit');   // 玫瑰闪的是粉色，番茄保持红色
+    setTimeout(() => card.classList.remove('hit', 'rose-hit'), 560);
   }
 }
 
 /**
- * 番茄从丢的人那张卡飞向目标的卡；count > 1 时一颗接一颗连着丢（间隔 130ms）。
+ * 礼物从送出方那张卡飞向目标的卡；count > 1 时一个接一个连着发（间隔 130ms）。
  * 起/终点任一不在视口里就落到屏幕中央 —— 至少音效和战报还在。
  */
-async function throwTomatoAnim(fromId, toId, count = 1) {
+async function giftAnim(fromId, toId, count, kind) {
   const layer = $('#fxLayer');
   if (!layer) return;
   const start = cardCenter(fromId) || { x: innerWidth / 2, y: innerHeight - 70 };
   const hit = cardCenter(toId) || { x: innerWidth / 2, y: innerHeight / 2 };
-  const n = Math.max(1, Math.min(TOMATO_BULK, (count | 0) || 1));
+  const bulk = kind === 'rose' ? ROSE_BULK : TOMATO_BULK;
+  const n = Math.max(1, Math.min(bulk, (count | 0) || 1));
 
-  if (n === 1) return flyTomato(layer, start, hit, toId, 1);
+  if (n === 1) return flyGift(layer, start, hit, toId, 1, kind);
   for (let i = 0; i < n; i++) {
-    flyTomato(layer, start, hit, toId, n);      // 不 await：让几颗在空中叠着飞，更像一捧砸过去
+    flyGift(layer, start, hit, toId, n, kind);  // 不 await：让几颗在空中叠着飞，更像一捧砸过去
     if (i < n - 1) await new Promise((r) => setTimeout(r, 130));
   }
 }
+
+const throwTomatoAnim = (fromId, toId, count = 1) => giftAnim(fromId, toId, count, 'tomato');
+const throwRoseAnim = (fromId, toId, count = 1) => giftAnim(fromId, toId, count, 'rose');
 
 /** 单块地的资产管理页 */
 function openAssetManage(playerId, idx) {
@@ -1713,7 +1759,7 @@ function openModal(html, opts = {}) {
   bankOpen = false;                       // 有别的弹窗顶上来 → 银行面板算关掉了
   return card;
 }
-function closeModal() { $('#modal').classList.add('hidden'); liveModal = null; bankOpen = false; stopTomatoTicker(); }
+function closeModal() { $('#modal').classList.add('hidden'); liveModal = null; bankOpen = false; stopGiftTicker(); }
 
 /** 打开一个会跟着 state 自动重绘的弹窗 */
 function openModalLive(render, opts = {}) {
@@ -3350,8 +3396,9 @@ socket.on('state', (state) => {
   syncTokens();
 
   const meNow = state.players.find((p) => p.id === myId);
-  // 🍅 冷却以服务端为准：把我的剩余冷却换算成本地解禁时刻（面板按钮上的倒计时靠它）
+  // 🍅/🌹 冷却以服务端为准：把我的剩余冷却换算成本地解禁时刻（面板按钮上的倒计时靠它）
   if (meNow && typeof meNow.tomatoCd === 'number') tomatoReadyAt = Date.now() + meNow.tomatoCd;
+  if (meNow && typeof meNow.roseCd === 'number') roseReadyAt = Date.now() + meNow.roseCd;
   const autoNow = !!(meNow && meNow.auto);
   if (autoNow !== lastAuto) {
     toast(autoNow ? '🤖 已开启托管，AI 会替你行动' : '🎮 已接管，恢复手动操作', autoNow ? 'gold' : 'good');
@@ -3495,6 +3542,9 @@ socket.on('fx', async (p) => {
       break;
     case 'tomato':
       throwTomatoAnim(p.from, p.to, p.count);   // 不 await：番茄是表现层，别卡住后面的 fx
+      break;
+    case 'rose':
+      throwRoseAnim(p.from, p.to, p.count);     // 同上：玫瑰也只是表现层
       break;
   }
 });

@@ -692,6 +692,14 @@ input { font-family: inherit; }
 
 /* ---- 玩家资产明细弹窗 ---- */
 .pi-head { display: flex; align-items: center; gap: 12px; }
+/* 名字 / 状态行永远单行 + 省略号：宁可截断，也别被右上角的礼物按钮挤成一列一个字 */
+.pi-head h3, .pi-head .mc-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 极窄屏（320 / 360 / 375）：礼物按钮组换到下一行右对齐，把整行宽度还给名字 */
+@media (max-width: 380px) {
+  .pi-head { flex-wrap: wrap; }
+  /* flex-basis:100% 才能真正把它挤到下一行（名字区是 flex:1 1 0%，否则会缩到 0 也不换行） */
+  .pi-gifts { flex-basis: 100%; margin-top: 8px; justify-content: end; }
+}
 .pi-av {
   width: 46px; height: 46px; border-radius: 14px; flex: 0 0 auto;
   display: grid; place-items: center; font-size: 24px; background: rgba(0, 0, 0, .35);
@@ -940,12 +948,30 @@ input { font-family: inherit; }
   0% { transform: translate(0, 0) scale(1.2); opacity: 1; }
   100% { transform: translate(var(--dx), var(--dy)) scale(.35); opacity: 0; }
 }
-/* 被砸中的那张卡：抖两下 + 红闪 */
+
+/* ------- 🌹 送玫瑰（飞行动画与番茄同款，只换配色与形状） ------- */
+.rose {
+  position: absolute; font-size: 30px; line-height: 1; pointer-events: none;
+  will-change: transform; filter: drop-shadow(0 5px 9px rgba(0,0,0,.45));
+}
+.rose-splat { position: absolute; width: 0; height: 0; pointer-events: none; }
+.rose-splat::before {
+  content: ''; position: absolute; left: -20px; top: -20px; width: 40px; height: 40px; border-radius: 50%;
+  background: radial-gradient(circle at 42% 40%, #ffd0e8, #f472b6 62%, rgba(244,114,182,.35) 72%, transparent 74%);
+  animation: splatCore .52s ease-out forwards;
+}
+.rose-splat i {
+  position: absolute; width: 8px; height: 6px; margin: -3px 0 0 -4px;
+  border-radius: 60% 60% 45% 45%; background: #f472b6; opacity: 0;
+  animation: splatJuice .6s cubic-bezier(.2,.8,.3,1) forwards; animation-delay: var(--delay, 0ms);
+}
+/* 被砸中 / 收到礼物的那张卡：抖两下 + 闪一下（番茄红、玫瑰粉） */
 .pcard.hit { animation: pcardHit .56s cubic-bezier(.36,.07,.19,.97); }
 .pcard.hit::after {
   content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
   background: rgba(229,57,53,.3); animation: pcardFlash .56s ease-out forwards;
 }
+.pcard.hit.rose-hit::after { background: rgba(244,114,182,.32); }
 @keyframes pcardHit {
   0%, 100% { transform: translateX(0); }
   12% { transform: translateX(-7px) rotate(-1.3deg); }
@@ -961,14 +987,20 @@ input { font-family: inherit; }
   border-color: rgba(255, 152, 132, .5);
   color: #8d2b1b;
 }
-.btn-tomato:hover:not(:disabled) { filter: brightness(1.04); }
-.btn-tomato:disabled { filter: grayscale(.4); opacity: .6; cursor: not-allowed; }
-/* 面板右上角的番茄按钮组（🍅 ¥10 / 🍅×10 ¥100）：窄而高，不挤走玩家名 */
-.pi-tomato {
-  margin-left: auto; align-self: flex-start; flex: 0 0 auto;
-  display: flex; flex-direction: column; gap: 6px;
+/* 淡玫瑰色（同样避开大红大紫，深色面板上要柔和） */
+.btn-rose {
+  background: linear-gradient(180deg, #ffe6f2, #ffd0e6);
+  border-color: rgba(244, 114, 182, .5);
+  color: #8d1b52;
 }
-.btn-tomato.sm {
+.btn-tomato:hover:not(:disabled), .btn-rose:hover:not(:disabled) { filter: brightness(1.04); }
+.btn-tomato:disabled, .btn-rose:disabled { filter: grayscale(.4); opacity: .6; cursor: not-allowed; }
+/* 面板右上角的礼物按钮组（🍅 / 🌹 / 各自的 ×10）：两行两列，窄而高，不挤走玩家名 */
+.pi-gifts {
+  margin-left: auto; align-self: flex-start; flex: 0 0 auto;
+  display: grid; grid-template-columns: auto auto; gap: 6px;
+}
+.btn-tomato.sm, .btn-rose.sm {
   padding: 6px 10px; font-size: 12px; border-radius: 10px;
   letter-spacing: 0; white-space: nowrap; gap: 0;
 }
