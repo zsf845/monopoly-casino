@@ -97,7 +97,7 @@ const BANK_LIMIT_RATIO = 0.5;                     // 可借上限 = 该玩家总
  * ⚠️ 只想动数字就只改这 4 个常量，逻辑无需改动。
  */
 const SHARK_MIN = 100;                            // 单笔下限
-const SHARK_MAX = 500;                            // 固定上限（无抵押，不看总资产）
+const SHARK_MAX = 1000;                           // 固定上限（无抵押，不看总资产）
 const SHARK_RATE = 1.4;                           // 一次性费率：借 ¥100 → 欠 ¥140
 const SHARK_TERMS = 2;                            // 2 个自己的回合后强制结清
 
