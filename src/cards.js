@@ -11,13 +11,18 @@
  * ⚠️ 发财车是**唯一带权重**的牌，形状是「浴缸」：最穷 80% / 最富 40% / 「其他人」（身家
  *    接近全场人均的）压到 15%。横轴是**资产的相对占比**（净资产 ÷ 人均净资产，取 log2），
  *    具体见 engine.js 的 `parkBusChance()`。其余牌之间始终等权。
+ *
+ * 「nearest」= 动态目标牌：牌面不写死地点，抽到时才由引擎按玩家当前位置顺行进方向
+ * （只向前、不后退）找最近的同类格子，算好后把地名补进 card.text 再播报。
+ * 2026-10-06 起铁路卡由「固定前进到京广铁路」改成动态，并新增一张「最近的公用事业」。
  */
 
 const CHANCE = [
   { text: '前进到「起点」，领取 ¥200',        type: 'move', to: 0 },
   { text: '前进到「上海」，感受一下国际都市',  type: 'move', to: 39 },
   { text: '前进到「广州」，去看看湾区风光',    type: 'move', to: 31 },
-  { text: '前进到最近的铁路「京广铁路」',      type: 'move', to: 5 },
+  { text: '前进到最近的铁路',                  type: 'nearest', kind: 'railroad' },
+  { text: '前进到最近的公用事业',              type: 'nearest', kind: 'utility' },
   { text: '前进到「成都」，去吃顿火锅',        type: 'move', to: 16 },
   { text: '前进到「郑州」，中原腹地走一趟',    type: 'move', to: 21 },
   { text: '后退三格',                          type: 'moveRelative', offset: -3 },
@@ -81,7 +86,7 @@ function pick(deck, name, weightOf) {
   return { ...deck[deck.length - 1], deck: name };   // 浮点兜底
 }
 
-/** 机会：**等概率**（2 张车票各自 1/18） */
+/** 机会：**等概率**（2 张车票各自 1/19） */
 function drawChance() {
   return pick(CHANCE, 'chance');
 }
