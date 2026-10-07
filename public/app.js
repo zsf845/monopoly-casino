@@ -2719,13 +2719,16 @@ function bjSeatRow(g, s) {
   if (!p) return '';
   const mine = s.playerId === myId;
   const v = (s.hand && s.hand.length) ? bjValue(s.hand) : 0;
+  const watch = !!p.jail;                  // 🔒 监狱观战座：坐着看，不参战
   let foot;
   if (g.phase === 'bet') {
-    const stakeTxt = s.stake != null ? `已跟注 ${fmt(s.stake)}`
-      : (s.sitOut ? '本把旁观（没押）'
-        : (g.stake == null && s.playerId === g.ownerId ? '待定注（桌主）' : '待跟注'));
+    const stakeTxt = watch ? '🔒 观战（监狱中，不能下注）'
+      : (s.stake != null ? `已跟注 ${fmt(s.stake)}`
+        : (s.sitOut ? '本把旁观（没押）'
+          : (g.stake == null && s.playerId === g.ownerId ? '待定注（桌主）' : '待跟注')));
     foot = s.away ? `${stakeTxt} · 💰 回棋盘筹钱中` : stakeTxt;
   }
+  else if (watch) foot = '🔒 观战（监狱中，本把未参战）';
   else if (s.sitOut) foot = '本把观战（没下注）';
   else if (s.bust) foot = `${v} 点 · 爆牌`;
   else if (s.result) {
@@ -2739,10 +2742,10 @@ function bjSeatRow(g, s) {
   return `
     <div class="bj-seat${mine ? ' mine' : ''}${s.away ? ' away' : ''}${s.sitOut ? ' out' : ''}${isWin ? ' win' : ''}${isPush ? ' push' : ''}">
       <div class="bj-seat-head">
-        <span class="bj-who">${p.emoji} ${esc(p.name)}${mine ? ' <span class="bj-tag">我</span>' : ''}${s.playerId === g.ownerId ? ' <span class="bj-tag host">桌主</span>' : ''}${isWin ? ' <span class="bj-tag crown">最大</span>' : ''}${isPush ? ' <span class="bj-tag push">打平</span>' : ''}</span>
+        <span class="bj-who">${p.emoji} ${esc(p.name)}${mine ? ' <span class="bj-tag">我</span>' : ''}${s.playerId === g.ownerId ? ' <span class="bj-tag host">桌主</span>' : ''}${isWin ? ' <span class="bj-tag crown">最大</span>' : ''}${isPush ? ' <span class="bj-tag push">打平</span>' : ''}${watch ? ' <span class="bj-tag watch">🔒 观战</span>' : ''}</span>
         <span class="bj-stake">${s.stake == null ? '—' : fmt(s.stake)}</span>
       </div>
-      <div class="bj-row">${s.sitOut ? '<span class="bj-none">👀 本把观战中</span>' : ((s.hand || []).map((c) => bjCard(c)).join('') || '<span class="bj-none">未发牌</span>')}</div>
+      <div class="bj-row">${s.sitOut ? `<span class="bj-none">${watch ? '🔒 监狱观战中' : '👀 本把观战中'}</span>` : ((s.hand || []).map((c) => bjCard(c)).join('') || '<span class="bj-none">未发牌</span>')}</div>
       <div class="bj-seat-foot">${foot}</div>
     </div>`;
 }
@@ -2799,10 +2802,20 @@ function gambleHtml() {
   const stakeTotal = (g.seats || []).filter((s) => s.stake != null && !s.sitOut).reduce((n, s) => n + (s.stake || 0), 0) + (uni || 0);
   const jp = (S.jackpot || { wins: 2, rounds: 3 });
   const myProg = me.casino || { wins: 0, open: false };
+  // 🔒 监狱里：能入座观战，但下注 / 跟注 / 加价一律不给（服务端也拦）
+  const jailed = !!me.jail;
 
   let actions = '';
   if (g.phase === 'bet') {
-    if (seated) {
+    if (seated && jailed) {
+      // 监狱观战座：整块下注 UI 全部收起，只留「离席 / 关闭」
+      actions = `
+        <div class="bj-watch">🔒 你在监狱里 —— 本桌只能观战，不能下注 / 跟注 / 加价</div>
+        <div class="mc-actions">
+          <button class="btn btn-ghost" onclick="bjLeave()">离席</button>
+          <button class="btn btn-ghost" onclick="bjClose()">关闭</button>
+        </div>`;
+    } else if (seated) {
       const chips = [minBet, minBet * 2, 100, 500, limit].filter((v, i, a) => v >= minBet && v <= limit && a.indexOf(v) === i);
       const ownerName = seatName(g.ownerId);
       // 定注权只归踩中游乐场的那个人（桌主）：**每一把都由他重新定**，还没定下来时别人的
@@ -2864,6 +2877,14 @@ function gambleHtml() {
             ? '<button class="btn btn-ghost" disabled title="你已经下注了，这一把得打完（想退桌等这把结算之后）">离席</button>'
             : '<button class="btn btn-ghost" onclick="bjLeave()">离席</button>'}
         </div>`;
+    } else if (jailed) {
+      // 🔒 监狱里还没座位：给一颗「入座观战」—— 坐进去只能看，下注 UI 不会出现
+      actions = `
+        <div class="mc-actions">
+          <button class="btn btn-blue" onclick="bjJoin()">🔒 入座观战</button>
+          <button class="btn btn-ghost" onclick="bjClose()">关闭</button>
+        </div>
+        <div class="bj-quick">🔒 你在监狱里 —— 可以坐下<b>观战</b>，但<b>不能下注 / 跟注 / 加价</b>（本局不参与）</div>`;
     } else {
       actions = `
         <div class="mc-actions">
@@ -2875,7 +2896,14 @@ function gambleHtml() {
           <b>全场（含庄家）最大者通吃、同点平分</b></div>`;
     }
   } else if (g.phase === 'play') {
-    if (seat && seat.sitOut) {
+    if (seat && jailed) {
+      // 比点阶段：监狱观战座也只能看（离席：没下注，随时能走）
+      actions = `<div class="bj-watch">🔒 你在监狱里 —— 只能观战，本把不参与</div>
+        <div class="mc-actions">
+          <button class="btn btn-ghost" onclick="bjLeave()">离席</button>
+          <button class="btn btn-ghost" onclick="bjClose()">关闭</button>
+        </div>`;
+    } else if (seat && seat.sitOut) {
       actions = `<div class="mc-actions"><button class="btn btn-ghost" onclick="bjClose()">关闭</button></div>
                  <div class="bj-quick">本把没下注，旁观中 —— 下一把可重押</div>`;
     } else if (seat && !seat.stood && !seat.bust) {
@@ -2907,9 +2935,11 @@ function gambleHtml() {
       </div>
       <div class="bj-quick">${!seat
         ? '你不在牌桌上 —— 关掉就行'
-        : seat.sitOut
-          ? '本把没下注，没输没赢 —— 下一把可重押'
-          : '等桌主决定 —— 想接着玩就等着，别点「离席」（那是退桌）'}</div>`;
+        : jailed
+          ? '🔒 你在监狱里 —— 只能观战，本局不参与（下一把也还是观战）'
+          : seat.sitOut
+            ? '本把没下注，没输没赢 —— 下一把可重押'
+            : '等桌主决定 —— 想接着玩就等着，别点「离席」（那是退桌）'}</div>`;
     }
   }
 
@@ -2936,7 +2966,7 @@ function gambleHtml() {
       </div>
       <div class="bj-timerrow">
         <div class="bj-timer"><span id="bjTimerFill"></span></div>
-        ${seated && g.phase === 'bet'
+        ${seated && g.phase === 'bet' && !jailed
           ? `<button class="bj-extend" onclick="bjExtend()" title="下注倒计时 +${Math.round((S.gambleExtendMs || 30000) / 1000)} 秒（可反复点）">延时</button>`
           : ''}
       </div>
@@ -2950,10 +2980,10 @@ function gambleHtml() {
         ${(g.seats || []).map((s) => bjSeatRow(g, s)).join('')}
       </div>
       <div class="bj-meta">🎡 奖池 ${fmt(S.pot)}　·　我的现金 ${fmt(me.money)}</div>
-      <div class="bj-meta">领奖：本次踩中已赢 <b>${myProg.wins}/${jp.wins}</b> 把${myProg.open
-        ? ` · 本桌赢够 ${jp.wins} 把领走全部奖池（最多 ${jp.rounds} 把）`
-        : ` · 下次踩中游乐场重新数`}
-        <span class="bj-none">（通吃 / 黑杰克 / 打平 都算一把）</span></div>
+      <div class="bj-meta">${myProg.open
+        ? `领奖：本次踩中已赢 <b>${myProg.wins}/${jp.wins}</b> 把 · 本桌赢够 ${jp.wins} 把领走全部奖池（最多 ${jp.rounds} 把）`
+        : `领奖：本次还没踩中游乐场 —— 踩中后从 0 重新数，赢 ${jp.wins} 把领走全部奖池`}
+        <span class="bj-none">（通吃 / 黑杰克 / 打平 都算一把；只有踩中的人有资格领）</span></div>
       ${notice}
       ${actions}
     </div>`;
@@ -3338,7 +3368,7 @@ function showRules() {
         <h4 class="rule-sec-h">💰 钱、卡片与监狱</h4>
         <ol class="rule-list">
           <li><b>机会 / 命运</b>抽卡；<b>所得税 / 奢侈税</b>进奖池。</li>
-          <li><b>游乐场 🎡</b>：停在左上角开一张 <b>21 点</b>桌，<b>庄家陪打</b>（注额同全场、钱由银行出）—— <b>全场（含庄家）比点数，最大者通吃整池、同点平分</b>。注额<b>全桌统一</b>，点「跟注」跟上（上限 = 现金），<b>其他人也能入座</b>。一桌最多 <b>3 把</b>，发牌后进不去。钱账：<b>庄家赢 → 玩家注金进奖池</b>；<b>玩家赢 → 分走整池，奖池不动</b>。<b>踩中这一桌赢够 2 把 → 当场领走全部奖池</b> —— 只有<b>踩中游乐场的那个人</b>有资格领，<b>通吃 / 黑杰克 / 打平</b>（并列最大）各算一把；他中途退桌这桌就作废，别人赢再多也拿不到。</li>
+          <li><b>游乐场 🎡</b>：停在左上角开一张 <b>21 点</b>桌，<b>庄家陪打</b>（注额同全场、钱由银行出）—— <b>全场（含庄家）比点数，最大者通吃整池、同点平分</b>。注额<b>全桌统一</b>，点「跟注」跟上（上限 = 现金），<b>其他人也能入座</b>。一桌最多 <b>3 把</b>，发牌后进不去。钱账：<b>庄家赢 → 玩家注金进奖池</b>；<b>玩家赢 → 分走整池，奖池不动</b>。<b>踩中这一桌赢够 2 把 → 当场领走全部奖池</b> —— 只有<b>踩中游乐场的那个人</b>有资格领，<b>通吃 / 黑杰克 / 打平</b>（并列最大）各算一把；他中途退桌这桌就作废，别人赢再多也拿不到。<b>在监狱里的玩家可以入座观战，但不能下注 / 跟注 / 加价</b>。</li>
           <li>两张<b>去游乐场</b>的牌：<b>机会</b>里抽到「<b>游乐场车票 🎫</b>」—— 轮到自己、掷骰前在<b>个人信息面板</b>使用，走去游乐场开桌（最多存 3 张，多的折 ¥100）；<b>命运</b>里抽到「<b>乘坐发财车，直达游乐场</b>」—— 抽到即开桌。</li>
           <li>进监狱：缴 <b>¥50</b> 保释、用<b>出狱卡</b>、或掷<b>双数</b>出狱；蹲满 3 回合强制缴保释金。在押期间收不到租。</li>
           <li>付不起账时<b>系统不碰你的地</b> —— 租金、税、卡片乃至<b>贷款到期</b>，都弹<b>筹钱面板</b>，自己抵押 / 拆房 / 挂牌凑够再点「<b>付清</b>」；欠款期间不能掷骰、不能结束回合，倒计时归零才代为变卖，还不清就<b>破产出局</b>（资产归债主）。</li>

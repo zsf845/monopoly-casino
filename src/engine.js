@@ -1894,6 +1894,15 @@ class Room {
     return Math.max(0, Math.floor((p ? p.money : 0) * GAMBLE_BET_CAP_RATIO));
   }
 
+  /**
+   * 🔒 监狱里的人（2026-10-08 用户口径）：**可以入座观战，但不能下注 / 跟注 / 加价**，
+   * 也就是不能参与这一局。座位一律按 `sitOut` 处理（不扣注金、不发牌、不结算、不记领奖进度），
+   * 所以复用现成的「本把旁观」机制就够，只是这层状态**由监狱强制**、玩家自己解不开。
+   */
+  gambleWatchOnly(p) {
+    return !!p && !!p.jail;
+  }
+
   /** 只有轮到自己时才该打断托管；别人回合里入座 / 下注不该把他的托管掐掉 */
   releaseAutoIfCurrent(playerId) {
     if (this.currentPlayer() && this.currentPlayer().id === playerId) this.releaseAuto(playerId);
@@ -1985,16 +1994,24 @@ class Room {
     this.notifyDeed('jackpot', p, p.pos, { amount });
   }
 
-  /** 牌桌散场：关掉属于这张桌的领奖窗口（没赢够这次作废，下次踩中从 0 重新数） */
+  /**
+   * 牌桌散场：关掉属于这张桌的领奖窗口（没赢够这次作废，下次踩中从 0 重新数）。
+   * ⚠️ 关窗时**必须把 wins 一起清 0**：这个计数器只在「踩中」时重置，散场不清的话
+   *    上一次赢过几把就会**永久残留**在玩家身上，前端「本次踩中已赢 x/2 把」会照旧渲染，
+   *    让人以为刚坐下就已经 1/2（2026-10-08 用户线上实测的「刚进去就显示 1/2」就是这个）。
+   */
   closeCasinoRound(p, tid) {
     const c = p && p.casino;
     if (!c || !c.open) return;
     if (tid != null && c.tid !== tid) return;     // 不是这张桌的窗口
+    const won = c.wins;
     c.open = false;
-    if (c.wins > 0) {
+    c.wins = 0;                                   // 关窗即清零：面板不再显示上一次的残留数字
+    c.tid = null;
+    if (won > 0) {
       this.log(
-        `🎡 ${p.name} 本次游乐场结束：${GAMBLE_MAX_ROUNDS} 把里赢了 ${c.wins} 把` +
-        `（差 ${GAMBLE_JACKPOT_WINS - c.wins} 把），奖池留在桌上，下次踩中重新数`,
+        `🎡 ${p.name} 本次游乐场结束：${GAMBLE_MAX_ROUNDS} 把里赢了 ${won} 把` +
+        `（差 ${GAMBLE_JACKPOT_WINS - won} 把），奖池留在桌上，下次踩中重新数`,
         'info'
       );
     }
@@ -2015,6 +2032,8 @@ class Room {
    * 入座：只有下注阶段能进（发了牌再插人，信息与决策都不公平）。
    * ⚠️ 入座**不动倒计时** —— 下注阶段是一条线，后坐下的人只拿剩下的时间；
    *    想从头慢慢押，就等下一把（`gambleNext` 会重新挂一条 90 秒）。
+   * 🔒 **监狱里的玩家也能入座，但只能观战**（座位直接按 sitOut 落座，下注接口会拒绝）——
+   *    见 `gambleWatchOnly`。
    */
   gambleJoin(playerId) {
     this.releaseAutoIfCurrent(playerId);
@@ -2025,8 +2044,15 @@ class Room {
     if (!this.isManual(p)) return this.io.to(this.id).emit('toast', '机器人不玩 21 点');
     if (g.phase !== 'bet') return this.io.to(this.id).emit('toast', '已经发牌了，等下一把');
     if (this.gambleSeat(playerId)) return;
-    g.seats.push({ playerId, stake: null, hand: [], stood: false, bust: false, result: null, profit: 0, away: false, sitOut: false });
-    this.log(`🎡 ${p.name} 入座了牌桌`, 'action');
+    const watch = this.gambleWatchOnly(p);            // 🔒 监狱中 → 只能观战
+    g.seats.push({ playerId, stake: null, hand: [], stood: false, bust: false, result: null, profit: 0, away: false, sitOut: !!watch });
+    this.log(
+      watch
+        ? `🔒 ${p.name} 入座观战（在监狱里 —— 这张桌子只能看，不能下注）`
+        : `🎡 ${p.name} 入座了牌桌`,
+      watch ? 'info' : 'action'
+    );
+    if (watch) this.io.to(this.id).emit('toast', '🔒 你在监狱里 —— 本桌只能观战，不能下注 / 加价');
     this.sendState();
   }
 
@@ -2061,6 +2087,8 @@ class Room {
     if (!g || g.type !== 'gamble' || g.phase !== 'bet') return;
     const p = this.getPlayer(playerId);
     if (!p || !this.gambleSeat(playerId)) return;      // 不在牌桌上的人点不动
+    // 🔒 监狱观战座不参与这一局，也就没有替全桌续时的权利（按钮前端不渲染，这里兜底）
+    if (this.gambleWatchOnly(p)) return;
     const now = Date.now();
     g.deadline = Math.max(g.deadline || 0, now) + GAMBLE_EXTEND_MS;
     // 满格时长取「历史最大窗口」：进度条只会往回涨、不会因为反复延时反而越画越短
@@ -2096,6 +2124,10 @@ class Room {
     const g = this.pending;
     const seat = this.gambleSeat(playerId);
     if (!p || !g || g.type !== 'gamble' || !seat || g.phase !== 'bet') return;
+    // 🔒 监狱里只能观战：定注 / 跟注 / 加价一律不参与（前端按钮也不给，这里是服务端兜底）
+    if (this.gambleWatchOnly(p)) {
+      return this.io.to(this.id).emit('toast', '🔒 你在监狱里 —— 这张桌子只能观战，不能下注 / 加价');
+    }
     const limit = this.gambleBetLimit(p);
     if (limit < GAMBLE_MIN_BET) {
       return this.io.to(this.id).emit('toast', `现金只剩 ¥${limit}，凑够 ¥${GAMBLE_MIN_BET} 才能下注`);
@@ -2205,10 +2237,17 @@ class Room {
       return p && !p.bankrupt && !p.left && this.isManual(p);
     });
     // 判定谁在玩：没表态 / 弃权的留座旁观；现金被临时花掉、跟不起统一注额的也只能旁观
+    // 🔒 监狱观战座无论上一把怎么标，这里一律按 sitOut 处理（下注接口已经拒绝，这里是兜底）
     for (const s of g.seats) {
       s.hand = []; s.stood = false; s.bust = false; s.result = null; s.profit = 0;
-      if (s.stake == null) { s.sitOut = true; continue; }
       const p = this.getPlayer(s.playerId);
+      if (this.gambleWatchOnly(p)) {
+        if (s.stake != null) this.log(`🔒 ${p.name} 在监狱里，本把不参战（注金没扣）`, 'info');
+        s.stake = null;
+        s.sitOut = true;
+        continue;
+      }
+      if (s.stake == null) { s.sitOut = true; continue; }
       const cap = this.gambleBetLimit(p);
       if (s.stake > cap) {
         this.log(`⚠️ ${p.name} 手上只剩 ¥${cap}，跟不起 ¥${s.stake} 的注，本把在旁观摩`, 'warn');
@@ -2461,7 +2500,8 @@ class Room {
     if (!g.seats.length) return this.finishGamble();
     for (const s of g.seats) {
       // 上一把没跟注的人坐回来了：清掉旁观标记，重新跟注
-      s.stake = null; s.sitOut = false;
+      // 🔒 监狱里那位除外 —— 他还是只能观战，别给他解除
+      s.stake = null; s.sitOut = this.gambleWatchOnly(this.getPlayer(s.playerId));
       s.hand = []; s.stood = false; s.bust = false; s.result = null; s.profit = 0;
     }
     g.dealer = []; g.dealerHidden = true;       // 新一把的庄家手牌

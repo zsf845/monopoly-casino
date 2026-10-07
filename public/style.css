@@ -1372,6 +1372,8 @@ input { font-family: inherit; }
   background: var(--gold); color: #2a1e04; vertical-align: middle;
 }
 .bj-tag.host { background: #38bdf8; color: #06263a; }
+/* 🔒 监狱观战座：灰蓝标，和「桌主 / 打平」区分开 */
+.bj-tag.watch { background: #64748b; color: #f1f5f9; }
 .bj-stake { font-size: 13px; font-weight: 800; color: var(--gold); }
 .bj-seat-foot { font-size: 11.5px; color: var(--muted); text-align: center; margin-top: 5px; }
 .bj-seat-foot .pos { color: #7ff0c0; }
@@ -1403,6 +1405,13 @@ input { font-family: inherit; }
 /* 桌主那份：蓝色底，和玩家的金色提示区分开 */
 .bj-notice.host { background: rgba(96, 165, 250, .14); border-color: rgba(96, 165, 250, .5); }
 .bj-notice.host b { color: #93c5fd; }
+/* 🔒 监狱观战横幅：灰蓝底 + 虚线，一眼看出「这场不关你事」 */
+.bj-watch {
+  margin-top: 9px; padding: 9px 12px; border-radius: 12px;
+  font-size: 12.5px; line-height: 1.6; text-align: center;
+  color: var(--text); background: rgba(148, 163, 184, .14);
+  border: 1px dashed rgba(148, 163, 184, .6);
+}
 /* 回棋盘筹钱中的座位：压暗一点，别让人以为他还没押注 */
 .bj-seat.away { opacity: .62; border-style: dashed; }
 /* 本把没下注、留座观战 */
