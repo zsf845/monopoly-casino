@@ -1363,6 +1363,36 @@ function startTurnTicker() {
   tick();
 }
 
+/** 回合里牌桌还开着吗：在座 / 回棋盘筹钱中 / 已离席都算 —— 只要 pending 还是 gamble，这张桌就还没散 */
+function onGambleTable() {
+  const g = S && S.pending;
+  return !!(g && g.type === 'gamble' && S.phase === 'playing');
+}
+
+/**
+ * 「结束回合」在牌桌还开着时的二次确认。
+ * 服务端 manualEndTurn() 会把牌桌 closeGambleTable() 收掉 —— 不可逆，所以先问一句；
+ * 以前这里没有这句，玩家点完只看到战报里一行「收摊离开了游乐场」，根本不知道自己放弃了什么。
+ */
+function openEndTurnConfirm() {
+  const mySeat = ((S.pending && S.pending.seats) || []).find((s) => s.playerId === myId);
+  openModal(`
+    <div class="cf-wrap">
+      <h3 class="cf-title">⚠️ 结束回合 = 离开游乐场</h3>
+      <div class="cf-text">
+        你这回合踩中了游乐场，牌桌还开着${mySeat ? '（你还坐在桌边）' : '（你已经离席，但桌子还在）'}。<br>
+        现在结束回合，<b>牌桌会直接收摊</b>，领奖窗口一起作废 —— 想再玩得重新踩到第 20 格。
+      </div>
+      <div class="mc-actions">
+        <button class="btn btn-primary" onclick="closeModal()">回去玩</button>
+        <button class="btn btn-ghost" onclick="doEndTurnNow()">就要结束回合</button>
+      </div>
+    </div>`, { cls: 'confirm' });
+}
+function doEndTurnNow() { closeModal(); socket.emit('turn:end'); }
+window.openEndTurnConfirm = openEndTurnConfirm;
+window.doEndTurnNow = doEndTurnNow;
+
 function renderActionBar() {
   const bar = $('#actionBar');
   stopTurnTicker();
@@ -1408,7 +1438,13 @@ function renderActionBar() {
       end.disabled = true;
       end.title = '先掷一次骰子，才能结束回合';
     }
-    end.onclick = () => socket.emit('turn:end');
+    // ⚠️ 牌桌还开着时，「结束回合」会顺手把游乐场一起收摊（服务端 manualEndTurn → closeGambleTable），
+    //    所以这里改成二次确认，别让人在回棋盘筹钱的路上顺手点掉自己的牌桌。
+    if (onGambleTable()) end.title = '⚠️ 会连游乐场牌桌一起收掉（再点会先问你一次）';
+    end.onclick = () => {
+      if (onGambleTable()) return openEndTurnConfirm();
+      socket.emit('turn:end');
+    };
     bar.appendChild(end);
   };
 
@@ -1673,6 +1709,17 @@ function renderActionBar() {
     bar.appendChild(roll);
     turnTools();
     return;
+  }
+
+  // 🎡 牌桌还开着（在座 / 回棋盘筹钱中 / 已离席）→ 先把这条摆在操作栏里，
+  //    免得「结束回合」被顺手点掉、把整张桌子一起带走。
+  if (onGambleTable()) {
+    const mySeat = ((S.pending && S.pending.seats) || []).find((s) => s.playerId === myId);
+    msg(
+      `🎡 <b>21 点牌桌还开着</b> —— 点右下角「${mySeat ? '🎡 回牌桌' : '🎡 加入牌桌'}」${mySeat ? '接着玩' : '坐回去'}　` +
+      '<span class="muted">（结束回合 = 收摊，会先问你一次）</span>',
+      'ab-gamble'
+    );
   }
 
   const canExtra = !!S.canRollAgain;
@@ -3012,6 +3059,15 @@ function gambleHtml() {
   const myProg = me.casino || { wins: 0, open: false };
   // 🔒 监狱里：能入座观战，但下注 / 跟注 / 加价一律不给（服务端也拦）
   const jailed = !!me.jail;
+  // 「离席」在两种身份下是两件事（2026-10-16 用户口径）：
+  //   桌主点它 = **解散本场**，整桌一起收摊 → 文案直接叫「散场」；
+  //   其他人点它 = 让出座位，下注阶段随时能再点「加入牌桌」坐回来。
+  // 已下注的人一律不给 —— 注金已经扣了，中途退等于白花。
+  const leaveBtn = (called) => called
+    ? `<button class="btn btn-ghost" disabled title="你已经下注了，这一把得打完（想退桌等这把结算之后）">${isOwner ? '散场' : '离席'}</button>`
+    : `<button class="btn btn-ghost" onclick="bjLeave()" title="${isOwner
+        ? '解散本场：整桌一起收摊，其他人也一起结束'
+        : '让出座位 —— 下注阶段随时能再点「加入牌桌」坐回来'}">${isOwner ? '散场' : '离席'}</button>`;
 
   let actions = '';
   if (g.phase === 'bet') {
@@ -3020,7 +3076,7 @@ function gambleHtml() {
       actions = `
         <div class="bj-watch">🔒 你在监狱里 —— 本桌只能观战，不能下注 / 跟注 / 加价</div>
         <div class="mc-actions">
-          <button class="btn btn-ghost" onclick="bjLeave()">离席</button>
+          ${leaveBtn(false)}
           <button class="btn btn-ghost" onclick="bjClose()">关闭</button>
         </div>`;
     } else if (seated) {
@@ -3081,9 +3137,7 @@ function gambleHtml() {
             : ''}
           ${canPass ? '<button class="btn btn-ghost" onclick="bjPass()">本把旁观</button>' : ''}
           <button class="btn btn-blue" onclick="bjAway()">💰 回棋盘筹钱</button>
-          ${called
-            ? '<button class="btn btn-ghost" disabled title="你已经下注了，这一把得打完（想退桌等这把结算之后）">离席</button>'
-            : '<button class="btn btn-ghost" onclick="bjLeave()">离席</button>'}
+          ${leaveBtn(called)}
         </div>`;
     } else if (jailed) {
       // 🔒 监狱里还没座位：给一颗「入座观战」—— 坐进去只能看，下注 UI 不会出现
@@ -3108,7 +3162,7 @@ function gambleHtml() {
       // 比点阶段：监狱观战座也只能看（离席：没下注，随时能走）
       actions = `<div class="bj-watch">🔒 你在监狱里 —— 只能观战，本把不参与</div>
         <div class="mc-actions">
-          <button class="btn btn-ghost" onclick="bjLeave()">离席</button>
+          ${leaveBtn(false)}
           <button class="btn btn-ghost" onclick="bjClose()">关闭</button>
         </div>`;
     } else if (seat && seat.sitOut) {
@@ -3122,8 +3176,11 @@ function gambleHtml() {
     } else if (seat) {
       actions = `<div class="bj-quick">已停牌，等其他人……</div>`;
     } else {
+      // 本把已经开牌、你不在座位上（自己离席 / 被摘座）→ 这一把只能看，下一把定注时能坐回来
       actions = `<div class="mc-actions"><button class="btn btn-ghost" onclick="bjClose()">关闭</button></div>
-                 <div class="bj-quick">观战中</div>`;
+                 <div class="bj-quick">${g.round + 1 >= g.maxRounds
+                   ? '本把开牌时你不在座位上 —— 这是本轮最后一把，打完就收摊'
+                   : '本把开牌时你不在座位上 —— 下一把重新定注时可以再点「加入牌桌」坐回来'}</div>`;
     }
   } else {
     // 结算阶段：第 g.round 把刚打完（本桌最多 g.maxRounds 把），等桌主决定要不要再来一把
@@ -3139,7 +3196,7 @@ function gambleHtml() {
       const canLeave = !!seat && left > 0;
       actions = `<div class="mc-actions">
         <button class="btn btn-primary" onclick="bjClose()">关闭窗口</button>
-        ${canLeave ? '<button class="btn btn-ghost" onclick="bjLeave()" title="退出牌桌：下一把不再带你（本把赢的照拿）">离席（退出下一把）</button>' : ''}
+        ${canLeave ? '<button class="btn btn-ghost" onclick="bjLeave()" title="让出座位：下一把不再带你（本把赢的照拿）">离席（退出下一把）</button>' : ''}
       </div>
       <div class="bj-quick">${!seat
         ? '你不在牌桌上 —— 关掉就行'
@@ -3197,12 +3254,27 @@ function gambleHtml() {
     </div>`;
 }
 
-function bjJoin() { socket.emit('gamble:join'); }
+function bjJoin() { gambleLeft = false; socket.emit('gamble:join'); }
 function bjDeal() { socket.emit('gamble:deal'); }
 function bjHit() { socket.emit('gamble:hit'); }
 function bjStand() { socket.emit('gamble:stand'); }
 function bjNext() { socket.emit('gamble:next'); }
-function bjLeave() { socket.emit('gamble:leave'); }
+/**
+ * 离席（服务端规矩，2026-10-16 用户口径）：
+ * - **桌主点它 = 解散本场**，整桌一起收摊（按钮文案直接叫「散场」）；
+ * - 其他人点它 = 让出座位 —— 下注阶段随时能再点「加入牌桌」坐回来。
+ * 前端这里顺手收起面板、把回桌的口子留好（gambleLeft → 右下角浮标常驻），
+ * 免得出现「手滑点一下就再也找不到回牌桌的入口」。
+ */
+function bjLeave() {
+  gambleLeft = true;                 // 这一场是我自己离席的 → 浮标常驻，随时能坐回去
+  gambleDismissed = true;            // 收起面板（别让「加入牌桌」立刻弹回来糊脸），改由浮标常驻
+  gambleOpen = false;
+  stopBjTicker();
+  closeModal();
+  socket.emit('gamble:leave');
+  renderBackTableFab();
+}
 function bjCloseTable() { socket.emit('gamble:close'); }
 /** 下注阶段延时：全桌共享一条倒计时，在座的谁点都给大家 +30 秒（服务端校验） */
 function bjExtend() { socket.emit('gamble:extend'); }
@@ -3259,6 +3331,8 @@ let gambleOpen = false;
 let gambleDismissed = false;
 /** 在座玩家临时回棋盘筹钱：期间不自动把弹窗顶回来，主界面留着「🎡 回牌桌」入口 */
 let gambleAway = false;
+/** 这一场是我自己点了「离席」：浮标要常驻（那是回桌的唯一入口），牌桌散场时复位 */
+let gambleLeft = false;
 let fabTimer = null;
 
 /** 主界面右下角的「🎡 回牌桌」浮标：人不在牌桌上（筹钱 / 关掉围观）时才出现 */
@@ -3269,8 +3343,9 @@ function renderBackTableFab() {
   const ongoing = !!(g && g.type === 'gamble' && S.phase === 'playing');
   const modalUp = !$('#modal').classList.contains('hidden');
   const seat = ongoing ? (g.seats || []).find((s) => s.playerId === myId) : null;
-  // 弹窗开着就不用浮标；旁观者说了「关闭」就尊重他，不再挂个浮标催他看
-  const show = ongoing && !(gambleOpen && modalUp) && (!!seat || !gambleDismissed);
+  // 弹窗开着就不用浮标；旁观者说了「关闭」就尊重他；**自己点过「离席」的必须常驻** ——
+  // 那时座位已经让出去了，浮标是唯一能坐回来的入口（2026-10-16）。
+  const show = ongoing && !(gambleOpen && modalUp) && (!!seat || !gambleDismissed || gambleLeft);
   btn.classList.toggle('hidden', !show);
   if (fabTimer) { clearInterval(fabTimer); fabTimer = null; }
   if (!show) return;
@@ -3282,7 +3357,7 @@ function renderBackTableFab() {
     btn.classList.toggle('low', g.deadline ? left <= 10000 : false);
     if (left <= 0) { clearInterval(fabTimer); fabTimer = null; }
   };
-  btn.innerHTML = `${seat ? '🎡 回牌桌' : '🎡 看牌桌'} <b id="backTableT">--</b>`;
+  btn.innerHTML = `${seat ? '🎡 回牌桌' : '🎡 加入牌桌'} <b id="backTableT">--</b>`;
   fabTimer = setInterval(tick, 500);
   tick();
 }
@@ -3293,6 +3368,7 @@ function maybeGamble() {
     if (gambleOpen) { gambleOpen = false; stopBjTicker(); closeModal(); }
     gambleDismissed = false;
     gambleAway = false;                       // 牌桌散了 → 筹钱状态一并复位
+    gambleLeft = false;                       // 离席状态同理
     renderBackTableFab();
     return;
   }

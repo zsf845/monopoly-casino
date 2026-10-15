@@ -2052,7 +2052,15 @@ class Room {
     const p = this.getPlayer(playerId);
     const g = this.pending;
     if (!p || !g || g.type !== 'gamble') return;
-    if (!this.isManual(p)) return this.io.to(this.id).emit('toast', '机器人不玩 21 点');
+    // 进不来的真实原因（托管 / 掉线 / 破产…）由 whyNotPlayable 给，**只发给本人**：
+    // 以前这里写死「机器人不玩 21 点」还用 io.to(房间) 广播 —— 托管或掉线的真人一点，
+    // 全房间都会看到这句假话（包括他自己，一头雾水）。真人被摘座也多半是这两个原因。
+    if (!this.isManual(p)) {
+      const why = `⛔ 你现在不能入座：${this.whyNotPlayable(p) || '当前状态不允许'}`;
+      return p.socketId
+        ? this.io.to(p.socketId).emit('toast', why)
+        : this.io.to(this.id).emit('toast', why);
+    }
     if (g.phase !== 'bet') return this.io.to(this.id).emit('toast', '已经发牌了，等下一把');
     if (this.gambleSeat(playerId)) return;
     const watch = this.gambleWatchOnly(p);            // 🔒 监狱中 → 只能观战
@@ -2538,7 +2546,10 @@ class Room {
    * - **下过注的人这一把必须打完**：下注 / 比点阶段都不许走 —— 定完注就反悔等于掀桌子，
    *   发完牌跑路更糟（注金已经扣了，退了座位这笔钱就白花）。想退桌等这把结算之后；
    * - 没下注的（还没表态 / 本把旁观）随时能走，本来就没他什么事；
-   * - 开桌的人离席 → 牌桌交给下一位，没人接手才散场。
+   * - **桌主离席 = 直接解散本场**（2026-10-16 用户口径）：不再把主持权移交别人 ——
+   *   整桌一起收摊。踩中游乐场的人不玩了，这张桌子本来也没了意义；
+   * - **其他人离席 = 让出座位**，但下注阶段随时能再点「加入牌桌」坐回来
+   *   （前端浮标常驻，不会再出现「点错一下就被踢出牌桌」）。
    */
   gambleLeave(playerId) {
     this.releaseAutoIfCurrent(playerId);
@@ -2553,17 +2564,13 @@ class Room {
         : '牌已经发了，这一把打完才能离席');
     }
 
-    const others = g.seats.filter((s) => s.playerId !== playerId);
-    // 桌主离席就移交，别把还在玩的人一起赶走；只剩他自己就直接散场
-    if (playerId === g.ownerId && others.length) {
-      g.ownerId = others[0].playerId;                  // 主持人走了，别把还在玩的人一起赶走
-      g.seats = others;
-      this.log(`🎡 ${p ? p.name : '开桌的人'} 离席，牌桌交给 ${this.getPlayer(g.ownerId).name}`, 'info');
-      this.sendState();
-      return;
-    }
-    g.seats = others;
-    if (p) this.log(`🎡 ${p.name} 离开了牌桌`, 'info');
+    // 桌主离席 = 解散本场（整桌收摊，不再移交主持权）。
+    // 不额外写日志：finishGamble → closeGambleTable 已经会说「×× 散场了」，按钮文案也是「散场」。
+    if (playerId === g.ownerId) return this.finishGamble();
+
+    // 其他人：让出座位 —— 下注阶段还能再点「加入牌桌」回来
+    g.seats = g.seats.filter((s) => s.playerId !== playerId);
+    if (p) this.log(`🎡 ${p.name} 离开了牌桌（座位已让出，下注阶段还能再入座）`, 'info');
     if (!g.seats.length) return this.finishGamble();
     this.sendState();
   }
