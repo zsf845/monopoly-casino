@@ -9,7 +9,7 @@ const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
 const HOP_MS = 165;
-const AVATARS = ['🐼', '🦊', '🐯', '🐰', '🐨', '🐵', '🦁', '🐸', '🦢', '🀄️', '🐷', '🛵', '🎱'];
+const AVATARS = ['🐼', '🦊', '🐯', '🐰', '🐨', '🐵', '🦁', '🐸', '🦢', '🀄️', '🐷', '🛵', '🎱', '🍎'];
 // 与服务端 engine.js 保持一致：避开红/绿（红=旅馆、绿=房屋）
 const COLORS = ['#6366f1', '#3b82f6', '#06b6d4', '#f59e0b', '#a855f7', '#d946ef', '#ec4899', '#94a3b8'];
 const TOMATO_COST = 1;       // 与服务端 TOMATO_COST 保持一致：丢一颗番茄的花费（钱进银行）
@@ -117,7 +117,46 @@ const sfx = {
     beep(150, 0.09, 'sine', 0.09 * vol);
   },
   /** 🌹 送花命中：一串清脆的上行「叮咚」（纯合成）；vol 用于连送时压低 */
-  petal: (vol = 1) => { [1046.5, 1318.5, 1568].forEach((f, i) => setTimeout(() => beep(f, 0.14, 'sine', 0.04 * vol), i * 85)); }
+  petal: (vol = 1) => { [1046.5, 1318.5, 1568].forEach((f, i) => setTimeout(() => beep(f, 0.14, 'sine', 0.04 * vol), i * 85)); },
+  /**
+   * 🎆 烟花爆裂：一声「咻——啪」。
+   * 前半是上行的滑音（升空），后半是白噪声的短促爆裂（炸开）——
+   * 全程纯 WebAudio 合成，不带任何音频文件。`vol` 用来把连发的音量压下来。
+   */
+  firework: (vol = 1) => {
+    if (!soundOn) return;
+    try {
+      actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+      const t0 = actx.currentTime;
+      // 升空滑音
+      const o = actx.createOscillator();
+      const g = actx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(280, t0);
+      o.frequency.exponentialRampToValueAtTime(1250, t0 + 0.3);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(0.032 * vol, t0 + 0.05);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.34);
+      o.connect(g).connect(actx.destination);
+      o.start(t0); o.stop(t0 + 0.36);
+      // 爆裂（白噪声 + 带通）
+      const dur = 0.34;
+      const buf = actx.createBuffer(1, Math.floor(actx.sampleRate * dur), actx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 2.6);
+      const src = actx.createBufferSource();
+      src.buffer = buf;
+      const bp = actx.createBiquadFilter();
+      bp.type = 'bandpass'; bp.frequency.value = 1500; bp.Q.value = 0.7;
+      const g2 = actx.createGain();
+      g2.gain.setValueAtTime(0.0001, t0 + 0.3);
+      g2.gain.exponentialRampToValueAtTime(0.06 * vol, t0 + 0.34);
+      g2.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.64);
+      src.connect(bp).connect(g2).connect(actx.destination);
+      src.start(t0 + 0.3); src.stop(t0 + 0.66);
+      beep(120, 0.12, 'sine', 0.03 * vol);
+    } catch (e) { /* ignore */ }
+  }
 };
 
 /* =========================================================
@@ -783,6 +822,7 @@ function playerInfoHtml(id) {
   const props = S.board.map((c, i) => ({ c, i })).filter((x) => x.c.owner === p.id);
   const canManage = canManageAssets(p);
   const tickets = p.parkTickets || 0;
+  const tkList = ticketListingOf(p.id);      // 🎫 这个人挂着的车票（冻结的那张不在 tickets 里）
   const ticketReason = p.id === myId && tickets > 0 ? parkTicketBlockReason(p) : null;    // null = 现在能点
   const groups = {};
   props.forEach(({ c, i }) => {
@@ -871,10 +911,15 @@ function playerInfoHtml(id) {
     ${canManage && props.length ? '<p class="mc-sub pi-tip">👆 点任意一块地，就能<b>抵押换钱</b>、<b>赎回</b>、<b>拆房</b>或<b>挂牌出售</b></p>' : ''}
     ${!canManage && props.some((x) => listingOf(x.i)) ? '<p class="mc-sub pi-tip">🏷 带此标记的地正在挂牌出售，点开可以直接买下</p>' : ''}
     ${props.length ? `<div class="pi-groups">${rows}</div>` : '<p class="mc-sub">还没有任何地产</p>'}
-    ${p.id === myId && tickets > 0 ? `<p class="mc-sub pi-tip">🎫 你有 <b>${tickets}</b> 张游乐场车票（上限 ${S.parkTicketMax || 3}）${ticketReason ? ` —— 现在还不能用：${esc(ticketReason)}` : ' —— 现在就能用'}</p>` : ''}
+    ${p.id === myId && tickets > 0 ? `<p class="mc-sub pi-tip">🎫 你有 <b>${tickets}</b> 张游乐场车票（上限 ${S.parkTicketMax || 3}）${tkList ? '，另有 <b>1 张</b>已挂牌出售' : ''}${ticketReason ? ` —— 现在还不能用：${esc(ticketReason)}` : ' —— 现在就能用'}</p>` : ''}
+    ${tkList ? `<p class="mc-sub pi-tip">🏷 ${p.id === myId ? '你' : esc(p.name)} 正以 <b>${fmt(tkList.price)}</b> 出售一张游乐场车票，等买家上门；随时可撤下</p>` : ''}
     <div class="mc-actions" style="margin-top:16px">
       ${p.id === myId && tickets > 0
         ? `<button class="btn btn-blue" onclick="useParkTicket()"${ticketReason ? ' disabled' : ''} title="${esc(ticketReason || `立刻开一桌 21 点（用后还剩 ${tickets - 1} 张）`)}">🎫 使用车票 ×${tickets}</button>`
+        : ''}
+      ${p.id === myId && tkList ? '<button class="btn btn-ghost" onclick="mgTicketCancel()">🏷 撤下车票挂牌</button>' : ''}
+      ${p.id === myId && !tkList && tickets > 0
+        ? `<button class="btn btn-good"${canManage ? '' : ' disabled'} onclick="openTicketListingForm()" title="${canManage ? '把一张车票挂牌出售（挂出后这张会冻结）' : '只能在自己回合挂牌出售车票'}">🏷 挂牌出售车票</button>`
         : ''}
       ${p.id === myId && !p.bankrupt ? '<button class="btn btn-blue" onclick="openBank()">🏦 银行</button>' : ''}
       <button class="btn btn-primary" onclick="closeModal()">知道了</button>
@@ -1820,7 +1865,7 @@ function openModal(html, opts = {}) {
   bankOpen = false;                       // 有别的弹窗顶上来 → 银行面板算关掉了
   return card;
 }
-function closeModal() { $('#modal').classList.add('hidden'); liveModal = null; bankOpen = false; stopGiftTicker(); }
+function closeModal() { $('#modal').classList.add('hidden'); liveModal = null; bankOpen = false; stopGiftTicker(); stopFireworks(); }
 
 /** 打开一个会跟着 state 自动重绘的弹窗 */
 function openModalLive(render, opts = {}) {
@@ -2205,6 +2250,21 @@ function listingOf(idx) {
   return S && S.listings ? S.listings.find((l) => l.tile === idx) : null;
 }
 
+/** 🎫 某个卖家的车票挂牌（没有则 null）—— 每个卖家同时最多一条 */
+function ticketListingOf(sellerId) {
+  return S && S.ticketListings ? S.ticketListings.find((l) => l.sellerId === sellerId) : null;
+}
+
+/** 🎫 车票标价相对「折算价（满仓价 ¥100）」的位置：与地块标签同一套配色 */
+function ticketVsBase(price, base) {
+  const d = price - base;
+  return {
+    d,
+    cls: d > 0 ? 'up' : d < 0 ? 'down' : 'same',
+    text: d > 0 ? `高于折算价 ¥${d}` : d < 0 ? `低于折算价 ¥${-d}` : '等于折算价',
+  };
+}
+
 /** 标价相对原价的位置，用来决定标签颜色和「人机会不会接」的提示 */
 function priceVsBase(price, base) {
   const d = price - base;
@@ -2235,13 +2295,15 @@ function toggleAuto() {
   socket.emit('auto', !me.auto);
 }
 
-/** 顶栏市场角标：有人在卖就亮一个点 */
+/** 顶栏市场角标：有人在卖就亮一个点（地皮 + 车票一起算） */
 function renderMarketDot() {
-  const n = S && S.listings ? S.listings.length : 0;
+  const nLand = S && S.listings ? S.listings.length : 0;
+  const nTk = S && S.ticketListings ? S.ticketListings.length : 0;
+  const n = nLand + nTk;
   const dot = $('#marketDot');
   if (dot) dot.classList.toggle('hidden', n === 0);
   const btn = $('#btnMarket');
-  if (btn) btn.title = n ? `交易市场 · ${n} 块在售` : '交易市场';
+  if (btn) btn.title = n ? `交易市场 · ${n} 项在售` : '交易市场';
 }
 
 function openMarket() {
@@ -2279,15 +2341,46 @@ function marketHtml() {
     </div>`;
   }).join('');
 
+  // 🎫 车票挂牌区（与地产分开成列，因为车票是「按张卖」的库存道具）
+  const maxTk = S.parkTicketMax || 3;
+  const tbase = S.parkTicketCash || 100;
+  const tlist = (S.ticketListings || []).slice().sort((a, b) => a.price - b.price);
+  const trows = tlist.map((l) => {
+    const seller = S.players.find((p) => p.id === l.sellerId);
+    if (!seller) return '';
+    const mine = l.sellerId === myId;
+    const rich = !!me && me.money >= l.price;
+    const full = !!me && (me.parkTickets || 0) >= maxTk;
+    const vs = ticketVsBase(l.price, l.base || tbase);
+    return `<div class="mk-row">
+      <div class="mk-band" style="background:#f5c451"></div>
+      <div class="mk-main">
+        <div class="mk-name">🎫 游乐场车票</div>
+        <div class="mk-sub">卖家 ${seller.emoji} ${esc(seller.name)}${mine ? '（你）' : ''} · 折算价 ${fmt(l.base || tbase)}</div>
+      </div>
+      <div class="mk-price"><b>${fmt(l.price)}</b><span class="mk-tag ${vs.cls}">${vs.text}</span></div>
+      <div class="mk-act">${
+        mine
+          ? '<button class="btn btn-ghost" onclick="mgTicketCancel()">撤下</button>'
+          : full
+            ? `<button class="btn btn-good" disabled title="你的车票已满 ${maxTk} 张，先别买了">车票已满</button>`
+            : `<button class="btn btn-good"${rich ? '' : ' disabled'} onclick="mgTicketBuy('${l.sellerId}')">买下</button>`
+      }</div>
+    </div>`;
+  }).join('');
+
   return `
     <h3 class="mc-title">🏷 交易市场</h3>
-    <p class="mc-sub">所有人正在出售的地产 · 点「买下」立刻成交</p>
+    <p class="mc-sub">所有人正在出售的资产 · 点「买下」立刻成交</p>
     ${list.length ? `<div class="mk-list">${rows}</div>` : '<p class="mc-sub mk-empty">现在还没有任何人在出售地产</p>'}
+    <div class="mk-sec">🎫 车票</div>
+    ${tlist.length ? `<div class="mk-list">${trows}</div>` : '<p class="mc-sub mk-empty">现在还没有人在出售车票</p>'}
     <p class="am-note" style="margin-top:12px">
       · 卖家自己定价，谁先点「买下」谁得，<b>不用等自己回合</b>。<br>
-      · <b>人机只按不高于原价收购</b>；只有无建筑、无抵押的地能挂牌。
+      · 地产：<b>人机只按不高于原价收购</b>；只有无建筑、无抵押的地能挂牌。<br>
+      · 车票：<b>人机不收购</b>，只在真人之间转手；自己车票满 ${maxTk} 张时买不了。
     </p>
-    <p class="mc-sub">想卖地：点开<b>自己</b>的地 →「🏷 挂牌出售」。</p>
+    <p class="mc-sub">想卖：点开<b>自己</b>的地 →「🏷 挂牌出售」；或在<b>自己</b>的信息面板里挂牌车票。</p>
     <div class="mc-actions" style="margin-top:16px">
       <button class="btn btn-primary" onclick="closeModal()">关闭</button>
     </div>
@@ -2377,6 +2470,98 @@ function lpConfirm(idx) {
 function mgListBuy(idx) { socket.emit('listing:buy', idx); }
 function mgListCancel(idx) { socket.emit('listing:cancel', idx); }
 
+/* ---- 🎫 车票挂牌：定价 → 挂单 / 撤下 / 买下 -------------------------------
+   车票是库存道具，不是地块：挂出即从手里冻结 1 张，撤单或挂单失效原样归还；
+   每个卖家同时最多一条（改价 = 覆盖）；标价无上限（用户 2026-10-15 拍板）。
+   定价框刻意用**普通弹窗**（不跟随刷新）—— 跟随刷新会把输入框冲掉。
+   ------------------------------------------------------------------------ */
+
+/** 打开车票定价框 */
+function openTicketListingForm() {
+  if (!S) return;
+  const me = S.players.find((p) => p.id === myId);
+  if (!me) return;
+  const tickets = me.parkTickets || 0;
+  const listing = ticketListingOf(myId);
+  if (!canManageAssets(me)) return toast('只能在自己回合挂牌出售车票', 'bad');
+  if (!listing && tickets <= 0) return toast('你没有可出售的游乐场车票', 'bad');
+  const base = S.parkTicketCash || 100;
+  const start = listing ? listing.price : base;
+  openModal(`
+    <h3 class="mc-title">🎫 ${listing ? '修改标价' : '挂牌出售车票'}</h3>
+    <p class="mc-sub">游乐场车票 · 折算价 ${fmt(base)} · 你手里还有 ${tickets} 张可用</p>
+    <div class="lp-box">
+      <label class="lp-label">你打算卖多少钱？</label>
+      <div class="lp-input-row">
+        <span class="lp-yen">¥</span>
+        <input id="tkPrice" type="number" inputmode="numeric" min="1" value="${start}" data-base="${base}" />
+      </div>
+      <div class="lp-quick">
+        <button type="button" class="mini-btn" onclick="tkSet(${base})">折算价 ${fmt(base)}</button>
+        <button type="button" class="mini-btn" onclick="tkSet(${Math.round(base * 1.5)})">加价 50%</button>
+        <button type="button" class="mini-btn" onclick="tkSet(${base * 2})">翻倍</button>
+        <button type="button" class="mini-btn" onclick="tkSet(${Math.max(1, Math.round(base * 0.5))})">半价</button>
+      </div>
+      <p class="am-note lp-note" id="tkNote"></p>
+    </div>
+    <div class="mc-actions" style="margin-top:16px">
+      <button class="btn btn-primary" onclick="tkConfirm()">${listing ? '更新标价' : '确认挂牌'}</button>
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+    </div>
+  `);
+  tkNote();
+  const input = $('#tkPrice');
+  if (input) {
+    input.oninput = () => tkNote();
+    input.focus();
+    input.select && input.select();
+  }
+}
+window.openTicketListingForm = openTicketListingForm;
+
+/** 输入过程中的实时提示（车票标价无上限，只提示相对折算价的高低） */
+function tkNote() {
+  const input = $('#tkPrice');
+  const note = $('#tkNote');
+  if (!input || !note) return;
+  const base = Number(input.dataset.base) || 100;
+  const v = Math.round(Number(input.value));
+  if (!Number.isFinite(v) || v <= 0) {
+    note.textContent = '标价要大于 0';
+    note.className = 'am-note lp-note bad';
+    return;
+  }
+  const d = v - base;
+  note.textContent = d > 0
+    ? `比折算价高 ¥${d} —— 标价无上限，只要有人愿意接就能成交`
+    : d === 0 ? '正好等于折算价，最容易出手'
+      : `比折算价便宜 ¥${-d}`;
+  note.className = 'am-note lp-note ' + (d > 0 ? 'warn' : 'good');
+}
+
+function tkSet(v) {
+  const input = $('#tkPrice');
+  if (!input) return;
+  input.value = v;
+  tkNote();
+}
+window.tkSet = tkSet;
+
+function tkConfirm() {
+  const input = $('#tkPrice');
+  if (!input) return;
+  const v = Math.round(Number(input.value));
+  if (!Number.isFinite(v) || v <= 0) return toast('标价要大于 0', 'bad');
+  socket.emit('ticket:list', v);
+  closeModal();
+}
+window.tkConfirm = tkConfirm;
+
+function mgTicketBuy(sellerId) { socket.emit('ticket:buy', sellerId); }
+function mgTicketCancel() { socket.emit('ticket:cancel'); }
+window.mgTicketBuy = mgTicketBuy;
+window.mgTicketCancel = mgTicketCancel;
+
 /** 筹钱面板里的「挂牌卖地」：只有一块可挂就直接开定价框，多块先让你挑一块 */
 function openDebtListing() {
   if (!S) return;
@@ -2460,10 +2645,19 @@ function paintNoticeBuy(n) {
   const me = S && S.players.find((p) => p.id === myId);
   const have = me ? me.money : 0;
   const price = n.info.price;
+  const isTicket = n.info.kind === 'ticket';
+  const maxTk = (S && S.parkTicketMax) || 3;
+  // 🎫 车票：自己满仓时先卡住 —— 买了也放不下，会被折算掉
+  if (isTicket && me && (me.parkTickets || 0) >= maxTk) {
+    b.disabled = true;
+    b.textContent = `车票已满 ${maxTk} 张`;
+    b.title = `你的车票已满 ${maxTk} 张，先别买了`;
+    return;
+  }
   if (have >= price) {
     b.disabled = false;
     b.textContent = `买下 ${fmt(price)}`;
-    b.title = '立刻按标价买下这块地';
+    b.title = isTicket ? '立刻按标价买下这张车票' : '立刻按标价买下这块地';
   } else {
     b.disabled = true;
     b.textContent = `还差 ${fmt(price - have)}`;
@@ -2476,19 +2670,29 @@ function refreshNotices() { notices.forEach(paintNoticeBuy); }
 function showListingNotice(info) {
   if (!info || !S || info.sellerId === myId) return;      // 自己挂的不用提醒自己
   if (S.phase !== 'playing' || !$('#game') || $('#game').classList.contains('hidden')) return;
-  const t = BOARD[info.tile];
-  if (!t) return;
 
-  const key = 'L' + info.tile;
+  const isTicket = info.kind === 'ticket';
+  let key, name, color, vs;
+  if (isTicket) {
+    key = 'T' + info.sellerId;                            // 每个卖家一条车票挂牌 → 用卖家 id 做 key
+    name = '游乐场车票 🎫';
+    color = '#f5c451';
+    vs = ticketVsBase(info.price, info.base || S.parkTicketCash || 100);
+  } else {
+    const t = BOARD[info.tile];
+    if (!t) return;
+    key = 'L' + info.tile;
+    name = t.name;
+    color = t.color || (t.group ? GROUPS[t.group].color : '#64748b');
+    vs = priceVsBase(info.price, info.base);
+  }
+
   closeNotice(key);                                        // 改价：换新卡，重新计时
-  const vs = priceVsBase(info.price, info.base);
-  const color = t.color || (t.group ? GROUPS[t.group].color : '#64748b');
-
   const card = el('div', 'ln-card');
   card.innerHTML = `
     <span class="ln-band" style="background:${color}"></span>
-    <div class="ln-top"><span class="ln-tag">🏷 有人挂牌出售</span>${info.again ? '<span class="ln-again">改了价</span>' : ''}</div>
-    <div class="ln-name">${esc(t.name)}</div>
+    <div class="ln-top"><span class="ln-tag">${isTicket ? '🎫' : '🏷'} 有人挂牌出售</span>${info.again ? '<span class="ln-again">改了价</span>' : ''}</div>
+    <div class="ln-name">${esc(name)}</div>
     <div class="ln-sub">${info.sellerEmoji || '👤'} ${esc(info.sellerName)} · 标价 <b>${fmt(info.price)}</b></div>
     <div class="ln-vs mk-tag ${vs.cls}">${vs.text}</div>
     <div class="ln-acts">
@@ -2500,7 +2704,11 @@ function showListingNotice(info) {
 
   const n = { key, kind: 'listing', info, el: card, timer: setTimeout(() => closeNotice(key), NOTICE_MS) };
   card.querySelector('.ln-go').onclick = () => { closeNotice(key); openMarket(); };
-  card.querySelector('.ln-buy').onclick = () => { socket.emit('listing:buy', info.tile); closeNotice(key); };
+  card.querySelector('.ln-buy').onclick = () => {
+    if (isTicket) socket.emit('ticket:buy', info.sellerId);
+    else socket.emit('listing:buy', info.tile);
+    closeNotice(key);
+  };
   card.querySelector('.ln-x').onclick = () => closeNotice(key);
 
   paintNoticeBuy(n);
@@ -3369,7 +3577,7 @@ function showRules() {
         <ol class="rule-list">
           <li><b>机会 / 命运</b>抽卡；<b>所得税 / 奢侈税</b>进奖池。</li>
           <li><b>游乐场 🎡</b>：停在左上角开一张 <b>21 点</b>桌，<b>庄家陪打</b>（注额同全场、钱由银行出）—— <b>全场（含庄家）比点数，最大者通吃整池、同点平分</b>。注额<b>全桌统一</b>，点「跟注」跟上（上限 = 现金），<b>其他人也能入座</b>。一桌最多 <b>3 把</b>，发牌后进不去。钱账：<b>庄家赢 → 玩家注金进奖池</b>；<b>玩家赢 → 分走整池，奖池不动</b>。<b>踩中这一桌赢够 2 把 → 当场领走全部奖池</b> —— 只有<b>踩中游乐场的那个人</b>有资格领，<b>通吃 / 黑杰克 / 打平</b>（并列最大）各算一把；他中途退桌这桌就作废，别人赢再多也拿不到。<b>在监狱里的玩家可以入座观战，但不能下注 / 跟注 / 加价</b>。</li>
-          <li>两张<b>去游乐场</b>的牌：<b>机会</b>里抽到「<b>游乐场车票 🎫</b>」—— 轮到自己、掷骰前在<b>个人信息面板</b>使用，走去游乐场开桌（最多存 3 张，多的折 ¥100）；<b>命运</b>里抽到「<b>乘坐发财车，直达游乐场</b>」—— 抽到即开桌。</li>
+          <li>两张<b>去游乐场</b>的牌：<b>机会</b>里抽到「<b>游乐场车票 🎫</b>」—— 轮到自己、掷骰前在<b>个人信息面板</b>使用，走去游乐场开桌（最多存 3 张，多的折 ¥100）；不想用的也能在信息面板<b>挂牌卖给别的玩家</b>（详见「交易市场」）。<b>命运</b>里抽到「<b>乘坐发财车，直达游乐场</b>」—— 抽到即开桌。</li>
           <li>进监狱：缴 <b>¥50</b> 保释、用<b>出狱卡</b>、或掷<b>双数</b>出狱；蹲满 3 回合强制缴保释金。在押期间收不到租。</li>
           <li>付不起账时<b>系统不碰你的地</b> —— 租金、税、卡片乃至<b>贷款到期</b>，都弹<b>筹钱面板</b>，自己抵押 / 拆房 / 挂牌凑够再点「<b>付清</b>」；欠款期间不能掷骰、不能结束回合，倒计时归零才代为变卖，还不清就<b>破产出局</b>（资产归债主）。</li>
           <li>活到最后的人就是<b>地产大亨</b>！</li>
@@ -3382,6 +3590,7 @@ function showRules() {
           <li>点<b>自己</b>的地 →「<b>🏷 挂牌出售</b>」自己定价；顶栏 <b>🏷 市场</b> 看谁在卖。</li>
           <li>一口价<b>先到先得</b>，<b>不用等自己回合</b>；卖家可随时撤单或改价。</li>
           <li><b>人机只按不高于原价收购</b>；只有无建筑、无抵押的地能挂牌。</li>
+          <li>🎫 <b>车票也能卖</b>：在自己<b>信息面板</b>点「🏷 挂牌出售车票」定价（标价无上限），挂出即<b>冻结 1 张</b>，撤单或流拍原样退回；<b>人机不收购车票</b>，只在真人之间转手。</li>
         </ol>
       </section>
 
@@ -3596,8 +3805,160 @@ function showWinner() {
       </div>
     </div>
   `);
+  startFireworks();          // 卡片已经可见 → 尺寸才量得准，烟花从这里开始放
 }
 window.__restart = () => socket.emit('game:restart');
+
+/* =========================================================
+   🎆 胜利烟花（全屏 Canvas）
+   —— 只在「终局结算」时放：盖在赢家卡片之前（弹窗内最上层），
+      火花从卡片之上炸开；canvas 不吃事件（pointer-events:none），按钮照样点得到。
+      一次放 FW_MS 毫秒：开场三发齐射，之后约每 0.42s 一发；
+      带拖尾升空 → 炸成球 → 受重力下坠 → 淡出。
+   ========================================================= */
+const FW_MS = 8000;                                    // 烟花总时长
+const FW_COLORS = ['#ffd166', '#ff6b6b', '#4dd4ff', '#a78bfa', '#34d399', '#ff9ff3', '#fff3d0'];
+let fw = null;                                         // 当前烟花的运行态（null = 没在放）
+
+/** 停掉烟花并回收 canvas（关弹窗 / 重开一局 / 组件卸载都要调，否则会一直空转） */
+function stopFireworks() {
+  if (!fw) return;
+  cancelAnimationFrame(fw.raf);
+  window.removeEventListener('resize', fw.resize);
+  if (fw.cv && fw.cv.parentNode) fw.cv.remove();
+  if (fw.card) fw.card.classList.remove('fx-front');
+  fw = null;
+}
+
+function startFireworks(duration = FW_MS) {
+  stopFireworks();
+  const modal = $('#modal');
+  if (!modal || modal.classList.contains('hidden')) return;
+
+  const cv = document.createElement('canvas');
+  cv.className = 'fw-canvas';
+  modal.appendChild(cv);                                // 插在卡片之后 + 自身 z-index 更高 → 烟花盖在结算卡片前面
+  const card = $('#modalCard');
+  if (card) card.classList.add('fx-front');             // 卡片仍留自己一层：内部滚动 / 吸底按钮依赖它
+
+  const ctx = cv.getContext('2d');
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  let W = 0, H = 0;
+  const resize = () => {
+    W = cv.clientWidth || window.innerWidth;
+    H = cv.clientHeight || window.innerHeight;
+    cv.width = Math.max(1, Math.round(W * dpr));
+    cv.height = Math.max(1, Math.round(H * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  };
+  resize();
+  window.addEventListener('resize', resize);
+
+  const rockets = [];     // 升空中的火箭
+  const sparks = [];      // 炸开后的火花
+  let raf = 0, last = 0, t0 = performance.now(), elapsed = 0, lastBurst = 0, lastSfx = 0;
+
+  const launch = (n) => {
+    for (let i = 0; i < n; i++) {
+      rockets.push({
+        x: W * (0.10 + Math.random() * 0.80),
+        y: H + 10,
+        vx: (Math.random() - 0.5) * 46,
+        vy: -(H * (0.55 + Math.random() * 0.30)),
+        target: H * (0.10 + Math.random() * 0.34),
+        color: FW_COLORS[(Math.random() * FW_COLORS.length) | 0],
+        trail: [],
+      });
+    }
+  };
+
+  const explode = (r) => {
+    const n = 62 + ((Math.random() * 42) | 0);
+    const spread = 100 + Math.random() * 140;
+    const tone2 = Math.random() < 0.45 ? FW_COLORS[(Math.random() * FW_COLORS.length) | 0] : null;
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2 + Math.random() * 0.22;
+      const sp = spread * (0.35 + Math.random() * 0.65);
+      sparks.push({
+        x: r.x, y: r.y,
+        vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+        life: 1, decay: 0.007 + Math.random() * 0.008,
+        color: tone2 && i % 2 ? tone2 : r.color,
+        size: 2 + Math.random() * 2,
+      });
+    }
+    // 音效别跟得太密：距上次至少 220ms 才响一声，连发时自动降音量
+    const now = performance.now();
+    if (now - lastSfx > 220) { sfx.firework(now - lastSfx > 900 ? 1 : 0.6); lastSfx = now; }
+  };
+
+  const step = (now) => {
+    if (!fw) return;
+    const dt = Math.min(48, now - (last || now));
+    last = now;
+    elapsed = now - t0;
+
+    ctx.clearRect(0, 0, W, H);
+    ctx.globalCompositeOperation = 'lighter';
+
+    // 排产：开场三发齐射，之后按节奏陆续来
+    if (elapsed < duration - 1300 && now - lastBurst > 420 + Math.random() * 240) {
+      lastBurst = now;
+      launch(Math.random() < 0.22 ? 2 : 1);
+    }
+    if (elapsed < 620 && !rockets.length && !sparks.length) launch(3);
+
+    // 火箭
+    for (let i = rockets.length - 1; i >= 0; i--) {
+      const r = rockets[i];
+      r.x += (r.vx * dt) / 1000;
+      r.y += (r.vy * dt) / 1000;
+      r.vy += (260 * dt) / 1000;
+      r.trail.push({ x: r.x, y: r.y });
+      if (r.trail.length > 6) r.trail.shift();
+      ctx.fillStyle = r.color;
+      ctx.globalAlpha = 0.26;
+      for (const t of r.trail) { ctx.beginPath(); ctx.arc(t.x, t.y, 1.3, 0, Math.PI * 2); ctx.fill(); }
+      ctx.globalAlpha = 0.9;
+      ctx.beginPath(); ctx.arc(r.x, r.y, 2.1, 0, Math.PI * 2); ctx.fill();
+      if (r.y <= r.target || r.vy >= 0) { explode(r); rockets.splice(i, 1); }
+    }
+
+    // 火花
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      const s = sparks[i];
+      s.x += (s.vx * dt) / 1000;
+      s.y += (s.vy * dt) / 1000;
+      s.vy += (46 * dt) / 1000;                 // 重力
+      s.vx *= 0.986; s.vy *= 0.986;             // 空气阻力
+      s.life -= s.decay * (dt / 16.67);
+      if (s.life <= 0) { sparks.splice(i, 1); continue; }
+      // 外圈光晕 + 亮核两层：lighter 叠加下火花的「发光感」更足
+      const al = Math.max(0, s.life);
+      ctx.fillStyle = s.color;
+      ctx.globalAlpha = al * 0.22;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.size * (1.8 + s.life), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = al * 0.98;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.size * (0.5 + s.life * 0.7), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+
+    if (elapsed < duration || sparks.length || rockets.length) {
+      fw.raf = requestAnimationFrame(step);
+    } else {
+      stopFireworks();
+    }
+  };
+
+  fw = { cv, card, resize, raf: 0 };
+  fw.raf = requestAnimationFrame((n) => { last = n; step(n); });
+}
 
 /* =========================================================
    特效事件

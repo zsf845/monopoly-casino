@@ -208,7 +208,7 @@ const SNAPSHOT_VERSION = 1;   // 状态结构版本：对不上就整份丢弃�
 // 真人一般 2~3 秒内就连齐了（连齐还会提前结束窗口，见 maybeEndRestoreGrace）。
 const RESTORE_GRACE_MS = Number(process.env.MP_RESTORE_GRACE_MS || 15000);
 
-const AVATARS = ['🐼', '🦊', '🐯', '🐰', '🐨', '🐵', '🦁', '🐸', '🦢', '🀄️', '🐷', '🛵', '🎱'];
+const AVATARS = ['🐼', '🦊', '🐯', '🐰', '🐨', '🐵', '🦁', '🐸', '🦢', '🀄️', '🐷', '🛵', '🎱', '🍎'];
 // 玩家色盘：刻意避开红/绿色系 —— 绿色专供普通房屋(#4ade80)、红色专供旅馆(#f87171)，
 // 否则地皮上的业主色环会和建筑标识撞色。（旧的 #f43f5e 红 / #22c55e 绿 / #84cc16 黄绿已移除）
 const COLORS = ['#6366f1', '#3b82f6', '#06b6d4', '#f59e0b', '#a855f7', '#d946ef', '#ec4899', '#94a3b8'];
@@ -257,6 +257,8 @@ class Room {
     this.restoreGraceUntil = null; // 重启后的「重连窗口」截止时刻：这之前不代打（见 maybeEndRestoreGrace）
     this.autoTurnOnly = null;   // 回合超时兜底：只把「这一个回合」交给 AI 走完的玩家 id
     this.listings = [];         // 挂牌出售：{ tile, sellerId, price, at }，一块地最多一条
+    // 🎫 车票挂牌：{ sellerId, price, at }，**每个卖家最多一条**（挂出即从库存扣 1 张冻结在货架上）
+    this.ticketListings = [];
     this.difficulty = DEFAULT_DIFFICULTY;   // 人机难度：'casual' | 'standard'，房主在大厅切换
     this.settlingLoan = false;  // 贷款到期强制结清进行中：挡住重复的 endTurn
     this.mode = DEFAULT_MODE;   // 对局模式：'classic' 免费停车 | 'casino' 游乐场 21 点
@@ -376,7 +378,9 @@ class Room {
       turnExtendMs: TURN_EXTEND_MS,
       gambleExtendMs: GAMBLE_EXTEND_MS,     // 牌桌「延时」按钮一次加多少（前端文案用）
       parkTicketMax: PARK_TICKET_MAX,       // 🎫 车票持有上限（前端文案用）
+      parkTicketCash: PARK_TICKET_CASH,     // 🎫 车票满仓折算价（前端定价参考用）
       listings: this.listings,
+      ticketListings: this.ticketListings,  // 🎫 车票挂牌：{ sellerId, price, at }
       board: this.board,
       logs: this.logs.slice(-60),
       chats: this.chats.slice(-60),
@@ -665,6 +669,7 @@ class Room {
     p.left = true;
     p.connected = false;
     this.clearListingsOf(targetId);
+    this.clearTicketListingsOf(targetId);     // 🎫 车票挂牌一并下架
     if (this.phase === 'lobby') this.players = this.players.filter((x) => x.id !== targetId);
     this.log(`${p.name} 被房主请出了房间`, 'leave');
     // 被踢的人自己也别再留在这个房间：真人会自动退回首页，
@@ -693,6 +698,8 @@ class Room {
     this.turnIndex = 0;
     this.round = 1;
     this.board = BOARD.map(() => ({ owner: null, houses: 0, mortgaged: false }));
+    this.listings = [];
+    this.ticketListings = [];     // 🎫 车票挂牌不带进新一局
     this.players.forEach((p) => {
       p.money = START_MONEY;
       p.pos = 0;
@@ -718,6 +725,7 @@ class Room {
     this.pot = 0;
     this.logs = [];
     this.listings = [];
+    this.ticketListings = [];     // 🎫 车票挂牌一并清空
     this.board = BOARD.map(() => ({ owner: null, houses: 0, mortgaged: false }));
     this.players = this.players.filter((p) => !p.left);
     this.players.forEach((p) => {
@@ -781,6 +789,7 @@ class Room {
       turnExtends: this.turnExtends,
       autoTurnOnly: this.autoTurnOnly,
       listings: this.listings,
+      ticketListings: this.ticketListings,
       difficulty: this.difficulty,
       settlingLoan: this.settlingLoan,
       mode: this.mode,
@@ -823,6 +832,7 @@ class Room {
     r.turnExtends = snap.turnExtends || 0;
     r.autoTurnOnly = snap.autoTurnOnly || null;
     r.listings = snap.listings || [];
+    r.ticketListings = snap.ticketListings || [];
     r.difficulty = snap.difficulty || DEFAULT_DIFFICULTY;
     r.settlingLoan = !!snap.settlingLoan;
     r.mode = snap.mode || DEFAULT_MODE;
@@ -1395,6 +1405,7 @@ class Room {
     if (alive.length <= 1 && this.players.length >= 2) {
       this.phase = 'ended';
       this.listings = [];
+      this.ticketListings = [];     // 🎫 终局：车票挂牌一并下架
       this.clearTimers();
       const winner = alive[0];
       this.log(winner ? `🏆 ${winner.emoji} ${winner.name} 成为最后的地产大亨！` : '游戏结束', 'good');
@@ -2682,7 +2693,7 @@ class Room {
     this.pending = null;
     if (!this.dice[0]) this.dice = [1, 1];   // 让「本回合已掷过骰」成立，之后能正常结束回合
     p.pos = target;
-    this.fx({ type: 'move', playerId: p.id, to: target });
+    this.fx({ type: 'move', playerId: p.id, path: [target], teleport: true });
     this.log(`🎛 ${who.name} 把 ${p.name} 传送到 ${target} · ${BOARD[target].name}`, 'action');
     this.sendState();
     await this.resolveLanding(p, this.dice);
@@ -3096,6 +3107,7 @@ class Room {
     const goal = Math.max(0, target);
     this.log(`⚠️ ${p.name} 现金不足，开始自动变卖资产……`, 'warn');
     this.clearListingsOf(p.id);          // 变卖期间先把自己的挂牌收掉，避免中途被人买走
+    this.clearTicketListingsOf(p.id, true);   // 🎫 车票挂牌也收掉，冻结的那张还给本人
     await sleep(500);
 
     const { count, raised } = await this.raiseCash(p, goal);
@@ -3128,6 +3140,7 @@ class Room {
     p.loan = null;                       // 贷款 / 高利贷随破产清算，不留负资产
     p.shark = null;
     this.clearListingsOf(p.id);          // 名下的挂牌跟着作废
+    this.clearTicketListingsOf(p.id);    // 🎫 车票挂牌一并作废（票已随破产清零，不归还）
 
     // 全房间播报：谁出局了、剩下的资产归了谁 —— 这件事以前只有一句没名没姓的 toast
     if (opts.reason !== 'leave') {
@@ -3634,6 +3647,7 @@ class Room {
     if (p.money < amount) {
       this.log(`⚠️ ${p.name} 现金不足，系统代为变卖资产还贷……`, 'warn');
       this.clearListingsOf(p.id);
+      this.clearTicketListingsOf(p.id, true);     // 🎫 车票挂牌收掉，票还给本人
       await this.raiseCash(p, amount);
     }
     if (p.money >= amount) {
@@ -3859,6 +3873,116 @@ class Room {
       const pick = buyers[Math.floor(Math.random() * buyers.length)];
       this.buyListing(pick.id, idx);
     }, wait);
+  }
+
+  /* ---------------- 🎫 车票挂牌交易 ----------------
+     与地皮挂牌同一套口径，但车票是**库存道具**：
+       · 挂出即从 `parkTickets` 扣 1 张「冻结在货架上」，撤单 / 挂单失效原样归还；
+       · 每个卖家同时最多一条（改价 = 覆盖，不重复扣）；
+       · 标价**无上限**（2026-10-15 用户拍板），只要求是大于 0 的整数；
+       · 成交不限回合，先到先得；买家若已满 3 张则买不了（避免爆仓被折算）。
+     ---------------------------------------------------------- */
+
+  /** 某个卖家的车票挂牌（没有则 null） */
+  getTicketListing(sellerId) {
+    return this.ticketListings.find((l) => l.sellerId === sellerId) || null;
+  }
+
+  /** 撤下某人的车票挂牌；refund=true 时把冻结的那张还给库存（破产 / 退场不需要） */
+  clearTicketListing(sellerId, refund = false) {
+    const before = this.ticketListings.length;
+    this.ticketListings = this.ticketListings.filter((l) => l.sellerId !== sellerId);
+    const removed = this.ticketListings.length !== before;
+    if (removed && refund) {
+      const p = this.getPlayer(sellerId);
+      if (p && !p.bankrupt && !p.left) {
+        p.parkTickets = Math.min(PARK_TICKET_MAX, (p.parkTickets || 0) + 1);
+      }
+    }
+    return removed;
+  }
+
+  /** 玩家破产 / 被踢 / 退场时，他挂的车票也要跟着下架 */
+  clearTicketListingsOf(playerId, refund = false) {
+    return this.clearTicketListing(playerId, refund);
+  }
+
+  /**
+   * 🎫 挂牌出售车票：只有「轮到自己回合 + 手里有票」才能挂 —— 与地皮挂牌同一套资产管理口径
+   * （`canManageAssets` 的例外：坐在 21 点牌桌上凑赌本时也放行）。
+   */
+  ticketList(sellerId, price) {
+    this.releaseAuto(sellerId);
+    const p = this.getPlayer(sellerId);
+    if (!p || this.phase !== 'playing') return;
+    if (!this.canManageAssets(p)) return this.io.to(this.id).emit('toast', '只能在自己回合挂牌出售车票');
+    const val = Math.round(Number(price));
+    if (!Number.isFinite(val) || val <= 0) return this.io.to(this.id).emit('toast', '标价要大于 0');
+
+    const prev = this.getTicketListing(sellerId);
+    if (!prev) {
+      if (!(p.parkTickets > 0)) return this.io.to(this.id).emit('toast', '你没有可出售的游乐场车票');
+      p.parkTickets--;                                    // 冻结一张（改价不重复扣）
+    }
+    this.ticketListings = this.ticketListings.filter((l) => l.sellerId !== sellerId);
+    this.ticketListings.push({ sellerId, price: val, at: Date.now() });
+
+    this.log(`🏷 ${p.name} ${prev ? '改价' : '挂牌'}出售「游乐场车票 🎫」：¥${val}`, 'action');
+    this.io.to(this.id).emit('listing:new', {
+      kind: 'ticket',
+      sellerId,
+      sellerName: p.name,
+      sellerEmoji: p.emoji,
+      price: val,
+      base: PARK_TICKET_CASH,
+      again: !!prev,
+    });
+    this.sendState();
+  }
+
+  /** 撤下车票挂牌：卖家随时可撤（不用等自己回合），冻结的那张原样归还 */
+  ticketCancel(sellerId) {
+    this.releaseAuto(sellerId);
+    if (!this.getTicketListing(sellerId)) return;
+    const p = this.getPlayer(sellerId);
+    this.clearTicketListing(sellerId, true);
+    this.log(`↩️ ${p ? p.name : '卖家'} 撤下了「游乐场车票 🎫」的挂牌`, 'info');
+    this.sendState();
+  }
+
+  /** 一口价买下车票：先到先得。买家不必轮到自己回合，但现金要够、且自己没满 3 张。 */
+  ticketBuy(buyerId, sellerId) {
+    this.releaseAuto(buyerId);
+    const buyer = this.getPlayer(buyerId);
+    const l = this.getTicketListing(sellerId);
+    if (!buyer || !l || this.phase !== 'playing' || buyer.bankrupt || buyer.left) return;
+    if (buyerId === sellerId) return this.io.to(this.id).emit('toast', '这是你自己挂的单');
+
+    const seller = this.getPlayer(sellerId);
+    if (!seller || seller.bankrupt || seller.left) {
+      this.clearTicketListing(sellerId, true);            // 卖家已离场 → 挂单失效，票还给他也没用了
+      this.log('⚠️ 「游乐场车票」的挂牌已失效（卖家已离场）', 'warn');
+      this.sendState();
+      return;
+    }
+    if ((buyer.parkTickets || 0) >= PARK_TICKET_MAX) {
+      return this.io.to(this.id).emit('toast', `你的车票已满 ${PARK_TICKET_MAX} 张，先别买了`);
+    }
+    if (buyer.money < l.price) {
+      return this.io.to(this.id).emit('toast', `现金不足，还差 ¥${l.price - buyer.money}`);
+    }
+
+    const price = l.price;
+    buyer.money -= price;
+    seller.money += price;
+    buyer.parkTickets = (buyer.parkTickets || 0) + 1;
+    this.clearTicketListing(sellerId);                    // 已成交 → 冻结的票归买家，卖家不再归还
+
+    this.fx({ type: 'money', playerId: buyer.id, amount: -price });
+    this.fx({ type: 'money', playerId: seller.id, amount: price });
+    this.log(`🤝 ${buyer.name} 花 ¥${price} 从 ${seller.name} 手上买下一张「游乐场车票 🎫」`, 'good');
+    this.fx({ type: 'toast', text: `🎫 ${buyer.name} 买走了 ${seller.name} 的车票`, kind: 'good' });
+    this.sendState();
   }
 
   /* ---------------- 互动：丢番茄 ---------------- */

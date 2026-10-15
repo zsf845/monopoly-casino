@@ -764,6 +764,11 @@ input { font-family: inherit; }
 .mk-act { flex: 0 0 auto; }
 .mk-act .btn { padding: 8px 14px; font-size: 13px; }
 .mk-empty { text-align: center; padding: 20px 0; }
+/* 车票分区的小标题（把「地产」和「🎫 车票」两段分开） */
+.mk-sec {
+  margin-top: 16px; padding-top: 12px; border-top: 1px dashed var(--line-strong);
+  font-size: 12px; font-weight: 800; color: var(--muted); letter-spacing: .5px;
+}
 
 /* 资产页里的挂牌 / 买入区块 */
 .am-sell {
@@ -1048,11 +1053,21 @@ input { font-family: inherit; }
 }
 
 /* 胜利 */
-.winner-wrap { text-align: center; }
+.winner-wrap { text-align: center; text-shadow: 0 2px 9px rgba(3,6,14,.92), 0 0 3px rgba(3,6,14,.8); }
 .winner-emoji { font-size: 54px; animation: floaty 2.4s ease-in-out infinite; }
 .winner-name { font-size: 24px; font-weight: 900; margin: 6px 0 2px;
   background: linear-gradient(120deg, #fff3d0, var(--gold), #b7791f);
-  -webkit-background-clip: text; background-clip: text; color: transparent; }
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+  /* ⚠️ 必须显式清掉从 .winner-wrap 继承来的 text-shadow：
+     渐变字是 background-clip:text + color:transparent，而 text-shadow 画在裁切渐变**之上**，
+     继承过来会让整个名字糊成黑色。要描边只能用 drop-shadow（作用在渲染结果外圈）。*/
+  text-shadow: none;
+  filter: drop-shadow(0 2px 9px rgba(3,6,14,.92)) drop-shadow(0 0 3px rgba(3,6,14,.8)); }
+
+/* 🎆 胜利烟花：canvas 铺满弹窗、不吃事件，z-index 压过卡片 → 烟花在结算信息「前面」炸开；
+   按钮依然可点（canvas 不接收指针事件）*/
+.fw-canvas { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 3; }
+.modal-card.fx-front { position: relative; z-index: 1; }
 
 /* ---------------------------------------------------------
    响应式
