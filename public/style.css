@@ -1343,8 +1343,9 @@ input { font-family: inherit; }
 .bj-card .bj-s { font-size: 14px; line-height: 1; margin-top: 2px; }
 .bj-card.red { color: #d33a4a; }
 .bj-card.back {
-  background: repeating-linear-gradient(45deg, #2c3a5c, #2c3a5c 4px, #24304e 4px, #24304e 8px);
-  border: 1px solid rgba(255,255,255,.18);
+  background: repeating-linear-gradient(45deg, #43537d, #43537d 4px, #37456a 4px, #37456a 8px);
+  border: 1px solid rgba(255,255,255,.38);
+  box-shadow: 0 2px 5px rgba(0,0,0,.4);
 }
 .bj-profit { text-align: center; font-size: 26px; font-weight: 800; }
 .bj-profit.pos { color: #7ff0c0; }
@@ -1559,3 +1560,70 @@ html.gm-off #btnGM { display: none !important; }
 /* 播报里的高利贷事件（左侧色条 + 边框） */
 .an-shark .ln-band { background: #fb923c; }
 .an-shark { border-color: rgba(251, 146, 60, .4); }
+
+/* =========================================================
+   🎡 游乐场 · 选项目 / 🃏 德州扑克
+   ========================================================= */
+.pk-pick { display: flex; gap: 10px; margin: 8px 0 4px; }
+.pk-pick-card {
+  flex: 1 1 0; display: flex; flex-direction: column; align-items: center; gap: 5px;
+  padding: 16px 10px; border-radius: 14px; cursor: pointer; font: inherit;
+  color: var(--text); background: rgba(255,255,255,.05);
+  border: 1px solid rgba(255,255,255,.14);
+  transition: transform .12s, border-color .12s, background .12s;
+}
+.pk-pick-card:hover { transform: translateY(-2px); border-color: var(--gold); background: rgba(250,204,21,.09); }
+.pk-pick-card:active { transform: scale(.98); }
+.pk-pick-card b { font-size: 15px; font-weight: 800; }
+.pk-pick-ico { font-size: 30px; line-height: 1; }
+.pk-pick-sub { font-size: 11px; line-height: 1.6; color: var(--muted); text-align: center; }
+
+/* 座位：和 21 点那套视觉保持一致（.bj-seat 的同构版本） */
+.pk-seat {
+  padding: 8px 10px; border-radius: 12px;
+  background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.09);
+  transition: border-color .15s, background .15s;
+}
+.pk-seat.mine { background: rgba(245,196,81,.11); border-color: rgba(245,196,81,.42); }
+.pk-seat.acting { border-color: #38bdf8; box-shadow: 0 0 0 1px rgba(56,189,248,.35) inset; }
+.pk-seat.out { opacity: .5; }
+.pk-seat.win { border-color: var(--gold); box-shadow: 0 0 0 1px rgba(250,204,21,.4) inset; }
+.pk-tag {
+  font-size: 10px; font-weight: 800; padding: 1px 5px; margin-left: 4px;
+  border-radius: 99px; vertical-align: middle;
+}
+.pk-tag.btn { background: #f472b6; color: #3b0720; }
+.pk-tag.sb { background: #38bdf8; color: #06263a; }
+.pk-tag.bb { background: #a78bfa; color: #221046; }
+.pk-tag.allin { background: #ef4444; color: #fff; }
+.pk-act { color: #cbd5e1; }
+.pk-hand { color: var(--gold); font-weight: 700; margin-left: 4px; }
+.pk-profit { margin-left: 6px; font-size: 13px; font-weight: 800; }
+.pk-profit.pos { color: #7ff0c0; }
+.pk-profit.neg { color: #f3a8a8; }
+
+/* 公共牌：没发的位置留一个虚线空槽，一眼看出进度（翻牌 3 / 转牌 4 / 河牌 5） */
+.pk-board { margin-top: 8px; }
+.bj-card.empty {
+  background: rgba(255,255,255,.04); border: 1px dashed rgba(255,255,255,.16); box-shadow: none;
+}
+.pk-timertext { font-size: 12px; font-weight: 700; color: var(--muted); min-width: 46px; text-align: right; }
+
+.pk-actions { display: flex; flex-direction: column; gap: 8px; }
+.pk-act-row { display: flex; gap: 8px; }
+.pk-btn {
+  flex: 1 1 0; padding: 11px 6px; border-radius: 12px; cursor: pointer;
+  font: inherit; font-size: 13px; font-weight: 800;
+  color: #e7ecf8; background: rgba(255,255,255,.08);
+  border: 1px solid rgba(255,255,255,.16);
+  transition: transform .1s, background .12s;
+}
+.pk-btn:active:not(:disabled) { transform: scale(.97); }
+.pk-btn:disabled { opacity: .35; cursor: default; }
+.pk-btn.fold { background: rgba(239,68,68,.16); border-color: rgba(239,68,68,.42); color: #fecaca; }
+.pk-btn.check { background: rgba(56,189,248,.14); border-color: rgba(56,189,248,.42); color: #bae6fd; }
+.pk-btn.call { background: rgba(52,211,153,.15); border-color: rgba(52,211,153,.42); color: #a7f3d0; }
+.pk-btn.allin {
+  color: #2a1e04; background: linear-gradient(135deg, #ffd977, #eda930);
+  border-color: rgba(255,255,255,.28);
+}

@@ -915,7 +915,7 @@ function playerInfoHtml(id) {
     ${tkList ? `<p class="mc-sub pi-tip">🏷 ${p.id === myId ? '你' : esc(p.name)} 正以 <b>${fmt(tkList.price)}</b> 出售一张游乐场车票，等买家上门；随时可撤下</p>` : ''}
     <div class="mc-actions" style="margin-top:16px">
       ${p.id === myId && tickets > 0
-        ? `<button class="btn btn-blue" onclick="useParkTicket()"${ticketReason ? ' disabled' : ''} title="${esc(ticketReason || `立刻开一桌 21 点（用后还剩 ${tickets - 1} 张）`)}">🎫 使用车票 ×${tickets}</button>`
+        ? `<button class="btn btn-blue" onclick="useParkTicket()"${ticketReason ? ' disabled' : ''} title="${esc(ticketReason || `立刻去游乐场（21 点 / 德州扑克任选，用后还剩 ${tickets - 1} 张）`)}">🎫 使用车票 ×${tickets}</button>`
         : ''}
       ${p.id === myId && tkList ? '<button class="btn btn-ghost" onclick="mgTicketCancel()">🏷 撤下车票挂牌</button>' : ''}
       ${p.id === myId && !tkList && tickets > 0
@@ -1363,10 +1363,10 @@ function startTurnTicker() {
   tick();
 }
 
-/** 回合里牌桌还开着吗：在座 / 回棋盘筹钱中 / 已离席都算 —— 只要 pending 还是 gamble，这张桌就还没散 */
+/** 回合里牌桌还开着吗：在座 / 回棋盘筹钱中 / 已离席都算 —— 只要 pending 还是牌桌，这张桌就还没散 */
 function onGambleTable() {
   const g = S && S.pending;
-  return !!(g && g.type === 'gamble' && S.phase === 'playing');
+  return !!(g && (g.type === 'gamble' || g.type === 'poker') && S.phase === 'playing');
 }
 
 /**
@@ -1714,9 +1714,11 @@ function renderActionBar() {
   // 🎡 牌桌还开着（在座 / 回棋盘筹钱中 / 已离席）→ 先把这条摆在操作栏里，
   //    免得「结束回合」被顺手点掉、把整张桌子一起带走。
   if (onGambleTable()) {
+    const isPoker = S.pending.type === 'poker';
     const mySeat = ((S.pending && S.pending.seats) || []).find((s) => s.playerId === myId);
+    const icon = isPoker ? '♠' : '🎡';
     msg(
-      `🎡 <b>21 点牌桌还开着</b> —— 点右下角「${mySeat ? '🎡 回牌桌' : '🎡 加入牌桌'}」${mySeat ? '接着玩' : '坐回去'}　` +
+      `${icon} <b>${isPoker ? '德州扑克' : '21 点'}牌桌还开着</b> —— 点右下角「${mySeat ? `${icon} 回牌桌` : `${icon} 加入牌桌`}」${mySeat ? '接着玩' : '坐回去'}　` +
       '<span class="muted">（结束回合 = 收摊，会先问你一次）</span>',
       'ab-gamble'
     );
@@ -1927,6 +1929,7 @@ function refreshLiveModal() {
   if (active && String(active.id || '').indexOf('gm') === 0) return;                     // 🎛 GM 台正在填东西，别打断
   $('#modalCard').innerHTML = liveModal.render();
   if (gambleOpen) startBjTicker();   // 重绘换掉了计时条元素，要重新挂上
+  if (casinoKind === 'poker') startPokerTicker();
 }
 
 /* =========================================================
@@ -2968,12 +2971,24 @@ function seatName(playerId) {
   return p ? p.name : '有人';
 }
 
-/** 一个座位的牌面；牌桌是公开的，所有人的牌都摊在桌面上 */
+/** 一排牌：明牌按牌面画，暗牌统一画牌背（🂠 半暗牌：别人只有首张 + 若干牌背） */
+function bjCast(shown, hiddenN) {
+  let html = (shown || []).map((c) => bjCard(c)).join('');
+  for (let i = 0; i < (hiddenN || 0); i++) html += bjCard(null, true);
+  return html;
+}
+
+/** 一个座位的牌面；🂠 半暗牌：自己的牌全亮，别人的牌只亮首张，点数要等服务端揭开才给 */
 function bjSeatRow(g, s) {
   const p = S.players.find((x) => x.id === s.playerId);
   if (!p) return '';
   const mine = s.playerId === myId;
-  const v = (s.hand && s.hand.length) ? bjValue(s.hand) : 0;
+  const shown = s.hand || [];
+  const hiddenN = s.hiddenCount || 0;
+  const count = s.handCount || (shown.length + hiddenN);
+  // 服务端只对「自己 / 已爆牌 / 已结算」的人下发真点数，其余一律 null —— 不要在前端自己算，
+  // 手里只有首张牌，算出来的是假点数。
+  const v = (typeof s.value === 'number') ? s.value : null;
   const watch = !!p.jail;                  // 🔒 监狱观战座：坐着看，不参战
   let foot;
   if (g.phase === 'bet') {
@@ -2985,13 +3000,14 @@ function bjSeatRow(g, s) {
   }
   else if (watch) foot = '🔒 观战（监狱中，本把未参战）';
   else if (s.sitOut) foot = '本把观战（没下注）';
-  else if (s.bust) foot = `${v} 点 · 爆牌`;
+  else if (s.bust) foot = `${v == null ? '' : `${v} 点 · `}爆牌`;
   else if (s.result) {
     // 打平走中性色（钱数常为 ¥0，染成绿/红都会误导），文案沿用已有的 push:'打平'
     const cls = s.result === 'push' ? 'mid' : (s.profit >= 0 ? 'pos' : 'neg');
     foot = `${bjResultText(s.result)}　<span class="${cls}">${bjSigned(s.profit)}</span>`;
   }
-  else foot = `${v} 点 · ${s.stood ? '已停牌' : '要牌中'}`;
+  else if (v != null) foot = `${v} 点 · ${s.stood ? '已停牌' : '要牌中'}`;
+  else foot = `${count} 张牌 · ${s.stood ? '已停牌' : '要牌中'}`;
   const isWin = s.result === 'win' || s.result === 'blackjack';
   const isPush = s.result === 'push';        // 并列最大：不打皇冠，挂个中性「打平」标
   return `
@@ -3000,7 +3016,7 @@ function bjSeatRow(g, s) {
         <span class="bj-who">${p.emoji} ${esc(p.name)}${mine ? ' <span class="bj-tag">我</span>' : ''}${s.playerId === g.ownerId ? ' <span class="bj-tag host">桌主</span>' : ''}${isWin ? ' <span class="bj-tag crown">最大</span>' : ''}${isPush ? ' <span class="bj-tag push">打平</span>' : ''}${watch ? ' <span class="bj-tag watch">🔒 观战</span>' : ''}</span>
         <span class="bj-stake">${s.stake == null ? '—' : fmt(s.stake)}</span>
       </div>
-      <div class="bj-row">${s.sitOut ? `<span class="bj-none">${watch ? '🔒 监狱观战中' : '👀 本把观战中'}</span>` : ((s.hand || []).map((c) => bjCard(c)).join('') || '<span class="bj-none">未发牌</span>')}</div>
+      <div class="bj-row">${s.sitOut ? `<span class="bj-none">${watch ? '🔒 监狱观战中' : '👀 本把观战中'}</span>` : (bjCast(shown, hiddenN) || '<span class="bj-none">未发牌</span>')}</div>
       <div class="bj-seat-foot">${foot}</div>
     </div>`;
 }
@@ -3008,15 +3024,20 @@ function bjSeatRow(g, s) {
 /**
  * 庄家那一条：他也是普通对手 —— 注额与全桌统一注额相同（**钱由银行出**），
  * 两张起手、16 点以下必补、17 点（含）停牌。第二张牌在要牌阶段盖着。
+ * 🂠 现在连牌面都只由服务端发「第一张」：`g.dealer` 是已公开的牌，`g.dealerCount` 是总张数。
  */
 function bjDealerRow(g) {
   const hand = g.dealer || [];
-  const hidden = !!g.dealerHidden && (g.phase === 'bet' || g.phase === 'play');
-  const v = hidden ? (hand.length ? bjValue(hand.slice(0, 1)) : 0) : bjValue(hand);
+  const count = (typeof g.dealerCount === 'number') ? g.dealerCount : hand.length;
+  const hiddenN = Math.max(0, count - hand.length);
+  const v = (typeof g.dealerValue === 'number') ? g.dealerValue : null;
+  const upValue = hand.length ? bjValue(hand.slice(0, 1)) : 0;
   const stake = g.stake || 0;
   let foot;
   if (g.phase === 'bet') foot = stake ? `注 ${fmt(stake)}（银行出）` : '等桌主定注再陪打';
-  else if (g.phase === 'play') foot = `${v} 点 · 暗牌未翻`;
+  else if (g.phase === 'play') foot = v != null
+    ? `${v} 点 · 暗牌未翻`
+    : `${count} 张牌 · 明牌 ${upValue} 点`;
   else if (g.dealerResult === 'void') foot = `${v} 点 · 全场爆牌，注金退回`;
   else if (g.dealerResult === 'push') foot = `${v} 点 · 与玩家并列最大，分得 ${fmt(g.dealerTake || 0)}`;
   else if (g.dealerResult === 'win') foot = `<span class="pos">${v} 点 · 通吃 ${fmt(g.dealerTake || 0)}</span>`;
@@ -3028,7 +3049,7 @@ function bjDealerRow(g) {
         <span class="bj-who">🏦 庄家 <span class="bj-tag host">银行</span>${win ? ' <span class="bj-tag crown">最大</span>' : ''}</span>
         <span class="bj-stake">${stake ? fmt(stake) : '—'}</span>
       </div>
-      <div class="bj-row">${(hand || []).map((c, i) => bjCard(c, hidden && i > 0)).join('') || '<span class="bj-none">未发牌</span>'}</div>
+      <div class="bj-row">${bjCast(hand, hiddenN) || '<span class="bj-none">未发牌</span>'}</div>
       <div class="bj-seat-foot">${foot}</div>
     </div>`;
 }
@@ -3155,7 +3176,8 @@ function gambleHtml() {
         </div>
         <div class="bj-quick">发牌后就进不去了 —— 想玩趁现在；入座跟注到本桌注额
           （${uni == null ? `下限 ${fmt(minBet)}，等桌主定` : `当前 <b>${fmt(uni)}</b>`}），
-          <b>全场（含庄家）最大者通吃、同点平分</b></div>`;
+          <b>全场（含庄家）最大者通吃、同点平分</b>
+          <br>🂠 半暗牌：自己看自己的整手，对手只亮首张 + 张数，结算才全翻</div>`;
     }
   } else if (g.phase === 'play') {
     if (seat && jailed) {
@@ -3315,7 +3337,17 @@ function bjAway() {
 
 /** 从主界面回到牌桌 */
 function backToTable() {
-  if (!(S && S.pending && S.pending.type === 'gamble')) return;
+  if (!(S && S.pending && S.pending.type === 'gamble')) {
+    // ♠ 德州牌桌：点浮标 = 重新把面板顶回来（不吃 gamble 那套「回棋盘筹钱」逻辑）
+    if (S && S.pending && S.pending.type === 'poker') {
+      pokerDismissed = false;
+      casinoKind = null;
+      closeModal();
+      maybePoker();
+      renderBackTableFab();
+    }
+    return;
+  }
   socket.emit('gamble:away', false);
   gambleAway = false;
   gambleDismissed = false;
@@ -3324,6 +3356,263 @@ function backToTable() {
   maybeGamble();
   renderBackTableFab();
 }
+/* =========================================================
+   🎡 游乐场 · 选项目  /  ♠ 德州扑克（前端）
+   规则、发牌、结算全在服务端；这里只画牌面、摆按钮。
+   ⚠️ 这两个弹窗都是 openModalLive（跟随 state 重绘）——**里面不能放输入框**，
+      加注一律用快捷档位按钮，输入框会被下一次重绘冲掉（项目既有约定）。
+   ========================================================= */
+
+/** 当前弹窗属于哪种游乐场内容：'pick' | 'gamble' | 'poker' | null */
+let casinoKind = null;
+let pokerDismissed = false;
+let pokerTicker = null;
+
+function stopPokerTicker() { if (pokerTicker) { clearInterval(pokerTicker); pokerTicker = null; } }
+
+function startPokerTicker() {
+  stopPokerTicker();
+  const g = S && S.pending;
+  if (!g || g.type !== 'poker' || !g.deadline) return;
+  const total = g.ms || 25000;
+  const tick = () => {
+    const fill = document.getElementById('pkTimerFill');
+    const txt = document.getElementById('pkTimerText');
+    if (!fill || !txt) { stopPokerTicker(); return; }
+    const left = Math.max(0, g.deadline - Date.now());
+    txt.textContent = `${Math.ceil(left / 1000)} 秒`;
+    fill.style.width = Math.max(0, Math.min(100, (left / total) * 100)) + '%';
+    fill.classList.toggle('low', left <= 8000);
+    if (left <= 0) stopPokerTicker();
+  };
+  pokerTicker = setInterval(tick, 250);
+  tick();
+}
+
+function pickCasino(kind) { socket.emit('casino:pick', kind === 'poker' ? 'poker' : 'blackjack'); }
+window.pickCasino = pickCasino;
+
+/** 选项目弹窗：踩中游乐场的人挑 21 点还是德州 */
+function pickHtml() {
+  const g = S && S.pending;
+  if (!g || g.type !== 'pick') return '';
+  const mine = g.ownerId === myId;
+  const pot = S ? S.pot : 0;
+  return `
+    <div class="bj-wrap">
+      <h3 class="bj-title">🎡 游乐场 · 挑个项目</h3>
+      <div class="bj-meta">当前奖池 <b>${fmt(pot)}</b></div>
+      ${mine ? `
+        <div class="pk-pick">
+          <button class="pk-pick-card" onclick="pickCasino('blackjack')">
+            <span class="pk-pick-ico">🎡</span>
+            <b>21 点</b>
+            <span class="pk-pick-sub">庄家陪打 · 全场比点数<br>¥50 起押</span>
+          </button>
+          <button class="pk-pick-card" onclick="pickCasino('poker')">
+            <span class="pk-pick-ico">♠</span>
+            <b>德州扑克</b>
+            <span class="pk-pick-sub">小盲 ¥50 / 大盲 ¥100<br>每桌 3 手，赢 2 手领奖池</span>
+          </button>
+        </div>
+        <div class="bj-quick">没选的话，倒计时结束自动开 21 点</div>`
+      : `<div class="bj-quick">等 <b>${esc(seatName(g.ownerId))}</b> 挑项目……</div>`}
+    </div>`;
+}
+
+function pkAct(a) { socket.emit('poker:' + a); }
+function pkRaise(to) { socket.emit('poker:raise', Math.floor(Number(to) || 0)); }
+function pkNext() { socket.emit('poker:next'); }
+function pkJoin() { pokerDismissed = false; socket.emit('poker:join'); }
+function pkCloseTable() { socket.emit('poker:close'); }
+/**
+ * 离席：和 21 点一样，收起面板并让右下角浮标常驻（那是坐回来的唯一入口）。
+ * 桌主离席 = 整桌散场，由服务端决定。
+ */
+function pkLeave() {
+  pokerDismissed = true;
+  casinoKind = null;
+  stopPokerTicker();
+  closeModal();
+  socket.emit('poker:leave');
+  renderBackTableFab();
+}
+window.pkAct = pkAct; window.pkRaise = pkRaise; window.pkNext = pkNext;
+window.pkJoin = pkJoin; window.pkCloseTable = pkCloseTable; window.pkLeave = pkLeave;
+
+function pokerHtml() {
+  const g = S && S.pending;
+  if (!g || g.type !== 'poker') return '';
+  const me = S.players.find((p) => p.id === myId) || null;
+  const mySeat = (g.seats || []).find((s) => s.playerId === myId) || null;
+  const actor = g.seats[g.actor] || null;
+  const myTurn = !!(mySeat && actor && actor.playerId === myId && g.phase === 'play' && !mySeat.folded && !mySeat.allIn);
+  const toCall = mySeat ? Math.max(0, (g.currentBet || 0) - (mySeat.bet || 0)) : 0;
+  const myStack = mySeat ? (mySeat.isBot ? (mySeat.stack || 0) : (me ? me.money : 0)) : 0;
+  const pot = (g.pot || 0) + (g.seats || []).reduce((n, s) => n + (s.bet || 0), 0);
+  const bb = g.bb || 100;
+  const host = g.ownerId === myId;
+  const hostName = seatName(g.ownerId);
+
+  const board = Array.from({ length: 5 }, (_, i) => {
+    const c = (g.board || [])[i];
+    return c ? bjCard(c) : '<div class="bj-card empty"></div>';
+  }).join('');
+
+  const seats = (g.seats || []).map((s, i) => {
+    const p = s.isBot ? null : S.players.find((x) => x.id === s.playerId);
+    const name = s.isBot ? (s.botName || '🤖 机器人') : (p ? `${p.emoji} ${p.name}` : '玩家');
+    const mine = s.playerId === myId;
+    const acting = g.actor === i && g.phase === 'play';
+    const tags = [];
+    if (i === g.button) tags.push('<span class="pk-tag btn">D</span>');
+    if (i === g.sbIdx) tags.push('<span class="pk-tag sb">SB</span>');
+    if (i === g.bbIdx) tags.push('<span class="pk-tag bb">BB</span>');
+    if (s.allIn) tags.push('<span class="pk-tag allin">全下</span>');
+    const shownCards = (s.hole || []).map((c) => bjCard(c)).join('');
+    const backs = Array.from({ length: s.hiddenCount || 0 }, () => '<div class="bj-card back"></div>').join('');
+    const stack = s.isBot ? (s.stack || 0) : (p ? p.money : 0);
+    const showProfit = g.phase === 'result' && typeof s.profit === 'number';
+    return `
+      <div class="pk-seat${mine ? ' mine' : ''}${acting ? ' acting' : ''}${s.folded ? ' out' : ''}${s.result === 'win' ? ' win' : ''}">
+        <div class="bj-seat-head">
+          <span class="bj-who">${esc(name)}${mine ? ' <span class="bj-tag">我</span>' : ''}${tags.join('')}</span>
+          <span class="bj-stake">${fmt(stack)}</span>
+        </div>
+        <div class="bj-row">${shownCards}${backs}</div>
+        <div class="bj-seat-foot">
+          ${s.folded ? '<span class="bj-none">已弃牌</span>' : ''}
+          ${s.handName ? `<span class="pk-hand">${esc(s.handName)}</span>` : ''}
+          ${s.lastAction && !s.folded ? `<span class="pk-act">${esc(s.lastAction)}</span>` : ''}
+          ${showProfit ? `<b class="pk-profit ${s.profit >= 0 ? 'pos' : 'neg'}">${s.profit >= 0 ? '+' : ''}${fmt(s.profit)}</b>` : ''}
+        </div>
+      </div>`;
+  }).join('');
+
+  let actions = '';
+  if (g.phase === 'result') {
+    if (g.done) {
+      actions = host
+        ? `<button class="btn btn-gold" onclick="pkCloseTable()">散场</button>`
+        : `<div class="bj-quick">本桌 ${g.maxHands} 手已打完 —— 等 <b>${esc(hostName)}</b> 散场</div>`;
+    } else {
+      actions = host
+        ? `<button class="btn btn-blue" onclick="pkNext()">开第 ${g.handNo + 1}/${g.maxHands} 手</button>
+           <button class="btn btn-ghost" onclick="pkCloseTable()">散场</button>`
+        : `<div class="bj-quick">这一手结束了 —— 等 <b>${esc(hostName)}</b> 开下一手</div>`;
+    }
+  } else if (!mySeat) {
+    actions = `<button class="btn btn-blue" onclick="pkJoin()">♠ 入座</button>
+      <div class="bj-quick">有真人上来 AI 就让位 · 这一手打完即可参与</div>`;
+  } else if (mySeat.folded) {
+    actions = `<div class="bj-quick">这一手你已弃牌 —— 等结算后自动进入下一手</div>`;
+  } else if (mySeat.allIn) {
+    actions = `<div class="bj-quick">已经全下 —— 看牌吧</div>`;
+  } else if (!myTurn) {
+    const waitName = actor ? (actor.isBot ? (actor.botName || '🤖 机器人') : seatName(actor.playerId)) : '';
+    actions = `<div class="bj-quick">等 <b>${esc(waitName || '对手')}</b> 行动……</div>`;
+  } else {
+    const cap = (mySeat.bet || 0) + myStack;
+    const cur = g.currentBet || 0;
+    const minTarget = cur + (g.minRaise || bb);
+    const raiseBtns = [];
+    const seen = new Set();
+    const push = (v, label) => {
+      const to = Math.min(Math.floor(v), cap);
+      if (to <= cur || seen.has(to)) return;
+      seen.add(to);
+      raiseBtns.push(`<button class="bj-chip" onclick="pkRaise(${to})">${label} ${fmt(to)}</button>`);
+    };
+    push(minTarget, '最小加注');
+    push(Math.round((pot + toCall) * 0.5 / bb) * bb, '半池');
+    push(Math.round((pot + toCall) / bb) * bb, '满池');
+    actions = `
+      <div class="pk-actions">
+        <div class="pk-act-row">
+          <button class="pk-btn fold" onclick="pkAct('fold')"${toCall > 0 ? '' : ' disabled'}>弃牌</button>
+          <button class="pk-btn check" onclick="pkAct('check')"${toCall > 0 ? ' disabled' : ''}>过牌</button>
+          <button class="pk-btn call" onclick="pkAct('call')"${toCall > 0 ? '' : ' disabled'}>
+            ${toCall > 0 ? `跟注 ${fmt(Math.min(toCall, myStack))}` : '跟注'}
+          </button>
+          <button class="pk-btn allin" onclick="pkAct('allin')">全下 ${fmt(myStack)}</button>
+        </div>
+        ${raiseBtns.length ? `<div class="bj-chips">${raiseBtns.join('')}</div>` : ''}
+      </div>`;
+  }
+
+  const left = Math.max(0, (g.deadline || 0) - Date.now());
+  return `
+    <div class="bj-wrap">
+      <h3 class="bj-title">♠ 游乐场 · 德州扑克</h3>
+      <div class="bj-meta">第 ${g.handNo}/${g.maxHands} 手 · 盲注 ${fmt(g.sb)} / ${fmt(g.bb)} · 奖池 ${fmt(S.pot)}</div>
+      <div class="bj-meta">桌主已赢 <b>${g.ownerWins || 0}/${g.needWins}</b> 手${(g.ownerWins || 0) >= g.needWins ? ' · 已领奖' : ' · 赢满即可领奖池'} · 我的现金 ${fmt(me ? me.money : 0)}</div>
+      <div class="bj-timerrow">
+        <div class="bj-timer"><span id="pkTimerFill"></span></div>
+        <span class="pk-timertext" id="pkTimerText">${Math.ceil(left / 1000)} 秒</span>
+      </div>
+      <div class="bj-dealer">
+        <div class="bj-label">底池</div>
+        <div class="bj-pot-num">${fmt(pot)}</div>
+        <div class="bj-row pk-board">${board}</div>
+      </div>
+      <div class="bj-seats">${seats}</div>
+      ${actions}
+      <div class="bj-meta">${host
+        ? (g.phase !== 'result' ? '<button class="bj-extend" onclick="pkCloseTable()">散场</button>' : '')
+        : (mySeat ? '<button class="bj-extend" onclick="pkLeave()">离席</button>' : '')}</div>
+    </div>`;
+}
+
+/** 德州牌桌的调度：必办（轮到自己）时锁弹窗，否则允许关掉围观 */
+function maybePoker() {
+  const g = S && S.pending;
+  const on = !!(g && g.type === 'poker' && S.phase === 'playing');
+  if (!on) {
+    if (casinoKind === 'poker') { casinoKind = null; stopPokerTicker(); closeModal(); }
+    if (!g || (g.type !== 'poker' && g.type !== 'gamble' && g.type !== 'pick')) pokerDismissed = false;
+    return;
+  }
+  const mySeat = (g.seats || []).find((s) => s.playerId === myId) || null;
+  const actor = g.seats[g.actor] || null;
+  const myTurn = !!(mySeat && actor && actor.playerId === myId && g.phase === 'play' && !mySeat.folded && !mySeat.allIn);
+  if (myTurn) pokerDismissed = false;
+  if (pokerDismissed) { renderBackTableFab(); return; }
+  if (casinoKind !== 'poker' || $('#modal').classList.contains('hidden')) {
+    openModalLive(() => pokerHtml(), {
+      cls: 'gamble',
+      locked: myTurn,
+      onClose: myTurn ? null : () => { pokerDismissed = true; },
+    });
+    casinoKind = 'poker';
+  }
+  startPokerTicker();
+  renderBackTableFab();
+}
+
+/** 选项目弹窗的调度 */
+let lastPickTid = null;
+function maybePick() {
+  const g = S && S.pending;
+  const on = !!(g && g.type === 'pick' && S.phase === 'playing');
+  if (!on) {
+    lastPickTid = null;
+    if (casinoKind === 'pick') { casinoKind = null; closeModal(); }
+    return;
+  }
+  if (g.ownerId !== myId) {
+    // 别人在挑：提示一次就够（state 每次推送都 toast 会把屏幕刷满）
+    if (lastPickTid !== g.tid) {
+      lastPickTid = g.tid;
+      toast(`🎡 ${seatName(g.ownerId)} 在游乐场挑项目`, 'gold');
+    }
+    return;
+  }
+  if (casinoKind !== 'pick' || $('#modal').classList.contains('hidden')) {
+    openModalLive(() => pickHtml(), { cls: 'gamble', locked: true });
+    casinoKind = 'pick';
+  }
+}
+
 window.backToTable = backToTable;
 
 let gambleOpen = false;
@@ -3340,12 +3629,15 @@ function renderBackTableFab() {
   const btn = $('#btnBackTable');
   if (!btn) return;
   const g = S && S.pending;
-  const ongoing = !!(g && g.type === 'gamble' && S.phase === 'playing');
+  const kind = g && (g.type === 'gamble' || g.type === 'poker') ? g.type : null;
+  const ongoing = !!kind && S.phase === 'playing';
   const modalUp = !$('#modal').classList.contains('hidden');
   const seat = ongoing ? (g.seats || []).find((s) => s.playerId === myId) : null;
   // 弹窗开着就不用浮标；旁观者说了「关闭」就尊重他；**自己点过「离席」的必须常驻** ——
   // 那时座位已经让出去了，浮标是唯一能坐回来的入口（2026-10-16）。
-  const show = ongoing && !(gambleOpen && modalUp) && (!!seat || !gambleDismissed || gambleLeft);
+  const dismissed = kind === 'poker' ? pokerDismissed : gambleDismissed;
+  const modalOpenSame = (kind === 'poker' ? casinoKind === 'poker' : gambleOpen) && modalUp;
+  const show = ongoing && !modalOpenSame && (!!seat || !dismissed || gambleLeft);
   btn.classList.toggle('hidden', !show);
   if (fabTimer) { clearInterval(fabTimer); fabTimer = null; }
   if (!show) return;
@@ -3357,7 +3649,9 @@ function renderBackTableFab() {
     btn.classList.toggle('low', g.deadline ? left <= 10000 : false);
     if (left <= 0) { clearInterval(fabTimer); fabTimer = null; }
   };
-  btn.innerHTML = `${seat ? '🎡 回牌桌' : '🎡 加入牌桌'} <b id="backTableT">--</b>`;
+  const icon = kind === 'poker' ? '♠' : '🎡';
+  btn.title = kind === 'poker' ? '回到德州扑克牌桌' : '回到 21 点牌桌';
+  btn.innerHTML = `${seat ? `${icon} 回牌桌` : `${icon} 加入牌桌`} <b id="backTableT">--</b>`;
   fabTimer = setInterval(tick, 500);
   tick();
 }
@@ -3365,13 +3659,19 @@ function maybeGamble() {
   const g = S && S.pending;
   const on = !!(g && g.type === 'gamble' && S.phase === 'playing');
   if (!on) {
-    if (gambleOpen) { gambleOpen = false; stopBjTicker(); closeModal(); }
-    gambleDismissed = false;
-    gambleAway = false;                       // 牌桌散了 → 筹钱状态一并复位
-    gambleLeft = false;                       // 离席状态同理
+    // ⚠️ 只有「当前弹窗确实是 21 点」才收掉它 —— 别把德州的弹窗一起关掉
+    if (gambleOpen && casinoKind === 'gamble') { gambleOpen = false; stopBjTicker(); closeModal(); }
+    gambleOpen = false;
+    // 桌上有别的东西（德州 / 选项目）时不能复位：那些状态归它们自己管
+    if (!g || (g.type !== 'poker' && g.type !== 'pick')) {
+      gambleDismissed = false;
+      gambleAway = false;                       // 牌桌散了 → 筹钱状态一并复位
+      gambleLeft = false;                       // 离席状态同理
+    }
     renderBackTableFab();
     return;
   }
+  casinoKind = 'gamble';
   const mySeat = (g.seats || []).find((s) => s.playerId === myId) || null;
   // 必办待办只算「这一把真在玩的人」：本把没下注的座位只是旁观，允许他关掉不看。
   // ⚠️ 结算阶段一律不算必办：那时只有桌主需要决定「再来一把 / 散场」，
@@ -3790,7 +4090,9 @@ socket.on('state', (state) => {
 
   renderPlayers();
   renderActionBar();
-  maybeGamble();
+  maybePick();        // 踩中游乐场先选项目
+  maybePoker();       // ♠ 德州扑克
+  maybeGamble();      // 🎡 21 点
   renderMarketDot();
   renderBankDot();
   renderAutoBtn();

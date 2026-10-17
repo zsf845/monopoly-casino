@@ -431,7 +431,21 @@ io.on('connection', (socket) => {
   socket.on('gamble:away', (away) => withRoom((room) => room.gambleAway(joined.playerId, away !== false)));
   socket.on('gamble:extend', () => withRoom((room) => room.gambleExtend(joined.playerId)));
 
-  // 对局模式：classic 免费停车 | casino 游乐场 21 点（房主在大厅切换）
+  // 🎡 游乐场 · 选项目（踩中第 20 格后挑 21 点 / 德州扑克）
+  socket.on('casino:pick', (game) => withRoom((room) => room.pickCasino(joined.playerId, game)));
+
+  // 🃏 游乐场 · 德州扑克：入座 / 弃牌 / 过牌 / 跟注 / 加注（amount=本轮要投到的总额）/ 全下 / 下一手 / 离席 / 散场
+  socket.on('poker:join', () => withRoom((room) => room.pokerJoin(joined.playerId)));
+  socket.on('poker:fold', () => withRoom((room) => room.pokerAction(joined.playerId, 'fold')));
+  socket.on('poker:check', () => withRoom((room) => room.pokerAction(joined.playerId, 'check')));
+  socket.on('poker:call', () => withRoom((room) => room.pokerAction(joined.playerId, 'call')));
+  socket.on('poker:raise', (amount) => withRoom((room) => room.pokerAction(joined.playerId, 'raise', Number(amount))));
+  socket.on('poker:allin', () => withRoom((room) => room.pokerAction(joined.playerId, 'allin')));
+  socket.on('poker:next', () => withRoom((room) => room.pokerNextHand(joined.playerId)));
+  socket.on('poker:leave', () => withRoom((room) => room.pokerLeave(joined.playerId)));
+  socket.on('poker:close', () => withRoom((room) => room.pokerClose(joined.playerId)));
+
+  // 对局模式：classic 免费停车 | casino 游乐场（21 点 / 德州扑克）
   socket.on('room:mode', (mode) => withRoom((room) => room.setMode(joined.playerId, mode)));
 
   // 🎛 GM 调试台（GM 版专用，房间内任何人都能操作；传送 / 开桌一律作用于当前回合玩家）
