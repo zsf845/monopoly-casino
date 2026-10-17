@@ -704,7 +704,10 @@ function renderPlayers() {
 
     card.innerHTML = `
       <div class="pc-head">
-        <div class="pc-av" style="box-shadow:0 0 0 2px ${p.color}">${p.emoji}</div>
+        <div class="pc-av-wrap">
+          <div class="pc-av" style="box-shadow:0 0 0 2px ${p.color}">${p.emoji}</div>
+          <i class="pc-seat" title="座次（第 ${idx + 1} 个行动）">${idx + 1}</i>
+        </div>
         <div class="pc-name">
           <b><i class="pc-marks">${marks}</i>${esc(p.name)}${p.id === myId ? ' ·你' : ''}</b>
           <span>总资产 ${fmt(p.netWorth)}</span>
@@ -1926,6 +1929,7 @@ function refreshLiveModal() {
   if ($('#modal').classList.contains('hidden')) { liveModal = null; return; }
   const active = document.activeElement;
   if (active && active.id === 'bjAmount') { if (gambleOpen) startBjTicker(); return; }  // 正在输注额，别把数字吞掉
+  if (active && active.id === 'pkRaise') return;   // 正在拖德州的加注滑块，别打断（重绘会让手感一顿一顿的）
   if (active && String(active.id || '').indexOf('gm') === 0) return;                     // 🎛 GM 台正在填东西，别打断
   $('#modalCard').innerHTML = liveModal.render();
   if (gambleOpen) startBjTicker();   // 重绘换掉了计时条元素，要重新挂上
@@ -3367,6 +3371,8 @@ function backToTable() {
 let casinoKind = null;
 let pokerDismissed = false;
 let pokerTicker = null;
+/** 玩家正在拖的「加注到多少」（本轮最终要投的总额）：弹窗重绘时靠它恢复滑块，不会被刷回默认值 */
+let pkBetDraft = null;
 
 function stopPokerTicker() { if (pokerTicker) { clearInterval(pokerTicker); pokerTicker = null; } }
 
@@ -3422,6 +3428,18 @@ function pickHtml() {
 
 function pkAct(a) { socket.emit('poker:' + a); }
 function pkRaise(to) { socket.emit('poker:raise', Math.floor(Number(to) || 0)); }
+function pkExtend() { socket.emit('poker:extend'); }
+/** 拖动加注滑块：只更新自己的草稿与数字，不触发弹窗重绘 */
+function pkDraft(v) {
+  pkBetDraft = Math.floor(Number(v) || 0);
+  const n = document.getElementById('pkDraftNum');
+  if (n) n.textContent = fmt(pkBetDraft);
+}
+function pkRaiseDraft() {
+  if (pkBetDraft == null) return;
+  socket.emit('poker:raise', pkBetDraft);
+  pkBetDraft = null;
+}
 function pkNext() { socket.emit('poker:next'); }
 function pkJoin() { pokerDismissed = false; socket.emit('poker:join'); }
 function pkCloseTable() { socket.emit('poker:close'); }
@@ -3439,6 +3457,7 @@ function pkLeave() {
 }
 window.pkAct = pkAct; window.pkRaise = pkRaise; window.pkNext = pkNext;
 window.pkJoin = pkJoin; window.pkCloseTable = pkCloseTable; window.pkLeave = pkLeave;
+window.pkExtend = pkExtend; window.pkDraft = pkDraft; window.pkRaiseDraft = pkRaiseDraft;
 
 function pokerHtml() {
   const g = S && S.pending;
@@ -3489,32 +3508,48 @@ function pokerHtml() {
       </div>`;
   }).join('');
 
+  // 「散场 / 离席」与 21 点同一口径（2026-10-18 用户要求 UI 对齐）：
+  //   桌主点 = 解散本场，其他人点 = 让出座位；这一手已经投过筹码时不给走（服务端也拦）。
+  const canLeave = !(g.phase === 'play' && (mySeat.total || 0) > 0 && !mySeat.folded);
+  const leaveLabel = host ? '散场' : '离席';
+  const leaveBtn = !mySeat ? '' : (canLeave
+    ? `<button class="btn btn-ghost" onclick="${host ? 'pkCloseTable()' : 'pkLeave()'}" title="${host
+        ? '解散本场：整桌一起收摊，其他人也一起结束'
+        : '让出座位 —— 两手之间还能再点「♠ 入座」坐回来'}">${leaveLabel}</button>`
+    : `<button class="btn btn-ghost" disabled title="这一手你已经投了筹码，打完才能${leaveLabel}">${leaveLabel}</button>`);
+
   let actions = '';
   if (g.phase === 'result') {
     if (g.done) {
       actions = host
-        ? `<button class="btn btn-gold" onclick="pkCloseTable()">散场</button>`
+        ? `<div class="mc-actions"><button class="btn btn-gold" onclick="pkCloseTable()">散场</button></div>`
         : `<div class="bj-quick">本桌 ${g.maxHands} 手已打完 —— 等 <b>${esc(hostName)}</b> 散场</div>`;
     } else {
       actions = host
-        ? `<button class="btn btn-blue" onclick="pkNext()">开第 ${g.handNo + 1}/${g.maxHands} 手</button>
-           <button class="btn btn-ghost" onclick="pkCloseTable()">散场</button>`
+        ? `<div class="mc-actions">
+             <button class="btn btn-blue" onclick="pkNext()">开第 ${g.handNo + 1}/${g.maxHands} 手</button>
+             ${leaveBtn}
+           </div>`
         : `<div class="bj-quick">这一手结束了 —— 等 <b>${esc(hostName)}</b> 开下一手</div>`;
     }
   } else if (!mySeat) {
-    actions = `<button class="btn btn-blue" onclick="pkJoin()">♠ 入座</button>
+    actions = `<div class="mc-actions"><button class="btn btn-blue" onclick="pkJoin()">♠ 入座</button></div>
       <div class="bj-quick">有真人上来 AI 就让位 · 这一手打完即可参与</div>`;
   } else if (mySeat.folded) {
-    actions = `<div class="bj-quick">这一手你已弃牌 —— 等结算后自动进入下一手</div>`;
+    actions = `<div class="bj-quick">这一手你已弃牌 —— 等结算后自动进入下一手</div>
+      <div class="mc-actions">${leaveBtn}</div>`;
   } else if (mySeat.allIn) {
-    actions = `<div class="bj-quick">已经全下 —— 看牌吧</div>`;
+    actions = `<div class="bj-quick">已经全下 —— 看牌吧</div>
+      <div class="mc-actions">${leaveBtn}</div>`;
   } else if (!myTurn) {
     const waitName = actor ? (actor.isBot ? (actor.botName || '🤖 机器人') : seatName(actor.playerId)) : '';
-    actions = `<div class="bj-quick">等 <b>${esc(waitName || '对手')}</b> 行动……</div>`;
+    actions = `<div class="bj-quick">等 <b>${esc(waitName || '对手')}</b> 行动……</div>
+      <div class="mc-actions">${leaveBtn}</div>`;
   } else {
-    const cap = (mySeat.bet || 0) + myStack;
+    const cap = (mySeat.bet || 0) + myStack;      // 本轮最多能投到的总额（含已投）
     const cur = g.currentBet || 0;
     const minTarget = cur + (g.minRaise || bb);
+    const canRaise = minTarget <= cap;
     const raiseBtns = [];
     const seen = new Set();
     const push = (v, label) => {
@@ -3524,8 +3559,26 @@ function pokerHtml() {
       raiseBtns.push(`<button class="bj-chip" onclick="pkRaise(${to})">${label} ${fmt(to)}</button>`);
     };
     push(minTarget, '最小加注');
-    push(Math.round((pot + toCall) * 0.5 / bb) * bb, '半池');
-    push(Math.round((pot + toCall) / bb) * bb, '满池');
+    // 档位按「加注到多少」算（= 当前注额 + 池子的百分比），不是「再加多少」——
+    // 否则小底池时算出来的值会低于最小加注，档位看着就像凭空消失
+    push(cur + Math.round((pot + toCall) * 0.5), '半池');
+    push(cur + Math.round(pot + toCall), '满池');
+    push(cur + Math.round((pot + toCall) * 1.5), '1.5 池');
+
+    // 自定义额度：草稿存在全局 `pkBetDraft`，弹窗重绘时从它恢复 —— 滑块不会被刷回默认值
+    let draft = pkBetDraft == null ? minTarget : Math.min(Math.max(pkBetDraft, minTarget), cap);
+    if (canRaise) pkBetDraft = draft;
+    const rangeHtml = canRaise ? `
+      <div class="pk-raise">
+        <div class="pk-raise-head">
+          <span>加注到 <b id="pkDraftNum">${fmt(draft)}</b></span>
+          <span class="pk-raise-hint">${fmt(minTarget)} ~ ${fmt(cap)}</span>
+        </div>
+        <input class="pk-range" id="pkRaise" type="range" min="${minTarget}" max="${cap}" step="10"
+               value="${draft}" oninput="pkDraft(this.value)">
+        <button class="pk-btn raise" onclick="pkRaiseDraft()">确认加注</button>
+      </div>` : '';
+
     actions = `
       <div class="pk-actions">
         <div class="pk-act-row">
@@ -3537,7 +3590,9 @@ function pokerHtml() {
           <button class="pk-btn allin" onclick="pkAct('allin')">全下 ${fmt(myStack)}</button>
         </div>
         ${raiseBtns.length ? `<div class="bj-chips">${raiseBtns.join('')}</div>` : ''}
-      </div>`;
+        ${rangeHtml}
+      </div>
+      <div class="mc-actions">${leaveBtn}</div>`;
   }
 
   const left = Math.max(0, (g.deadline || 0) - Date.now());
@@ -3549,6 +3604,9 @@ function pokerHtml() {
       <div class="bj-timerrow">
         <div class="bj-timer"><span id="pkTimerFill"></span></div>
         <span class="pk-timertext" id="pkTimerText">${Math.ceil(left / 1000)} 秒</span>
+        ${myTurn
+          ? `<button class="bj-extend" onclick="pkExtend()" title="本次行动时间 +30 秒（可反复点）">延时</button>`
+          : ''}
       </div>
       <div class="bj-dealer">
         <div class="bj-label">底池</div>
@@ -3557,9 +3615,6 @@ function pokerHtml() {
       </div>
       <div class="bj-seats">${seats}</div>
       ${actions}
-      <div class="bj-meta">${host
-        ? (g.phase !== 'result' ? '<button class="bj-extend" onclick="pkCloseTable()">散场</button>' : '')
-        : (mySeat ? '<button class="bj-extend" onclick="pkLeave()">离席</button>' : '')}</div>
     </div>`;
 }
 
@@ -3576,6 +3631,7 @@ function maybePoker() {
   const actor = g.seats[g.actor] || null;
   const myTurn = !!(mySeat && actor && actor.playerId === myId && g.phase === 'play' && !mySeat.folded && !mySeat.allIn);
   if (myTurn) pokerDismissed = false;
+  else pkBetDraft = null;      // 不轮到自己就别留着上一次的加注草稿（下一手会从最小加注重新起）
   if (pokerDismissed) { renderBackTableFab(); return; }
   if (casinoKind !== 'poker' || $('#modal').classList.contains('hidden')) {
     openModalLive(() => pokerHtml(), {

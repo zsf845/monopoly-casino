@@ -311,6 +311,19 @@ input { font-family: inherit; }
   font-size: 18px; background: rgba(0,0,0,.32); border: 1.5px solid transparent; flex: 0 0 auto;
 }
 .pc-name { flex: 1; min-width: 0; }
+/* 座次角标：压在头像右下角，不占布局。
+   ⚠️ 只能挂在头像/名字上 —— 手机端 .pc-bar / .pc-tags / .pc-name span 全是 display:none，
+   放进标签区会直接看不见；悬到卡片外则会被 #playersList 的 overflow 裁掉。 */
+.pc-av-wrap { position: relative; flex: 0 0 auto; }
+.pc-seat {
+  position: absolute; right: -5px; bottom: -5px;
+  min-width: 15px; height: 15px; padding: 0 3px;
+  border-radius: 8px; background: var(--gold); color: #3b2a05;
+  font-size: 10px; font-style: normal; font-weight: 800; line-height: 15px;
+  text-align: center; font-variant-numeric: tabular-nums;
+  box-shadow: 0 0 0 1.5px #141c2c;   /* 深色描边做出"从卡片里挖出来"的效果 */
+  pointer-events: none;
+}
 .pc-name b { display: block; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pc-name span { font-size: 10.5px; color: var(--muted); }
 .pc-money { font-size: 14px; font-weight: 800; color: var(--gold); font-variant-numeric: tabular-nums; }
@@ -1157,6 +1170,8 @@ input { font-family: inherit; }
   .pc-props.empty { font-size: 9.5px; color: var(--muted); line-height: 1.7; }
   .pc-head { gap: 7px; flex-wrap: wrap; }
   .pc-av { width: 26px; height: 26px; font-size: 15px; border-radius: 8px; }
+  /* 小卡上角标跟着缩一号，否则会盖住名字 */
+  .pc-seat { min-width: 14px; height: 14px; padding: 0 2px; font-size: 10px; line-height: 14px; right: -4px; bottom: -4px; }
   .pc-name b { font-size: 11.5px; }
   .pc-name span { display: none; }
   .pc-money { flex: 0 0 100%; text-align: right; font-size: 12px; margin-top: 2px; }
@@ -1624,6 +1639,44 @@ html.gm-off #btnGM { display: none !important; }
 .pk-btn.check { background: rgba(56,189,248,.14); border-color: rgba(56,189,248,.42); color: #bae6fd; }
 .pk-btn.call { background: rgba(52,211,153,.15); border-color: rgba(52,211,153,.42); color: #a7f3d0; }
 .pk-btn.allin {
+  color: #2a1e04; background: linear-gradient(135deg, #ffd977, #eda930);
+  border-color: rgba(255,255,255,.28);
+}
+
+/* 自定义加注额度：滑块 + 实时数字
+   （不用输入框 —— 牌桌弹窗跟随 state 重绘，输入框会被下一次重绘冲掉，这是项目既有教训） */
+.pk-raise {
+  margin-top: 2px; padding: 9px 10px 10px; border-radius: 12px;
+  background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.10);
+}
+.pk-raise-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  font-size: 12px; color: var(--muted); margin-bottom: 6px;
+}
+.pk-raise-head b { font-size: 15px; color: var(--gold); }
+.pk-raise-hint { font-size: 11px; color: var(--muted); }
+.pk-range {
+  display: block; width: 100%; height: 22px; margin: 0 0 8px; cursor: pointer;
+  -webkit-appearance: none; appearance: none; background: transparent;
+}
+.pk-range::-webkit-slider-runnable-track {
+  height: 6px; border-radius: 99px;
+  background: linear-gradient(90deg, rgba(245,196,81,.60), rgba(245,196,81,.16));
+}
+.pk-range::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none;
+  width: 18px; height: 18px; margin-top: -6px; border-radius: 50%;
+  background: linear-gradient(135deg, #ffd977, #eda930);
+  border: 1px solid rgba(255,255,255,.35);
+  box-shadow: 0 1px 4px rgba(0,0,0,.45);
+}
+.pk-range::-moz-range-track { height: 6px; border-radius: 99px; background: rgba(245,196,81,.35); }
+.pk-range::-moz-range-thumb {
+  width: 18px; height: 18px; border-radius: 50%; background: #f5c451;
+  border: 1px solid rgba(255,255,255,.35);
+}
+.pk-btn.raise {
+  flex: none; width: 100%;
   color: #2a1e04; background: linear-gradient(135deg, #ffd977, #eda930);
   border-color: rgba(255,255,255,.28);
 }

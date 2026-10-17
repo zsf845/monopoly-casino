@@ -180,6 +180,7 @@ const POKER_ACTION_MS = 25000;        // 每次决策 25 秒（到点自动过�
 const POKER_RESULT_MS = 20000;        // 摊牌结算后停留多久再开下一手
 const POKER_BOT_STACK = 2000;         // AI 陪打座的初始筹码（银行出，不占棋盘经济）
 const POKER_BOT_MS = 1400;            // AI 思考时长（给玩家一点节奏感）
+const POKER_EXTEND_MS = 30000;        // 「延时」按钮一次把本次行动时间往后推多少（可反复点）
 const POKER_MAX_SEATS = 4;            // 一张桌最多 4 座
 
 /**
@@ -3202,6 +3203,30 @@ class Room {
 
     this.sendState();
     this.pokerAdvanceFrom(g, idx);
+  }
+
+  /**
+   * 行动阶段「延时」：把本次行动的倒计时往后推 POKER_EXTEND_MS，可反复点、不限次数
+   * （和 21 点那颗「延时」按钮同一套手感）。
+   * 只能**轮到自己行动时**点 —— 德州的倒计时不是全桌共享的一条线（21 点那种），
+   * 而是「当前行动者的思考时间」，替别人续时没有意义。
+   */
+  pokerExtend(playerId) {
+    if (this.phase !== 'playing') return;
+    const g = this.pending;
+    if (!g || g.type !== 'poker' || g.phase !== 'play') return;
+    const seat = g.seats[g.actor];
+    if (!seat || seat.playerId !== playerId) {
+      return this.io.to(this.id).emit('toast', '只有轮到你行动时才能延时');
+    }
+    const now = Date.now();
+    g.deadline = Math.max(g.deadline || 0, now) + POKER_EXTEND_MS;
+    // 满格时长取「历史最大窗口」：进度条只会往回涨，不会因为反复延时越画越短
+    g.ms = Math.max(g.ms || 0, g.deadline - now);
+    this.armGambleTimeout();
+    const p = this.getPlayer(playerId);
+    this.log(`⏳ ${p ? p.name : '玩家'} 延时 ${Math.round(POKER_EXTEND_MS / 1000)} 秒`, 'info');
+    this.sendState();
   }
 
   /**
