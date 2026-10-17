@@ -1929,7 +1929,7 @@ function refreshLiveModal() {
   if ($('#modal').classList.contains('hidden')) { liveModal = null; return; }
   const active = document.activeElement;
   if (active && active.id === 'bjAmount') { if (gambleOpen) startBjTicker(); return; }  // 正在输注额，别把数字吞掉
-  if (active && active.id === 'pkRaise') return;   // 正在拖德州的加注滑块，别打断（重绘会让手感一顿一顿的）
+  if (active && active.id === 'pkRaiseInput') return;   // 正在输入德州加注额，别把数字吞掉
   if (active && String(active.id || '').indexOf('gm') === 0) return;                     // 🎛 GM 台正在填东西，别打断
   $('#modalCard').innerHTML = liveModal.render();
   if (gambleOpen) startBjTicker();   // 重绘换掉了计时条元素，要重新挂上
@@ -3429,15 +3429,24 @@ function pickHtml() {
 function pkAct(a) { socket.emit('poker:' + a); }
 function pkRaise(to) { socket.emit('poker:raise', Math.floor(Number(to) || 0)); }
 function pkExtend() { socket.emit('poker:extend'); }
-/** 拖动加注滑块：只更新自己的草稿与数字，不触发弹窗重绘 */
+/** 输入加注额度：只记草稿，不触发弹窗重绘 */
 function pkDraft(v) {
-  pkBetDraft = Math.floor(Number(v) || 0);
-  const n = document.getElementById('pkDraftNum');
-  if (n) n.textContent = fmt(pkBetDraft);
+  const n = Number(v);
+  pkBetDraft = Number.isFinite(n) ? Math.floor(n) : null;
 }
+/**
+ * 提交加注额度。服务端还会校验一次，这里先按输入框的 min/max 夹好，
+ * 免得把空值 / 越界值直接发过去只换来一句 toast。
+ */
 function pkRaiseDraft() {
-  if (pkBetDraft == null) return;
-  socket.emit('poker:raise', pkBetDraft);
+  const el = document.getElementById('pkRaiseInput');
+  if (!el) return;
+  const min = Number(el.min) || 0;
+  const max = Number(el.max) || 0;
+  let v = Number(el.value);
+  if (!Number.isFinite(v)) v = min;
+  v = Math.max(min, Math.min(max, Math.floor(v)));
+  socket.emit('poker:raise', v);
   pkBetDraft = null;
 }
 function pkNext() { socket.emit('poker:next'); }
@@ -3559,23 +3568,25 @@ function pokerHtml() {
       raiseBtns.push(`<button class="bj-chip" onclick="pkRaise(${to})">${label} ${fmt(to)}</button>`);
     };
     push(minTarget, '最小加注');
-    // 档位按「加注到多少」算（= 当前注额 + 池子的百分比），不是「再加多少」——
-    // 否则小底池时算出来的值会低于最小加注，档位看着就像凭空消失
-    push(cur + Math.round((pot + toCall) * 0.5), '半池');
+    // 档位按「加注到多少」算（= 当前注额 + 池子大小）；只保留最小加注与满池两档，
+    // 其余额度交给下面的输入框自己填（2026-10-18 用户口径）
     push(cur + Math.round(pot + toCall), '满池');
-    push(cur + Math.round((pot + toCall) * 1.5), '1.5 池');
 
-    // 自定义额度：草稿存在全局 `pkBetDraft`，弹窗重绘时从它恢复 —— 滑块不会被刷回默认值
+    // 自定义额度：草稿存在全局 `pkBetDraft`，弹窗重绘时从它恢复 —— 输入到一半不会被刷掉
     let draft = pkBetDraft == null ? minTarget : Math.min(Math.max(pkBetDraft, minTarget), cap);
     if (canRaise) pkBetDraft = draft;
-    const rangeHtml = canRaise ? `
+    const inputHtml = canRaise ? `
       <div class="pk-raise">
         <div class="pk-raise-head">
-          <span>加注到 <b id="pkDraftNum">${fmt(draft)}</b></span>
+          <span>加注到</span>
           <span class="pk-raise-hint">${fmt(minTarget)} ~ ${fmt(cap)}</span>
         </div>
-        <input class="pk-range" id="pkRaise" type="range" min="${minTarget}" max="${cap}" step="10"
-               value="${draft}" oninput="pkDraft(this.value)">
+        <div class="bj-betrow">
+          <input class="bj-input" id="pkRaiseInput" type="number" inputmode="numeric"
+                 min="${minTarget}" max="${cap}" step="10" value="${draft}"
+                 oninput="pkDraft(this.value)"
+                 onkeydown="if(event.key==='Enter')pkRaiseDraft()">
+        </div>
         <button class="pk-btn raise" onclick="pkRaiseDraft()">确认加注</button>
       </div>` : '';
 
@@ -3590,7 +3601,7 @@ function pokerHtml() {
           <button class="pk-btn allin" onclick="pkAct('allin')">全下 ${fmt(myStack)}</button>
         </div>
         ${raiseBtns.length ? `<div class="bj-chips">${raiseBtns.join('')}</div>` : ''}
-        ${rangeHtml}
+        ${inputHtml}
       </div>
       <div class="mc-actions">${leaveBtn}</div>`;
   }

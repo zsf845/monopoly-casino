@@ -2884,10 +2884,34 @@ class Room {
       // 必须显式映射，否则两档都掉进默认分支，难度设置等于没生效（2026-10-18 修正）
       difficulty: this.difficulty === 'casual' ? 'easy' : 'normal',
     });
-    if (d.action === 'raise') return this.pokerAction(seat.playerId, 'raise', seat.bet + d.amount);
-    if (d.action === 'call') return this.pokerAction(seat.playerId, 'call');
-    if (d.action === 'check') return this.pokerAction(seat.playerId, 'check');
-    return this.pokerAction(seat.playerId, 'fold');
+    // ⚠️ 加注参数必须自己算到「必然合法」，否则 pokerAction 会静默 return，
+    //    牌桌就卡在 AI 的回合不动，一直到 25 秒倒计时到点被兜底弃牌
+    //    （2026-10-18 用户线上实测：玩家加注后 AI 一直"思考"到超时）。
+    //    之前写的是 `seat.bet + d.amount` —— d.amount 是「这次加多少」的尺度，
+    //    当它恰好等于最小加注时会算出「加注到 = 当前注额」，被判非法。
+    let ok = false;
+    if (d.action === 'raise') {
+      const cap = seat.bet + stack;                                   // 本轮最多能投到
+      const want = g.currentBet + Math.max(d.amount, g.minRaise);     // 在对手注额之上再加一手
+      const target = Math.min(want, cap);
+      ok = target > g.currentBet
+        ? this.pokerAction(seat.playerId, 'raise', target)
+        // 筹码连一个最小加注都凑不出来 → 退化成跟注（跟不起就是全下）
+        : this.pokerAction(seat.playerId, toCall > 0 ? 'call' : 'check');
+    } else if (d.action === 'call') {
+      // 无需跟注时 pokerAction 会拒绝「跟注」，这里兜底成过牌
+      ok = this.pokerAction(seat.playerId, toCall > 0 ? 'call' : 'check');
+    } else if (d.action === 'check') {
+      ok = this.pokerAction(seat.playerId, 'check');
+    } else {
+      // 能免费看牌时绝不弃牌（pokerAction 也会拒绝，这里提前兜住）
+      ok = this.pokerAction(seat.playerId, toCall > 0 ? 'fold' : 'check');
+    }
+    if (ok) return true;
+    // 🔒 最后一道保险：任何被拒的决策都退化成「能过牌就过牌、否则弃牌」。
+    //    绝不能让 AI 的回合空转 —— 那会一直等到 25 秒倒计时兜底，玩家看到的就是「AI 一直在思考」。
+    const toCall2 = Math.max(0, g.currentBet - seat.bet);
+    return this.pokerAction(seat.playerId, toCall2 > 0 ? 'fold' : 'check');
   }
 
   /**
@@ -3136,34 +3160,51 @@ class Room {
     this.sendState();
   }
 
-  /** 玩家动作：fold / check / call / raise(本轮要投到的总额) / allin */
+  /**
+   * 玩家动作：fold / check / call / raise(本轮要投到的总额) / allin
+   * @returns {boolean} 是否真的执行了 —— **必须返回**，AI 靠它判断要不要兜底。
+   *   以前这里是静默 return，AI 一旦算出非法参数就等于把牌桌冻住，
+   *   只能等 25 秒倒计时到点替它弃牌（2026-10-18 用户线上实测的卡死就是这个）。
+   */
   pokerAction(playerId, action, amount) {
     this.releaseAutoIfCurrent(playerId);
-    if (this.phase !== 'playing' || this.busy) return;
+    if (this.phase !== 'playing' || this.busy) return false;
     const g = this.pending;
-    if (!g || g.type !== 'poker' || g.phase !== 'play') return;
+    if (!g || g.type !== 'poker' || g.phase !== 'play') return false;
     const idx = g.seats.findIndex((s) => s.playerId === playerId);
-    if (idx < 0) return;
-    if (idx !== g.actor) return this.io.to(this.id).emit('toast', '还没轮到你');
+    if (idx < 0) return false;
+    if (idx !== g.actor) {
+      this.io.to(this.id).emit('toast', '还没轮到你');
+      return false;
+    }
     const seat = g.seats[idx];
-    if (seat.folded || seat.allIn) return;
+    if (seat.folded || seat.allIn) return false;
 
     const stack = this.pokerStack(seat);
     const toCall = Math.max(0, g.currentBet - seat.bet);
     const act = String(action || '').toLowerCase();
 
     if (act === 'fold') {
-      if (toCall <= 0) return this.io.to(this.id).emit('toast', '不用跟注，可以免费过牌 —— 别白扔一手');
+      if (toCall <= 0) {
+        this.io.to(this.id).emit('toast', '不用跟注，可以免费过牌 —— 别白扔一手');
+        return false;
+      }
       seat.folded = true;
       seat.acted = true;
       seat.lastAction = '弃牌';
       this.log(`🃏 ${this.pokerName(seat)} 弃牌`, 'info');
     } else if (act === 'check') {
-      if (toCall > 0) return this.io.to(this.id).emit('toast', `还要跟 ¥${toCall} 才能继续，不能过牌`);
+      if (toCall > 0) {
+        this.io.to(this.id).emit('toast', `还要跟 ¥${toCall} 才能继续，不能过牌`);
+        return false;
+      }
       seat.acted = true;
       seat.lastAction = '过牌';
     } else if (act === 'call') {
-      if (toCall <= 0) return this.io.to(this.id).emit('toast', '当前无需跟注，请点「过牌」');
+      if (toCall <= 0) {
+        this.io.to(this.id).emit('toast', '当前无需跟注，请点「过牌」');
+        return false;
+      }
       const pay = this.pokerPayIn(seat, Math.min(toCall, stack));
       seat.acted = true;
       if (this.pokerStack(seat) <= 0) seat.allIn = true;
@@ -3171,13 +3212,17 @@ class Room {
       this.log(`🃏 ${this.pokerName(seat)} ${seat.lastAction}`, 'info');
     } else if (act === 'raise' || act === 'allin') {
       const wantTotal = act === 'allin' ? seat.bet + stack : Math.floor(Number(amount) || 0);
-      if (wantTotal <= seat.bet) return this.io.to(this.id).emit('toast', '加注额无效');
+      if (wantTotal <= seat.bet) {
+        this.io.to(this.id).emit('toast', '加注额无效');
+        return false;
+      }
       const cap = seat.bet + stack;
       const isShortAllIn = wantTotal >= cap;
       const finalTotal = Math.min(wantTotal, cap);
       const inc = finalTotal - g.currentBet;
       if (!isShortAllIn && inc < g.minRaise) {
-        return this.io.to(this.id).emit('toast', `最小加注要再加 ¥${g.minRaise}`);
+        this.io.to(this.id).emit('toast', `最小加注要再加 ¥${g.minRaise}`);
+        return false;
       }
       const pay = this.pokerPayIn(seat, finalTotal - seat.bet);
       seat.acted = true;
@@ -3198,11 +3243,12 @@ class Room {
       }
       this.log(`🃏 ${this.pokerName(seat)} ${seat.lastAction}`, 'action');
     } else {
-      return;
+      return false;
     }
 
     this.sendState();
     this.pokerAdvanceFrom(g, idx);
+    return true;
   }
 
   /**
