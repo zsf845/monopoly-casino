@@ -3963,7 +3963,7 @@ function pickHtml() {
           <button class="pk-pick-card" onclick="pickCasino('poker')">
             <span class="pk-pick-ico">♠</span>
             <b>德州扑克</b>
-            <span class="pk-pick-sub">小盲 ¥50 / 大盲 ¥100<br>每桌 3 手，赢 2 手领奖池</span>
+            <span class="pk-pick-sub">小盲 ¥25 / 大盲 ¥50<br>每桌 3 手，赢 2 手领奖池</span>
           </button>
         </div>
         <div class="bj-quick">没选的话，倒计时结束自动开 21 点</div>`

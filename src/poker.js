@@ -324,7 +324,7 @@ function aiDecide(ctx) {
 
 /** 下注尺度：底池的 45%~75%，至少一个最小加注，取整到 BB 的倍数以内 */
 function betSize(pot, stack, minRaise, feel) {
-  const BB = 100;
+  const BB = 50;
   const ratio = 0.45 + Math.max(0, Math.min(0.3, (feel - 0.5) * 0.8));
   let size = Math.round((pot * ratio) / BB) * BB;
   if (size < minRaise) size = minRaise;
