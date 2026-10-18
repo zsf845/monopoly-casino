@@ -1721,6 +1721,8 @@ html.gm-off #btnGM { display: none !important; }
 .pk-tag.house { background: #22c55e; color: #04240f; }
 /* 结算时点明「庄家赢走的钱进奖池」 */
 .pk-jackpot { margin-top: 4px; font-size: 11.5px; font-weight: 700; color: var(--gold); }
+/* 🏦 庄家座位不显示筹码数字，改挂「银行」二字：它的深度永远盖得住最富的真人 */
+.pk-bank { font-size: 12px; font-weight: 800; color: #7dd3fc; letter-spacing: .5px; }
 /* 本手观战：座位留人、但整张卡片压暗，一眼能和参战的人分开 */
 .pk-tag.sitout { background: #64748b; color: #f8fafc; }
 .pk-seat.sitout { opacity: .62; }

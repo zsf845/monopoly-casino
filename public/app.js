@@ -3825,12 +3825,17 @@ function pokerHtml() {
     const shownCards = (s.hole || []).map((c) => bjCard(c)).join('');
     const backs = Array.from({ length: s.hiddenCount || 0 }, () => '<div class="bj-card back"></div>').join('');
     const stack = s.isBot ? (s.stack || 0) : (p ? p.money : 0);
+    // 🏦 庄家不显示筹码：它的钱是银行出的，永远盖得住桌上最富的人（见 engine.pokerBankroll）。
+    //    挂个具体数字反而误导 —— 玩家会以为「它只有这么多，打赢了就能全拿走」。
+    const stackTxt = s.isBot
+      ? '<span class="pk-bank" title="庄家由银行出资，永远盖得住桌上筹码最多的人">🏦 银行</span>'
+      : fmt(stack);
     const showProfit = g.phase === 'result' && !s.sitOut && typeof s.profit === 'number';
     return `
       <div class="pk-seat${mine ? ' mine' : ''}${acting ? ' acting' : ''}${s.folded ? ' out' : ''}${s.result === 'win' ? ' win' : ''}${s.sitOut ? ' sitout' : ''}">
         <div class="bj-seat-head">
           <span class="bj-who">${esc(name)}${mine ? ' <span class="bj-tag">我</span>' : ''}${tags.join('')}</span>
-          <span class="bj-stake">${fmt(stack)}</span>
+          <span class="bj-stake">${stackTxt}</span>
         </div>
         <div class="bj-row">${shownCards}${backs}</div>
         <div class="bj-seat-foot">

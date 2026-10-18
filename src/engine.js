@@ -179,7 +179,7 @@ const POKER_HANDS = 3;                // 每桌几手
 const POKER_NEED_WINS = 2;            // 赢几把领奖池
 const POKER_ACTION_MS = 25000;        // 每次决策 25 秒（到点自动过牌 / 弃牌）
 const POKER_RESULT_MS = 20000;        // 摊牌结算后停留多久再开下一手
-const POKER_BOT_STACK = 2000;         // AI 陪打座的初始筹码（银行出，不占棋盘经济）
+const POKER_BOT_STACK = 2000;         // 🏦 庄家筹码的**下限**：实际每手开牌前补到「盖得住最富真人」（pokerBankroll）
 const POKER_BOT_MS = 1400;            // AI 思考时长（给玩家一点节奏感）
 const POKER_EXTEND_MS = 30000;        // 「延时」按钮一次把本次行动时间往后推多少（可反复点）
 // 🤖 座位不设「桌位上限」：房间能进多少人就能上多少人（MAX_PLAYERS），
@@ -2886,6 +2886,38 @@ class Room {
     return p ? Math.max(0, p.money) : 0;
   }
 
+  /**
+   * 🏦 庄家该带多少筹码：**银行出资，永远盖得住桌上最富的真人**。
+   * 为什么不给一个固定数（旧口径 ¥2,000）：那让庄家变成 20BB 短码 ——
+   * 玩家推 ¥20,000 它只能跟 ¥2,000，剩下 ¥18,000 原路退回，
+   * 而界面上完全看不出这条限制（2026-10-18 实测：全下场景 100% 被封顶）。
+   * 口径与 21 点庄家一致：玩家押多少它就接多少，上限就是玩家自己的现金。
+   */
+  pokerBankroll(g) {
+    if (!g) return POKER_BOT_STACK;
+    let maxHuman = 0;
+    for (const s of [...(g.seats || []), ...(g.observers || [])]) {
+      if (s.isBot) continue;
+      maxHuman = Math.max(maxHuman, this.pokerStack(s));
+    }
+    return Math.max(POKER_BOT_STACK, maxHuman);
+  }
+
+  /**
+   * 给庄家座位补筹码。
+   * @param {boolean} reset 开手前 true：直接定成「盖得住最富真人」的额度；
+   *                        局中 false：只升不降 —— 有人回棋盘贷了款再坐回来推全下时，
+   *                        银行当场补上，别让「庄家跟不起」把注金退回去。
+   */
+  pokerFundBot(g, reset) {
+    if (!g || !g.seats) return;
+    const want = this.pokerBankroll(g);
+    for (const s of g.seats) {
+      if (!s.isBot) continue;
+      s.stack = reset ? want : Math.max(s.stack || 0, want);
+    }
+  }
+
   /** 投入筹码（进本街 bet 与本手 total），返回实际投进多少 */
   pokerPayIn(seat, amount) {
     const want = Math.max(0, Math.floor(amount || 0));
@@ -3323,12 +3355,10 @@ class Room {
       }
     }
 
-    // AI 陪打座的筹码是银行发的：烧光了就重新买入，否则单挑局会因为 AI 没钱把牌桌一起拖散
-    for (const s of g.seats) {
-      if (!s.isBot || (s.stack || 0) >= POKER_BB) continue;
-      s.stack = POKER_BOT_STACK;
-      this.log(`🤖 ${this.pokerName(s)} 筹码见底，重新买入 ¥${POKER_BOT_STACK}`, 'info');
-    }
+    // 🏦 庄家的筹码由银行出，每手开牌前补到「盖得住桌上最富的真人」：
+    //    它不能像个 20BB 短码 —— 玩家推全下时只跟得起一小截，多的钱原路退回。
+    //    贷款 / 抵押挣到的钱在**下一手**自动跟上（牌局中途不能补码，和真德扑一致）。
+    this.pokerFundBot(g, true);
 
     // 能开手的人 = 手上至少掏得起小盲（不够的人上面已经挂成等筹钱观战席了）
     const ready = g.seats.filter((s) => this.pokerStack(s) >= POKER_SB);
@@ -3476,6 +3506,9 @@ class Room {
     }
     const seat = g.seats[idx];
     if (seat.folded || seat.allIn) return false;
+
+    // 有人中途回棋盘贷了款再回来推全下 → 庄家当场补码，别让「跟不起」把钱退回去
+    if (!seat.isBot) this.pokerFundBot(g, false);
 
     const stack = this.pokerStack(seat);
     const toCall = Math.max(0, g.currentBet - seat.bet);
