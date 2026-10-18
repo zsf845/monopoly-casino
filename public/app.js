@@ -4285,6 +4285,10 @@ function gmVal(id, fallback) {
 let gmDiceTarget = null;
 function gmPickDiceTarget(id) { gmDiceTarget = id || ''; refreshLiveModal(); }
 
+/** 🎒 道具发放的目标：null = 还没选过（打开面板时默认当前回合玩家） */
+let gmItemTarget = null;
+function gmPickItemTarget(id) { gmItemTarget = id || ''; refreshLiveModal(); }
+
 function gmHtml() {
   const g = (S && S.gm) || { dice: null, lock: false, byPlayer: {}, deckCount: 0, deckHead: [] };
   const byP = g.byPlayer || {};
@@ -4318,6 +4322,16 @@ function gmHtml() {
     }),
   ].join('');
   const deckLeft = g.deckCount ? `剩余 ${g.deckCount} 张：${(g.deckHead || []).join(' ')}` : '随机发牌';
+  // 🎒 道具发放：目标默认当前回合玩家（发完立刻能开道具栏验）
+  const itemSelId = gmItemTarget === null ? (cur ? cur.id : '') : gmItemTarget;
+  const itemP = others.find((p) => p.id === itemSelId) || (cur && !cur.left ? cur : null);
+  const itemChips = others.map((p) => {
+    const tags = [];
+    if (p.isBot) tags.push('机器人');
+    if (p.bankrupt) tags.push('破产');
+    const label = `${p.emoji || ''}${p.name}${tags.length ? '·' + tags.join('/') : ''}`;
+    return `<button class="gm-chip${itemP && itemP.id === p.id ? ' on' : ''}" onclick="gmPickItemTarget('${p.id}')">${esc(label)}</button>`;
+  }).join('');
   return `
     <div class="gm-wrap">
       <div class="gm-head">
@@ -4376,6 +4390,27 @@ function gmHtml() {
         <div class="gm-state">${deckLeft}</div>
       </div>
 
+      <div class="gm-sec">
+        <div class="gm-h">④ 道具发放</div>
+        <div class="gm-state">发给：<b>${itemP ? esc(itemP.name) : '—'}</b>${itemP ? '' : '（无可发对象）'}</div>
+        <div class="gm-chips">${itemChips || '<span class="gm-state">房间里还没有其他玩家</span>'}</div>
+        <div class="gm-row">
+          <span class="gm-tag">🎫 车票</span>
+          <button class="btn btn-blue btn-sm" onclick="gmItem('ticket', 1)">+1</button>
+          <button class="btn btn-blue btn-sm" onclick="gmItem('ticket', 3)">+3</button>
+          <button class="btn btn-ghost btn-sm" onclick="gmItem('ticket', -1)">−1</button>
+        </div>
+        <div class="gm-row">
+          <span class="gm-tag">🏛 凭证</span>
+          <button class="btn btn-blue btn-sm" onclick="gmItem('landmark', 1)">+1</button>
+          <button class="btn btn-blue btn-sm" onclick="gmItem('landmark', 3)">+3</button>
+          <button class="btn btn-ghost btn-sm" onclick="gmItem('landmark', -1)">−1</button>
+        </div>
+        <div class="gm-state">${itemP
+          ? `现持有：🎫 <b>${itemP.parkTickets || 0}</b> 张 ｜ 🏛 <b>${itemP.landmarkCards || 0}</b> 张`
+          : '现持有：—'}</div>
+      </div>
+
       <button class="btn btn-primary gm-back-bottom" onclick="closeModal()">返回游戏</button>
     </div>`;
 }
@@ -4393,6 +4428,12 @@ function gmTpTo(i) { socket.emit('gm:tp', i); }
 function gmSetDeck() { socket.emit('gm:deck', document.getElementById('gmDeck').value); }
 function gmClearDeck() { socket.emit('gm:deck', ''); }
 function gmDeckPreset(v) { const e = document.getElementById('gmDeck'); if (e) e.value = v; }
+/** 🎒 发道具：kind = 'ticket' | 'landmark'，count 正数发放、负数收回 */
+function gmItem(kind, count) {
+  const cur = S && S.players && S.players[S.turnIndex];
+  const fallback = gmItemTarget === null ? (cur ? cur.id : '') : gmItemTarget;
+  socket.emit('gm:item', { kind, count, targetId: fallback });
+}
 
 function openGM() {
   if (!window.MP_GM) return;                                  // 🎛 未开启（需 ?gm=1）：调试台完全不可用

@@ -3986,6 +3986,34 @@ class Room {
     this.sendState();
   }
 
+  /** 发放 / 回收道具（GM 专用）：kind = 'ticket' | 'landmark'，count 可为负（负数 = 收回）。
+   *  targetId 省略 / 空 → 当前回合玩家。
+   *  车票故意不受 PARK_TICKET_MAX 限制 —— 调试要看「满仓之后」的行为时得有办法塞进去。 */
+  gmGrantItem(playerId, { kind, count, targetId } = {}) {
+    const who = this.getPlayer(playerId);
+    if (!who) return;
+    const target = (targetId ? this.getPlayer(targetId) : null) || this.currentPlayer();
+    if (!target) return;
+    const field = kind === 'ticket' ? 'parkTickets' : kind === 'landmark' ? 'landmarkCards' : null;
+    const label = kind === 'ticket' ? '游乐场车票' : '地标凭证';
+    if (!field) return;
+    const n = Math.trunc(Number(count)) || 0;
+    if (!n) return;
+    const before = target[field] || 0;
+    target[field] = Math.max(0, Math.min(99, before + n));
+    const diff = target[field] - before;
+    if (!diff) {
+      this.io.to(this.id).emit('toast', `${target.name} 的${label}已是 ${before} 张，没变化`);
+      return;
+    }
+    const verb = diff > 0 ? '发放' : '收回';
+    this.log(
+      `🎛 ${who.name} 给 ${target.name} ${verb} ${Math.abs(diff)} 张「${label}」（现有 ${target[field]} 张）`,
+      'action'
+    );
+    this.sendState();
+  }
+
   async applyCard(p, card) {
     switch (card.type) {
       case 'money': {

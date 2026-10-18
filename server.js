@@ -463,6 +463,9 @@ io.on('connection', (socket) => {
     withRoom((room) => room.gmSetDice(joined.playerId, { d1, d2, lock, targetId })));
   socket.on('gm:tp', (idx) => withRoom((room) => room.gmTeleport(joined.playerId, Number(idx))));
   socket.on('gm:deck', (ranks) => withRoom((room) => room.gmSetDeck(joined.playerId, ranks)));
+  // gm:item 发道具：{ kind: 'ticket'|'landmark', count: ±n, targetId }；不给 targetId 则发给当前回合玩家
+  socket.on('gm:item', ({ kind, count, targetId } = {}) =>
+    withRoom((room) => room.gmGrantItem(joined.playerId, { kind, count, targetId })));
 
   socket.on('build', (idx) => withRoom((room) => room.build(joined.playerId, Number(idx))));
   socket.on('passBuild', () => withRoom((room) => room.passBuild(joined.playerId)));
