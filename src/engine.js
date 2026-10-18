@@ -17,7 +17,10 @@ const JAIL_BAIL = 50;
 const AUTO_PLAY_DELAY = Number(process.env.MP_AUTO_MS || 20000); // 掉线兜底托管的等待时间
 const MANAGED_DELAY = Number(process.env.MP_MANAGED_MS || 900);   // 主动开启托管后，AI 每步出手的间隔
 const BUILD_OFFER_MS = Number(process.env.MP_BUILD_MS || 90000); // 落点加盖提示的等待上限（避免卡住回合）
-const BUILD_PER_LANDING = 2;                             // 一次落点最多连盖几栋（含升级旅馆的那一级）
+const BUILD_PER_LANDING = 2;                             // 一次落点最多连盖几栋（地产；含升级旅馆的那一级）
+// 铁路/公用事业单次落点只能盖 1 级：它们每级是「收益 ×2」，连盖 2 次 = 单次落点跳跃 ×4，
+// 体感远猛于地产的线性加一栋（2026-10-19 用户拍板）。终局强度不变，只是成型节奏放缓。
+const buildsPerLandingOf = (tile) => (tile && tile.type === 'property' ? BUILD_PER_LANDING : 1);
 const TURN_MS = Number(process.env.MP_TURN_MS || 60000);         // 真人回合倒计时：到点自动交回合
 const TURN_EXTEND_MS = Number(process.env.MP_TURN_EXTEND_MS || 30000); // 点一次「延时」往后推多久（可反复点）
 // 买地 / 加盖面板弹出时的「补时」：保证面板至少还剩这么多时间，别刚弹出来就超时
@@ -1302,9 +1305,10 @@ class Room {
       return this.wantsBuy(p) ? this.buyProperty(p.id) : this.passProperty(p.id);
     }
 
-    // 2.5) 落点加盖决策：只在落到的这块地上盖，最多连盖 BUILD_PER_LANDING 栋
+    // 2.5) 落点加盖决策：只在落到的这块地上盖，最多连盖 buildsPerLandingOf 次
+    //（地产 2 次，铁路/公用 1 次 —— 它们每级收益 ×2，连盖跳跃太大）
     if (this.pending && this.pending.type === 'build' && this.pending.playerId === p.id) {
-      for (let i = 0; i < BUILD_PER_LANDING; i++) {
+      for (let i = 0; i < buildsPerLandingOf(BOARD[this.pending.tile]); i++) {
         if (!this.pending || this.pending.type !== 'build') break;    // build() 已收尾
         if (this.buildTimer) { clearTimeout(this.buildTimer); this.buildTimer = null; }
         const idx = this.pending.tile;
@@ -4640,7 +4644,7 @@ class Room {
     const cost = buildCostOf(tile);
     // deadline 是绝对时间戳，随 state 下发给客户端做本地倒计时（每次重新计时都会刷新）
     this.pending = {
-      type: 'build', playerId: p.id, tile: idx, cost, used, max: BUILD_PER_LANDING,
+      type: 'build', playerId: p.id, tile: idx, cost, used, max: buildsPerLandingOf(tile),
       reason: reason || null,
       deadline: Date.now() + BUILD_OFFER_MS, ms: BUILD_OFFER_MS,
     };
@@ -4648,7 +4652,7 @@ class Room {
     // 「建完」那栏必须是不带地标的裸租金（加盖会把地标拆掉），所以两个数不能共用同一个 landmark 参数
     const rentNow = this.rentAtLevel(idx, cell.houses, cell.landmark);
     const rentNext = this.rentAtLevel(idx, cell.houses + 1, 0);
-    const left = BUILD_PER_LANDING - used;
+    const left = buildsPerLandingOf(tile) - used;
     const icon = tile.type === 'railroad' ? '🚄' : tile.type === 'utility' ? '⚡' : '🏗';
 
     if (reason === 'money') {
@@ -4769,10 +4773,10 @@ class Room {
     });
     if (isHotel) this.log(`🏨 「${tile.name}」升级为旅馆！过路费 ¥${rentAfter}${bonusTag}`, 'good');
 
-    // 一次落点最多连盖 BUILD_PER_LANDING 栋：还有次数就继续给机会。
+    // 一次落点最多连盖 buildsPerLandingOf 次：还有次数就继续给机会。
     // 钱不够也把面板留着（reason='money'）：玩家能看见「还差多少」和一个抵押筹钱的入口，
     // 而不是盖完一栋就莫名其妙地结束 —— 以前这里用 canBuild 直接卡掉，最像 bug 的就是这一处。
-    if (used < BUILD_PER_LANDING) {
+    if (used < buildsPerLandingOf(tile)) {
       const why = this.buildBlockReason(p, idx);
       if (why !== 'max') {
         this.offerBuild(p, idx, used, why);
