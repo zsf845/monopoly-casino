@@ -479,6 +479,11 @@ io.on('connection', (socket) => {
   socket.on('ticket:cancel', () => withRoom((room) => room.ticketCancel(joined.playerId)));
   socket.on('ticket:buy', (sellerId) => withRoom((room) => room.ticketBuy(joined.playerId, String(sellerId))));
 
+  // 🏛 地标凭证挂牌：与车票完全同构（挂单限自己回合，撤回与成交不限回合）
+  socket.on('landmark:list', (price) => withRoom((room) => room.landmarkList(joined.playerId, Number(price))));
+  socket.on('landmark:cancel', () => withRoom((room) => room.landmarkCancel(joined.playerId)));
+  socket.on('landmark:buy', (sellerId) => withRoom((room) => room.landmarkBuy(joined.playerId, String(sellerId))));
+
   socket.on('chat', (text) => withRoom((room) => room.chat(joined.playerId, text)));
   socket.on('player:tomato', (toId, count) => withRoom((room) => room.throwTomato(joined.playerId, toId, count)));
 

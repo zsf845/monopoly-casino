@@ -162,6 +162,7 @@ const GAMBLE_EXTEND_MS = 30000;       // 下注阶段点一次「延时」往后
 // 🎫 游乐场车票（机会卡抽到的库存道具，个人信息面板里点用）
 const PARK_TICKET_MAX = 3;            // 持有上限：抽到第 4 张就折算成现金
 const PARK_TICKET_CASH = 100;         // 满仓时那张折算多少现金
+const LANDMARK_CASH = 800;            // 🏛 地标凭证的「参考价」：只给挂牌定价做提示，**不折现**（2026-10-18 用户明确要求）
 
 /* ---------------- 游乐场 · 德州扑克 ----------------
  * 规则口径（2026-10-18 用户拍板）：
@@ -293,6 +294,8 @@ class Room {
     this.listings = [];         // 挂牌出售：{ tile, sellerId, price, at }，一块地最多一条
     // 🎫 车票挂牌：{ sellerId, price, at }，**每个卖家最多一条**（挂出即从库存扣 1 张冻结在货架上）
     this.ticketListings = [];
+    // 🏛 地标凭证挂牌：结构同上，也是每个卖家最多一条（挂出即冻结 1 张）
+    this.landmarkListings = [];
     this.difficulty = DEFAULT_DIFFICULTY;   // 人机难度：'casual' | 'standard'，房主在大厅切换
     this.settlingLoan = false;  // 贷款到期强制结清进行中：挡住重复的 endTurn
     this.mode = DEFAULT_MODE;   // 对局模式：'classic' 免费停车 | 'casino' 游乐场 21 点
@@ -478,8 +481,10 @@ class Room {
       gambleExtendMs: GAMBLE_EXTEND_MS,     // 牌桌「延时」按钮一次加多少（前端文案用）
       parkTicketMax: PARK_TICKET_MAX,       // 🎫 车票持有上限（前端文案用）
       parkTicketCash: PARK_TICKET_CASH,     // 🎫 车票满仓折算价（前端定价参考用）
+      landmarkCash: LANDMARK_CASH,          // 🏛 地标凭证参考价（前端定价参考用，不做折现）
       listings: this.listings,
       ticketListings: this.ticketListings,  // 🎫 车票挂牌：{ sellerId, price, at }
+      landmarkListings: this.landmarkListings,  // 🏛 地标凭证挂牌：{ sellerId, price, at }
       board: this.board,
       logs: this.logs.slice(-60),
       chats: this.chats.slice(-60),
@@ -809,6 +814,7 @@ class Room {
     this.board = BOARD.map(() => ({ owner: null, houses: 0, mortgaged: false, landmark: 0 }));
     this.listings = [];
     this.ticketListings = [];     // 🎫 车票挂牌不带进新一局
+    this.landmarkListings = [];   // 🏛 地标凭证挂牌同样清空
     this.players.forEach((p) => {
       p.money = START_MONEY;
       p.pos = 0;
@@ -837,6 +843,7 @@ class Room {
     this.logs = [];
     this.listings = [];
     this.ticketListings = [];     // 🎫 车票挂牌一并清空
+    this.landmarkListings = [];   // 🏛 地标凭证挂牌一并清空
     this.board = BOARD.map(() => ({ owner: null, houses: 0, mortgaged: false, landmark: 0 }));
     this.players = this.players.filter((p) => !p.left);
     this.players.forEach((p) => {
@@ -901,6 +908,7 @@ class Room {
       autoTurnOnly: this.autoTurnOnly,
       listings: this.listings,
       ticketListings: this.ticketListings,
+      landmarkListings: this.landmarkListings,
       difficulty: this.difficulty,
       settlingLoan: this.settlingLoan,
       mode: this.mode,
@@ -945,6 +953,7 @@ class Room {
     r.autoTurnOnly = snap.autoTurnOnly || null;
     r.listings = snap.listings || [];
     r.ticketListings = snap.ticketListings || [];
+    r.landmarkListings = snap.landmarkListings || [];
     r.difficulty = snap.difficulty || DEFAULT_DIFFICULTY;
     r.settlingLoan = !!snap.settlingLoan;
     r.mode = snap.mode || DEFAULT_MODE;
@@ -1533,6 +1542,7 @@ class Room {
       this.phase = 'ended';
       this.listings = [];
       this.ticketListings = [];     // 🎫 终局：车票挂牌一并下架
+      this.landmarkListings = [];   // 🏛 终局：地标凭证挂牌一并下架
       this.clearTimers();
       const winner = alive[0];
       this.log(winner ? `🏆 ${winner.emoji} ${winner.name} 成为最后的地产大亨！` : '游戏结束', 'good');
@@ -4969,9 +4979,14 @@ class Room {
     return removed;
   }
 
-  /** 玩家破产 / 被踢 / 退场时，他挂的车票也要跟着下架 */
+  /**
+   * 玩家破产 / 被踢 / 退场 / 终局时，他挂的**所有道具**（车票 + 地标凭证）都要跟着下架。
+   * 只改这一处，四处调用点就一起生效，免得以后再加道具又漏一个。
+   */
   clearTicketListingsOf(playerId, refund = false) {
-    return this.clearTicketListing(playerId, refund);
+    const a = this.clearTicketListing(playerId, refund);
+    const b = this.clearLandmarkListing(playerId, refund);
+    return a || b;
   }
 
   /**
@@ -5049,6 +5064,101 @@ class Room {
     this.fx({ type: 'money', playerId: seller.id, amount: price });
     this.log(`🤝 ${buyer.name} 花 ¥${price} 从 ${seller.name} 手上买下一张「游乐场车票 🎫」`, 'good');
     this.fx({ type: 'toast', text: `🎫 ${buyer.name} 买走了 ${seller.name} 的车票`, kind: 'good' });
+    this.sendState();
+  }
+
+  /* ---------------- 🏛 地标凭证挂牌交易 ----------------
+     与车票（上面那套）完全同构，只有两点不同：
+       · 凭证**没有持有上限**，所以「买家已满 N 张」的限制不存在，现金够就能买；
+       · 参考价用 LANDMARK_CASH —— 只给定价框做提示，**不做自动折现**（用户 2026-10-18 明确要求）。
+     ---------------------------------------------------------- */
+
+  /** 某个卖家的地标凭证挂牌（没有则 null） */
+  getLandmarkListing(sellerId) {
+    return this.landmarkListings.find((l) => l.sellerId === sellerId) || null;
+  }
+
+  /** 撤下某人的凭证挂牌；refund=true 时把冻结的那张还给库存（破产 / 退场不需要） */
+  clearLandmarkListing(sellerId, refund = false) {
+    const before = this.landmarkListings.length;
+    this.landmarkListings = this.landmarkListings.filter((l) => l.sellerId !== sellerId);
+    const removed = this.landmarkListings.length !== before;
+    if (removed && refund) {
+      const p = this.getPlayer(sellerId);
+      if (p && !p.bankrupt && !p.left) p.landmarkCards = (p.landmarkCards || 0) + 1;
+    }
+    return removed;
+  }
+
+  /** 🏛 挂牌出售凭证：自己回合（`canManageAssets` 口径）+ 手里有凭证 */
+  landmarkList(sellerId, price) {
+    this.releaseAuto(sellerId);
+    const p = this.getPlayer(sellerId);
+    if (!p || this.phase !== 'playing') return;
+    if (!this.canManageAssets(p)) return this.io.to(this.id).emit('toast', '只能在自己回合挂牌出售地标凭证');
+    const val = Math.round(Number(price));
+    if (!Number.isFinite(val) || val <= 0) return this.io.to(this.id).emit('toast', '标价要大于 0');
+
+    const prev = this.getLandmarkListing(sellerId);
+    if (!prev) {
+      if (!(p.landmarkCards > 0)) return this.io.to(this.id).emit('toast', '你没有可出售的地标凭证');
+      p.landmarkCards--;                                    // 冻结一张（改价不重复扣）
+    }
+    this.landmarkListings = this.landmarkListings.filter((l) => l.sellerId !== sellerId);
+    this.landmarkListings.push({ sellerId, price: val, at: Date.now() });
+
+    this.log(`🏷 ${p.name} ${prev ? '改价' : '挂牌'}出售「地标凭证 🏛」：¥${val}`, 'action');
+    this.io.to(this.id).emit('listing:new', {
+      kind: 'landmark',
+      sellerId,
+      sellerName: p.name,
+      sellerEmoji: p.emoji,
+      price: val,
+      base: LANDMARK_CASH,
+      again: !!prev,
+    });
+    this.sendState();
+  }
+
+  /** 撤下凭证挂牌：卖家随时可撤（不用等自己回合），冻结的那张原样归还 */
+  landmarkCancel(sellerId) {
+    this.releaseAuto(sellerId);
+    if (!this.getLandmarkListing(sellerId)) return;
+    const p = this.getPlayer(sellerId);
+    this.clearLandmarkListing(sellerId, true);
+    this.log(`↩️ ${p ? p.name : '卖家'} 撤下了「地标凭证 🏛」的挂牌`, 'info');
+    this.sendState();
+  }
+
+  /** 一口价买下凭证：先到先得；买家不限回合、不限持有量，现金够即可 */
+  landmarkBuy(buyerId, sellerId) {
+    this.releaseAuto(buyerId);
+    const buyer = this.getPlayer(buyerId);
+    const l = this.getLandmarkListing(sellerId);
+    if (!buyer || !l || this.phase !== 'playing' || buyer.bankrupt || buyer.left) return;
+    if (buyerId === sellerId) return this.io.to(this.id).emit('toast', '这是你自己挂的单');
+
+    const seller = this.getPlayer(sellerId);
+    if (!seller || seller.bankrupt || seller.left) {
+      this.clearLandmarkListing(sellerId, true);            // 卖家已离场 → 挂单失效
+      this.log('⚠️ 「地标凭证」的挂牌已失效（卖家已离场）', 'warn');
+      this.sendState();
+      return;
+    }
+    if (buyer.money < l.price) {
+      return this.io.to(this.id).emit('toast', `现金不足，还差 ¥${l.price - buyer.money}`);
+    }
+
+    const price = l.price;
+    buyer.money -= price;
+    seller.money += price;
+    buyer.landmarkCards = (buyer.landmarkCards || 0) + 1;
+    this.clearLandmarkListing(sellerId);                    // 已成交 → 冻结的凭证归买家，卖家不再归还
+
+    this.fx({ type: 'money', playerId: buyer.id, amount: -price });
+    this.fx({ type: 'money', playerId: seller.id, amount: price });
+    this.log(`🤝 ${buyer.name} 花 ¥${price} 从 ${seller.name} 手上买下一张「地标凭证 🏛」`, 'good');
+    this.fx({ type: 'toast', text: `🏛 ${buyer.name} 买走了 ${seller.name} 的地标凭证`, kind: 'good' });
     this.sendState();
   }
 

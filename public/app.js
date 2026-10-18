@@ -392,6 +392,7 @@ $('#btnSound').onclick = () => {
 $('#btnSound').textContent = soundOn ? '🔊' : '🔇';
 
 $('#btnHelp').onclick = showRules;
+$('#btnItems').onclick = () => openItems();
 $('#btnMarket').onclick = () => openMarket();
 $('#btnBank').onclick = () => openBank();
 if ($('#btnBackTable')) $('#btnBackTable').onclick = () => backToTable();
@@ -741,7 +742,7 @@ function renderPlayers() {
         ${p.isBot ? '<span class="tag bot">🤖 人机</span>' : ''}
         ${p.jail ? `<span class="tag jail">监狱 ${p.jailTurns}/3</span>` : ''}
         ${p.jailCards > 0 ? `<span class="tag card">出狱卡 ×${p.jailCards}</span>` : ''}
-        ${p.parkTickets > 0 ? `<span class="tag card" title="可在个人信息面板使用">🎫 车票 ×${p.parkTickets}</span>` : ''}
+        ${p.parkTickets > 0 ? `<span class="tag card" title="在道具栏里使用或挂牌">🎫 车票 ×${p.parkTickets}</span>` : ''}
         ${p.loan ? `<span class="tag loan" title="银行贷款，还清前不能再借">🏦 欠 ${fmt(p.loan.amount)}</span>` : ''}
         ${p.shark ? `<span class="tag shark" title="高利贷，2 个回合内必须还清">🦈 欠 ${fmt(p.shark.amount)}</span>` : ''}
         ${p.isHost ? '<span class="tag">房主</span>' : ''}
@@ -846,10 +847,9 @@ function playerInfoHtml(id) {
   const canManage = canManageAssets(p);
   const tickets = p.parkTickets || 0;
   const landmarks = p.landmarkCards || 0;
-  // 🏛 可立地标的地块：自有 + 未抵押 + 能收租（地皮）。铁路 / 公用事业没有 rent 表，不参与。
-  const lmkUsable = props.filter((x) => BOARD[x.i].type === 'property' && !x.c.mortgaged);
   const tkList = ticketListingOf(p.id);      // 🎫 这个人挂着的车票（冻结的那张不在 tickets 里）
-  const ticketReason = p.id === myId && tickets > 0 ? parkTicketBlockReason(p) : null;    // null = 现在能点
+  const lmkList = landmarkListingOf(p.id);   // 🏛 这个人挂着的凭证
+  const bagCount = tickets + landmarks + (tkList ? 1 : 0) + (lmkList ? 1 : 0);
   const groups = {};
   props.forEach(({ c, i }) => {
     const t = BOARD[i];
@@ -939,20 +939,17 @@ function playerInfoHtml(id) {
     ${canManage && props.length ? '<p class="mc-sub pi-tip">👆 点任意一块地，就能<b>抵押换钱</b>、<b>赎回</b>、<b>拆房</b>、<b>挂牌出售</b>或<b>🏛 立地标</b></p>' : ''}
     ${!canManage && props.some((x) => listingOf(x.i)) ? '<p class="mc-sub pi-tip">🏷 带此标记的地正在挂牌出售，点开可以直接买下</p>' : ''}
     ${props.length ? `<div class="pi-groups">${rows}</div>` : '<p class="mc-sub">还没有任何地产</p>'}
-    ${p.id === myId && tickets > 0 ? `<p class="mc-sub pi-tip">🎫 你有 <b>${tickets}</b> 张游乐场车票（上限 ${S.parkTicketMax || 3}）${tkList ? '，另有 <b>1 张</b>已挂牌出售' : ''}${ticketReason ? ` —— 现在还不能用：${esc(ticketReason)}` : ' —— 现在就能用'}</p>` : ''}
-    ${tkList ? `<p class="mc-sub pi-tip">🏷 ${p.id === myId ? '你' : esc(p.name)} 正以 <b>${fmt(tkList.price)}</b> 出售一张游乐场车票，等买家上门；随时可撤下</p>` : ''}
-    ${p.id === myId && landmarks > 0
-      ? `<p class="mc-sub pi-tip">🏛 你有 <b>${landmarks}</b> 张地标凭证${lmkUsable.length
-        ? ` —— 点下面任意一块地就能立地标（每张让那块地的过路费 <b>×2</b>，可反复叠加）`
-        : ' —— 但你手上没有可立地标的地块（需自有、未抵押、非马路/公用），先留着'}</p>`
+    ${p.id === myId && bagCount > 0
+      ? `<p class="mc-sub pi-tip">🎒 道具：${[
+        tickets ? `🎫 车票 ×${tickets}` : '',
+        landmarks ? `🏛 地标凭证 ×${landmarks}` : '',
+        tkList ? '🎫 1 张挂牌中' : '',
+        lmkList ? '🏛 1 张挂牌中' : ''
+      ].filter(Boolean).join(' · ')} —— 在下方<b>道具栏</b>里使用或挂牌</p>`
       : ''}
     <div class="mc-actions" style="margin-top:16px">
-      ${p.id === myId && tickets > 0
-        ? `<button class="btn btn-blue" onclick="useParkTicket()"${ticketReason ? ' disabled' : ''} title="${esc(ticketReason || `立刻去游乐场（21 点 / 德州扑克任选，用后还剩 ${tickets - 1} 张）`)}">🎫 使用车票 ×${tickets}</button>`
-        : ''}
-      ${p.id === myId && tkList ? '<button class="btn btn-ghost" onclick="mgTicketCancel()">🏷 撤下车票挂牌</button>' : ''}
-      ${p.id === myId && !tkList && tickets > 0
-        ? `<button class="btn btn-good"${canManage ? '' : ' disabled'} onclick="openTicketListingForm()" title="${canManage ? '把一张车票挂牌出售（挂出后这张会冻结）' : '只能在自己回合挂牌出售车票'}">🏷 挂牌出售车票</button>`
+      ${p.id === myId && !p.bankrupt
+        ? `<button class="btn btn-primary" onclick="openItems()" title="车票与地标凭证：使用 / 挂牌出售">🎒 道具栏${bagCount ? ` · ${bagCount}` : ''}</button>`
         : ''}
       ${p.id === myId && !p.bankrupt ? '<button class="btn btn-blue" onclick="openBank()">🏦 银行</button>' : ''}
       <button class="btn btn-primary" onclick="closeModal()">知道了</button>
@@ -2365,13 +2362,18 @@ function ticketListingOf(sellerId) {
   return S && S.ticketListings ? S.ticketListings.find((l) => l.sellerId === sellerId) : null;
 }
 
-/** 🎫 车票标价相对「折算价（满仓价 ¥100）」的位置：与地块标签同一套配色 */
-function ticketVsBase(price, base) {
+/** 🏛 某个卖家的地标凭证挂牌（没有则 null）—— 同样每个卖家最多一条 */
+function landmarkListingOf(sellerId) {
+  return S && S.landmarkListings ? S.landmarkListings.find((l) => l.sellerId === sellerId) : null;
+}
+
+/** 🎫 道具标价相对参考价的位置：与地块标签同一套配色 */
+function ticketVsBase(price, base, label = '折算价') {
   const d = price - base;
   return {
     d,
     cls: d > 0 ? 'up' : d < 0 ? 'down' : 'same',
-    text: d > 0 ? `高于折算价 ¥${d}` : d < 0 ? `低于折算价 ¥${-d}` : '等于折算价',
+    text: d > 0 ? `高于${label} ¥${d}` : d < 0 ? `低于${label} ¥${-d}` : `等于${label}`,
   };
 }
 
@@ -2405,11 +2407,12 @@ function toggleAuto() {
   socket.emit('auto', !me.auto);
 }
 
-/** 顶栏市场角标：有人在卖就亮一个点（地皮 + 车票一起算） */
+/** 顶栏市场角标：有人在卖就亮一个点（地皮 + 车票 + 地标凭证一起算） */
 function renderMarketDot() {
   const nLand = S && S.listings ? S.listings.length : 0;
   const nTk = S && S.ticketListings ? S.ticketListings.length : 0;
-  const n = nLand + nTk;
+  const nLk = S && S.landmarkListings ? S.landmarkListings.length : 0;
+  const n = nLand + nTk + nLk;
   const dot = $('#marketDot');
   if (dot) dot.classList.toggle('hidden', n === 0);
   const btn = $('#btnMarket');
@@ -2479,18 +2482,44 @@ function marketHtml() {
     </div>`;
   }).join('');
 
+  // 🏛 地标凭证挂牌区（同样是库存道具，按张卖）
+  const lbase = S.landmarkCash || 800;
+  const llist = (S.landmarkListings || []).slice().sort((a, b) => a.price - b.price);
+  const lrows = llist.map((l) => {
+    const seller = S.players.find((p) => p.id === l.sellerId);
+    if (!seller) return '';
+    const mine = l.sellerId === myId;
+    const rich = !!me && me.money >= l.price;
+    const vs = ticketVsBase(l.price, l.base || lbase, '参考价');
+    return `<div class="mk-row">
+      <div class="mk-band" style="background:#a78bfa"></div>
+      <div class="mk-main">
+        <div class="mk-name">🏛 地标凭证</div>
+        <div class="mk-sub">卖家 ${seller.emoji} ${esc(seller.name)}${mine ? '（你）' : ''} · 参考价 ${fmt(l.base || lbase)}</div>
+      </div>
+      <div class="mk-price"><b>${fmt(l.price)}</b><span class="mk-tag ${vs.cls}">${vs.text}</span></div>
+      <div class="mk-act">${
+        mine
+          ? '<button class="btn btn-ghost" onclick="mgLandmarkCancel()">撤下</button>'
+          : `<button class="btn btn-good"${rich ? '' : ' disabled'} onclick="mgLandmarkBuy('${l.sellerId}')">买下</button>`
+      }</div>
+    </div>`;
+  }).join('');
+
   return `
     <h3 class="mc-title">🏷 交易市场</h3>
     <p class="mc-sub">所有人正在出售的资产 · 点「买下」立刻成交</p>
     ${list.length ? `<div class="mk-list">${rows}</div>` : '<p class="mc-sub mk-empty">现在还没有任何人在出售地产</p>'}
     <div class="mk-sec">🎫 车票</div>
     ${tlist.length ? `<div class="mk-list">${trows}</div>` : '<p class="mc-sub mk-empty">现在还没有人在出售车票</p>'}
+    <div class="mk-sec">🏛 地标凭证</div>
+    ${llist.length ? `<div class="mk-list">${lrows}</div>` : '<p class="mc-sub mk-empty">现在还没有人在出售地标凭证</p>'}
     <p class="am-note" style="margin-top:12px">
       · 卖家自己定价，谁先点「买下」谁得，<b>不用等自己回合</b>。<br>
       · 地产：<b>人机只按不高于原价收购</b>；只有无建筑、无抵押的地能挂牌。<br>
-      · 车票：<b>人机不收购</b>，只在真人之间转手；自己车票满 ${maxTk} 张时买不了。
+      · 车票 / 地标凭证：<b>人机不收购</b>，只在真人之间转手；车票满 ${maxTk} 张时买不了，凭证没有上限。
     </p>
-    <p class="mc-sub">想卖：点开<b>自己</b>的地 →「🏷 挂牌出售」；或在<b>自己</b>的信息面板里挂牌车票。</p>
+    <p class="mc-sub">想卖：点开<b>自己</b>的地 →「🏷 挂牌出售」；道具点右上角 <b>🎒 道具栏</b>（或自己头像面板里的「🎒 道具栏」）→「🏷 挂牌出售」。</p>
     <div class="mc-actions" style="margin-top:16px">
       <button class="btn btn-primary" onclick="closeModal()">关闭</button>
     </div>
@@ -2616,7 +2645,7 @@ function openTicketListingForm() {
     </div>
     <div class="mc-actions" style="margin-top:16px">
       <button class="btn btn-primary" onclick="tkConfirm()">${listing ? '更新标价' : '确认挂牌'}</button>
-      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+      <button class="btn btn-ghost" onclick="openItems()">返回道具栏</button>
     </div>
   `);
   tkNote();
@@ -2663,7 +2692,7 @@ function tkConfirm() {
   const v = Math.round(Number(input.value));
   if (!Number.isFinite(v) || v <= 0) return toast('标价要大于 0', 'bad');
   socket.emit('ticket:list', v);
-  closeModal();
+  openItems();                     // 回到道具栏，等 state 回来后 live 重绘成「已挂牌」
 }
 window.tkConfirm = tkConfirm;
 
@@ -2671,6 +2700,197 @@ function mgTicketBuy(sellerId) { socket.emit('ticket:buy', sellerId); }
 function mgTicketCancel() { socket.emit('ticket:cancel'); }
 window.mgTicketBuy = mgTicketBuy;
 window.mgTicketCancel = mgTicketCancel;
+
+/* ---- 🏛 地标凭证挂牌：与车票同一套流程（挂出冻结 1 张、改价覆盖、撤单归还） ----
+   标价无上限（凭证能让一块地永久 ×2，值多少由买卖双方自己判断）。
+   定价框同样用**普通弹窗**，不用跟随刷新的弹窗。
+   -------------------------------------------------------------------------- */
+
+function openLandmarkListingForm() {
+  if (!S) return;
+  const me = S.players.find((p) => p.id === myId);
+  if (!me) return;
+  const cards = me.landmarkCards || 0;
+  const listing = landmarkListingOf(myId);
+  if (!canManageAssets(me)) return toast('只能在自己回合挂牌出售地标凭证', 'bad');
+  if (!listing && cards <= 0) return toast('你没有可出售的地标凭证', 'bad');
+  const base = S.landmarkCash || 800;
+  const start = listing ? listing.price : base;
+  openModal(`
+    <h3 class="mc-title">🏛 ${listing ? '修改标价' : '挂牌出售地标凭证'}</h3>
+    <p class="mc-sub">地标凭证 · 参考价 ${fmt(base)} · 你手里还有 ${cards} 张可用</p>
+    <div class="lp-box">
+      <label class="lp-label">你打算卖多少钱？</label>
+      <div class="lp-input-row">
+        <span class="lp-yen">¥</span>
+        <input id="lkPrice" type="number" inputmode="numeric" min="1" value="${start}" data-base="${base}" />
+      </div>
+      <div class="lp-quick">
+        <button type="button" class="mini-btn" onclick="lkSet(${base})">参考价 ${fmt(base)}</button>
+        <button type="button" class="mini-btn" onclick="lkSet(${Math.round(base * 1.5)})">加价 50%</button>
+        <button type="button" class="mini-btn" onclick="lkSet(${base * 2})">翻倍</button>
+        <button type="button" class="mini-btn" onclick="lkSet(${Math.max(1, Math.round(base * 0.5))})">半价</button>
+      </div>
+      <p class="am-note lp-note" id="lkNote"></p>
+    </div>
+    <div class="mc-actions" style="margin-top:16px">
+      <button class="btn btn-primary" onclick="lkConfirm()">${listing ? '更新标价' : '确认挂牌'}</button>
+      <button class="btn btn-ghost" onclick="openItems()">返回道具栏</button>
+    </div>
+  `);
+  lkNote();
+  const input = $('#lkPrice');
+  if (input) {
+    input.oninput = () => lkNote();
+    input.focus();
+    input.select && input.select();
+  }
+}
+window.openLandmarkListingForm = openLandmarkListingForm;
+
+function lkNote() {
+  const input = $('#lkPrice');
+  const note = $('#lkNote');
+  if (!input || !note) return;
+  const base = Number(input.dataset.base) || 800;
+  const v = Math.round(Number(input.value));
+  if (!Number.isFinite(v) || v <= 0) {
+    note.textContent = '标价要大于 0';
+    note.className = 'am-note lp-note bad';
+    return;
+  }
+  const d = v - base;
+  note.textContent = d > 0
+    ? `比参考价高 ¥${d} —— 标价无上限，愿意接的人自然会买`
+    : d === 0 ? '正好等于参考价'
+      : `比参考价便宜 ¥${-d}`;
+  note.className = 'am-note lp-note ' + (d > 0 ? 'warn' : 'good');
+}
+window.lkNote = lkNote;
+
+function lkSet(v) {
+  const input = $('#lkPrice');
+  if (!input) return;
+  input.value = v;
+  lkNote();
+}
+window.lkSet = lkSet;
+
+function lkConfirm() {
+  const input = $('#lkPrice');
+  if (!input) return;
+  const v = Math.round(Number(input.value));
+  if (!Number.isFinite(v) || v <= 0) return toast('标价要大于 0', 'bad');
+  socket.emit('landmark:list', v);
+  openItems();                     // 回到道具栏，等 state 回来后 live 重绘成「已挂牌」
+}
+window.lkConfirm = lkConfirm;
+
+function mgLandmarkBuy(sellerId) { socket.emit('landmark:buy', sellerId); }
+function mgLandmarkCancel() { socket.emit('landmark:cancel'); }
+window.mgLandmarkBuy = mgLandmarkBuy;
+window.mgLandmarkCancel = mgLandmarkCancel;
+
+/* =========================================================
+   🎒 道具栏：车票 + 地标凭证的唯一操作入口
+   —— 打开位置从「个人信息面板里的车票按钮」搬到这里（2026-10-18 用户要求）。
+   两样东西都能**在里面直接使用**，也都能**挂牌出售 / 改价 / 撤回**。
+   弹窗跟随 state 刷新（挂牌定价另有普通弹窗，输入框不会被冲掉）。
+   ========================================================= */
+
+function openItems() {
+  if (!S) return;
+  openModalLive(() => itemsHtml());
+}
+window.openItems = openItems;
+
+function itemsHtml() {
+  const me = S.players.find((p) => p.id === myId);
+  if (!me) return '<p class="mc-sub">玩家已离开房间</p>';
+
+  const canManage = canManageAssets(me);
+  const tickets = me.parkTickets || 0;
+  const cards = me.landmarkCards || 0;
+  const maxTk = S.parkTicketMax || 3;
+  const tBase = S.parkTicketCash || 100;
+  const lBase = S.landmarkCash || 800;
+  const tList = ticketListingOf(myId);        // 挂牌中 = 冻结 1 张，不在库存里
+  const lList = landmarkListingOf(myId);
+  const tkWhy = tickets > 0 ? parkTicketBlockReason(me) : '没有车票';
+  // 🏛 可立地标的地块：自有 + 未抵押 + 有 rent 表（地皮；铁路 / 公用事业不算）
+  const lmkTiles = S.board.map((c, i) => ({ c, i }))
+    .filter((x) => x.c.owner === myId && BOARD[x.i].type === 'property' && !x.c.mortgaged);
+
+  const ticketSec = `
+    <div class="it-sec">
+      <div class="it-head">
+        <span class="it-ico">🎫</span>
+        <div class="it-txt">
+          <div class="it-name">游乐场车票 <b>×${tickets + (tList ? 1 : 0)}</b></div>
+          <div class="it-sub">上限 ${maxTk} 张 · 折算价 ${fmt(tBase)} · 掷骰前使用，直接把你送进游乐场</div>
+        </div>
+      </div>
+      <div class="it-acts">
+        ${tickets > 0 ? `<button class="btn btn-blue btn-sm" onclick="useParkTicket()"${tkWhy ? ' disabled' : ''} title="${esc(tkWhy || '立刻去游乐场（21 点 / 德州扑克任选）')}">🎡 立刻去游乐场</button>` : ''}
+        ${tList
+          ? `<button class="btn btn-good btn-sm"${canManage ? '' : ' disabled'} title="${canManage ? '修改这张的标价' : '只能在自己回合改价'}" onclick="openTicketListingForm()">✎ 改价 ${fmt(tList.price)}</button>
+             <button class="btn btn-ghost btn-sm" onclick="mgTicketCancel()">↩ 撤回挂牌</button>`
+          : `<button class="btn btn-good btn-sm"${(canManage && tickets > 0) ? '' : ' disabled'} title="${canManage ? (tickets > 0 ? '挂出一张，成交后钱直接到账' : '没有可挂的车票') : '只能在自己回合挂牌'}" onclick="openTicketListingForm()">🏷 挂牌出售</button>`}
+      </div>
+      ${tList
+        ? `<p class="am-note good">已挂牌 ${fmt(tList.price)} —— 冻结 1 张在货架上，随时可撤回</p>`
+        : (tickets > 0 ? `<p class="am-note">${tkWhy ? `现在还不能用：${esc(tkWhy)}` : '本回合还没掷骰，现在就能用'}</p>` : '')}
+    </div>`;
+
+  const tileBtns = lmkTiles.map(({ c, i }) => {
+    const t = BOARD[i];
+    const now = rentAt(t, c, myId);
+    const lmk = c.landmark || 0;
+    const badge = c.houses === 5 ? ' 🏨' : c.houses > 0 ? ' ' + '🏠'.repeat(c.houses) : '';
+    const clickable = canManage && cards > 0;
+    return `<button class="it-tile"${clickable ? '' : ' disabled'} onclick="mgLandmark('${myId}',${i})" title="${clickable ? `立一层地标：过路费 ${fmt(now)} → ${fmt(now * 2)}` : '只能在自己回合、且有凭证时使用'}">
+      <span class="it-tile-top"><b>${esc(t.short)}</b>${badge}${lmk > 0 ? `<em>🏛${lmk}</em>` : ''}</span>
+      <span class="it-tile-rent">${fmt(now)}<i>→</i><b>${fmt(now * 2)}</b></span>
+    </button>`;
+  }).join('');
+
+  const lmkSec = `
+    <div class="it-sec">
+      <div class="it-head">
+        <span class="it-ico">🏛</span>
+        <div class="it-txt">
+          <div class="it-name">地标凭证 <b>×${cards + (lList ? 1 : 0)}</b></div>
+          <div class="it-sub">每张让一块自有地皮的过路费 <b>×2</b>，可反复叠加、无上限 · 加盖会清空层数</div>
+        </div>
+      </div>
+      ${cards > 0
+        ? (lmkTiles.length
+          ? `<p class="it-label">点一块地，立刻立一层地标${canManage ? '（选谁就是谁，不用踩到那块地）' : '（要等自己回合）'}</p>
+             <div class="it-tiles">${tileBtns}</div>`
+          : '<p class="am-note">你手上没有可立地标的地块 —— 需要自有、未抵押的地皮（铁路和公用事业不行）</p>')
+        : '<p class="am-note">还没有凭证 —— 踩「机会」格有机会抽到（与车票等概率）</p>'}
+      <div class="it-acts">
+        ${lList
+          ? `<button class="btn btn-good btn-sm"${canManage ? '' : ' disabled'} title="${canManage ? '修改这张的标价' : '只能在自己回合改价'}" onclick="openLandmarkListingForm()">✎ 改价 ${fmt(lList.price)}</button>
+             <button class="btn btn-ghost btn-sm" onclick="mgLandmarkCancel()">↩ 撤回挂牌</button>`
+          : `<button class="btn btn-good btn-sm"${(canManage && cards > 0) ? '' : ' disabled'} title="${canManage ? (cards > 0 ? '挂出一张，成交后钱直接到账' : '没有可挂的凭证') : '只能在自己回合挂牌'}" onclick="openLandmarkListingForm()">🏷 挂牌出售</button>`}
+      </div>
+      ${lList ? `<p class="am-note good">已挂牌 ${fmt(lList.price)} —— 冻结 1 张在货架上，随时可撤回</p>` : ''}
+    </div>`;
+
+  const empty = !tickets && !cards && !tList && !lList;
+
+  return `
+    <h3 class="mc-title">🎒 道具栏</h3>
+    <p class="mc-sub">车票与地标凭证都在这里<b>使用</b>或<b>挂牌出售</b>；挂牌 = 先冻一张在货架上，谁先买谁得</p>
+    ${empty ? '<p class="mc-sub">现在还没有道具 —— 踩「机会」格有机会抽到车票和地标凭证</p>' : ''}
+    <div class="it-wrap">${ticketSec}${lmkSec}</div>
+    <p class="am-note">· 车票：<b>自己回合、掷骰前</b>才能用；挂牌与撤单不限回合（挂单限自己回合）。<br>· 地标凭证：<b>自己回合任意时刻</b>都能用，选一块自有且未抵押的地皮立即生效，每张 ×2 可叠加；<b>加盖会拆掉地标</b>，建议先盖满旅馆再立。</p>
+    <div class="mc-actions" style="margin-top:16px">
+      <button class="btn btn-primary" onclick="closeModal()">关闭</button>
+    </div>
+  `;
+}
 
 /** 筹钱面板里的「挂牌卖地」：只有一块可挂就直接开定价框，多块先让你挑一块 */
 function openDebtListing() {
@@ -2756,8 +2976,9 @@ function paintNoticeBuy(n) {
   const have = me ? me.money : 0;
   const price = n.info.price;
   const isTicket = n.info.kind === 'ticket';
+  const isLmk = n.info.kind === 'landmark';
   const maxTk = (S && S.parkTicketMax) || 3;
-  // 🎫 车票：自己满仓时先卡住 —— 买了也放不下，会被折算掉
+  // 🎫 车票：自己满仓时先卡住 —— 买了也放不下，会被折算掉（凭证没有上限，不用查）
   if (isTicket && me && (me.parkTickets || 0) >= maxTk) {
     b.disabled = true;
     b.textContent = `车票已满 ${maxTk} 张`;
@@ -2767,7 +2988,7 @@ function paintNoticeBuy(n) {
   if (have >= price) {
     b.disabled = false;
     b.textContent = `买下 ${fmt(price)}`;
-    b.title = isTicket ? '立刻按标价买下这张车票' : '立刻按标价买下这块地';
+    b.title = isTicket ? '立刻按标价买下这张车票' : isLmk ? '立刻按标价买下这张地标凭证' : '立刻按标价买下这块地';
   } else {
     b.disabled = true;
     b.textContent = `还差 ${fmt(price - have)}`;
@@ -2782,12 +3003,18 @@ function showListingNotice(info) {
   if (S.phase !== 'playing' || !$('#game') || $('#game').classList.contains('hidden')) return;
 
   const isTicket = info.kind === 'ticket';
+  const isLmk = info.kind === 'landmark';
   let key, name, color, vs;
   if (isTicket) {
     key = 'T' + info.sellerId;                            // 每个卖家一条车票挂牌 → 用卖家 id 做 key
     name = '游乐场车票 🎫';
     color = '#f5c451';
     vs = ticketVsBase(info.price, info.base || S.parkTicketCash || 100);
+  } else if (isLmk) {
+    key = 'K' + info.sellerId;
+    name = '地标凭证 🏛';
+    color = '#a78bfa';
+    vs = ticketVsBase(info.price, info.base || S.landmarkCash || 800, '参考价');
   } else {
     const t = BOARD[info.tile];
     if (!t) return;
@@ -2801,7 +3028,7 @@ function showListingNotice(info) {
   const card = el('div', 'ln-card');
   card.innerHTML = `
     <span class="ln-band" style="background:${color}"></span>
-    <div class="ln-top"><span class="ln-tag">${isTicket ? '🎫' : '🏷'} 有人挂牌出售</span>${info.again ? '<span class="ln-again">改了价</span>' : ''}</div>
+    <div class="ln-top"><span class="ln-tag">${isTicket ? '🎫' : isLmk ? '🏛' : '🏷'} 有人挂牌出售</span>${info.again ? '<span class="ln-again">改了价</span>' : ''}</div>
     <div class="ln-name">${esc(name)}</div>
     <div class="ln-sub">${info.sellerEmoji || '👤'} ${esc(info.sellerName)} · 标价 <b>${fmt(info.price)}</b></div>
     <div class="ln-vs mk-tag ${vs.cls}">${vs.text}</div>
@@ -2816,6 +3043,7 @@ function showListingNotice(info) {
   card.querySelector('.ln-go').onclick = () => { closeNotice(key); openMarket(); };
   card.querySelector('.ln-buy').onclick = () => {
     if (isTicket) socket.emit('ticket:buy', info.sellerId);
+    else if (isLmk) socket.emit('landmark:buy', info.sellerId);
     else socket.emit('listing:buy', info.tile);
     closeNotice(key);
   };

@@ -801,6 +801,40 @@ input { font-family: inherit; }
   font-size: 12px; font-weight: 800; color: var(--muted); letter-spacing: .5px;
 }
 
+/* ------- 🎒 道具栏（车票 / 地标凭证：使用 + 挂牌） ------- */
+.it-wrap { display: flex; flex-direction: column; gap: 11px; margin-top: 14px; }
+.it-sec {
+  padding: 12px 13px; border-radius: 13px;
+  background: var(--panel); border: 1px solid var(--line);
+}
+.it-head { display: flex; gap: 10px; align-items: flex-start; }
+.it-ico { font-size: 21px; line-height: 1.15; flex: 0 0 auto; }
+.it-txt { flex: 1 1 auto; min-width: 0; }
+.it-name { font-size: 13.5px; font-weight: 700; color: var(--text); }
+.it-name b { color: var(--gold); margin-left: 4px; font-variant-numeric: tabular-nums; }
+.it-sub { font-size: 11.5px; color: var(--muted); line-height: 1.65; margin-top: 3px; }
+.it-sub b { color: #e7eefc; }
+.it-acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 11px; }
+.it-label { font-size: 11.5px; color: var(--muted); margin: 11px 0 7px; }
+.it-tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.it-tile {
+  display: flex; flex-direction: column; gap: 4px; padding: 8px 10px;
+  border-radius: 10px; text-align: left; font: inherit; color: inherit; cursor: pointer;
+  background: rgba(255, 255, 255, .05); border: 1px solid var(--line);
+  transition: border-color .15s, background .15s, transform .12s;
+}
+.it-tile:hover:not(:disabled) { border-color: rgba(245, 196, 81, .55); background: rgba(245, 196, 81, .1); }
+.it-tile:active:not(:disabled) { transform: scale(.985); }
+.it-tile:disabled { opacity: .45; cursor: not-allowed; }
+.it-tile-top { display: flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--text); }
+.it-tile-top em { font-style: normal; font-size: 10.5px; color: var(--gold); }
+.it-tile-rent {
+  display: flex; align-items: center; gap: 4px;
+  font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.it-tile-rent i { font-style: normal; color: #6b7c9c; }
+.it-tile-rent b { color: #7ff0c0; }
+
 /* 资产页里的挂牌 / 买入区块 */
 .am-sell {
   margin-top: 14px; padding: 11px 12px; border-radius: 12px;
