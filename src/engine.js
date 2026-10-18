@@ -171,7 +171,7 @@ const LANDMARK_CASH = 800;            // 🏛 地标凭证的「参考价」：�
  *   · 支持全下 + 边池（`src/poker.js` 的 distributePots 负责分层）；
  *   · **不抽水**，奖池沿用 21 点那边累计的余额；
  *   · 每桌 3 手，单手净赚 > 0 记 1 把胜局，赢 2 把领走奖池（对齐 21 点节奏）；
- *   · 人不够时：只有 1 个真人可玩才补 1 个 AI（单挑，AI 坐大盲位）；有 2 个以上真人就是纯真人桌。
+ *   · 庄家 AI「陈刀仔」**常驻**（哪怕满桌真人）：真人输掉的筹码要有去处，否则奖池永远是 0。
  */
 const POKER_SB = 50;                  // 小盲
 const POKER_BB = 100;                 // 大盲（也是最小加注增量）
@@ -181,6 +181,9 @@ const POKER_ACTION_MS = 25000;        // 每次决策 25 秒（到点自动过�
 const POKER_RESULT_MS = 20000;        // 摊牌结算后停留多久再开下一手
 const POKER_BOT_STACK = 2000;         // 🏦 庄家筹码的**下限**：实际每手开牌前补到「盖得住最富真人」（pokerBankroll）
 const POKER_BOT_MS = 1400;            // AI 思考时长（给玩家一点节奏感）
+// 庄家 AI 的名字：**只用于德扑庄家座**（house bot）。棋盘上那个普通机器人「阿飞」是另一个角色，
+// 名字池在 BOTS 里，不跟这里联动。
+const POKER_HOUSE_NAME = '🤖 陈刀仔';
 const POKER_EXTEND_MS = 30000;        // 「延时」按钮一次把本次行动时间往后推多少（可反复点）
 // 🤖 座位不设「桌位上限」：房间能进多少人就能上多少人（MAX_PLAYERS），
 //    再**额外**留一座给庄家 AI —— 所以常量 = 真人数上限 + 1，而不是一个固定小桌。
@@ -2873,7 +2876,7 @@ class Room {
 
   pokerName(seat) {
     if (!seat) return '玩家';
-    if (seat.isBot) return seat.botName || '🤖 阿飞';
+    if (seat.isBot) return seat.botName || POKER_HOUSE_NAME;
     const p = this.getPlayer(seat.playerId);
     return p ? p.name : '玩家';
   }
@@ -3077,7 +3080,7 @@ class Room {
     //    没有一路流进「游乐场奖池」的通道 —— 玩家输多少，奖池都永远是 0。
     //    AI 赢的净部分由 pokerSettle 直接记进 this.pot，相当于 21 点里的庄家。
     seats.push({
-      playerId: 'ai:poker', isBot: true, house: true, botName: '🤖 阿飞', stack: POKER_BOT_STACK,
+      playerId: 'ai:poker', isBot: true, house: true, botName: POKER_HOUSE_NAME, stack: POKER_BOT_STACK,
       hole: [], folded: false, allIn: false, bet: 0, total: 0, acted: false, lastAction: null,
       sitOut: false, seatNo: seats.length,
     });
@@ -3115,8 +3118,8 @@ class Room {
     const humanCount = seats.filter((s) => !s.isBot).length;
     this.log(
       humanCount > 1
-        ? `🤖 庄家「阿飞」入座（${humanCount} 位真人 + 1 位庄家）—— 它赢走的筹码进游乐场奖池`
-        : '🤖 场上只有你一个能玩的真人 —— 庄家「阿飞」上桌陪你单挑，它赢走的筹码进游乐场奖池',
+        ? `🤖 庄家「陈刀仔」入座（${humanCount} 位真人 + 1 位庄家）—— 它赢走的筹码进游乐场奖池`
+        : '🤖 场上只有你一个能玩的真人 —— 庄家「陈刀仔」上桌陪你单挑，它赢走的筹码进游乐场奖池',
       'info'
     );
     this.pokerStartHand(this.pending);

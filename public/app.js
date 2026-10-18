@@ -3920,7 +3920,7 @@ function pokerHtml() {
   } else if (!mySeat) {
     actions = myCash >= 1
       ? `<div class="mc-actions"><button class="btn btn-blue" onclick="pkJoin()">♠ 入座</button></div>
-         <div class="bj-quick">庄家「🤖 阿飞」常驻 · 这一手打完即可参与${shortOfChips
+         <div class="bj-quick">庄家「🤖 陈刀仔」常驻 · 这一手打完即可参与${shortOfChips
            ? `（现在现金 ${fmt(myCash)} 不足小盲 ${fmt(sb)}，可以先坐下等筹钱）` : ''}</div>`
       : `<div class="bj-quick">手上没有现金 —— 先回棋盘筹钱，再回来入座</div>`;
   } else if (mySeat.folded) {
