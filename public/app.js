@@ -1280,7 +1280,7 @@ function assetManageHtml(playerId, idx) {
             : null;
       acts.push(actBtn(
         `🏛 立地标 ×${nextMult < 10000 ? nextMult : Math.round(nextMult / 1000) + 'k'}`,
-        'btn-blue', `mgLandmark('${p.id}',${idx})`, why
+        'btn-blue', `openLandmarkConfirm(${idx},'asset')`, why
       ));
     }
   }
@@ -1379,6 +1379,71 @@ function mgMortgage(playerId, idx) { socket.emit('mortgage', idx); }
 /** 🏛 立地标：服务端校验（自己回合 / 自有 / 未抵押 / 有凭证），这里只发指令 */
 function mgLandmark(playerId, idx) { socket.emit('landmark:use', idx); }
 window.mgLandmark = mgLandmark;
+
+/**
+ * 🏛 立地标前的确认框。
+ * 一次点击就永久改租金、还烧掉一张稀缺凭证，而且「立完之后再盖房」会把地标整片拆掉、
+ * 得从零一层层重立 —— 这个后果必须在扣掉凭证**之前**说清楚，不能点一下就过去。
+ * @param {number} idx  地块下标
+ * @param {string} back 'items' = 回到道具栏，'asset' = 回到地块详情，空 = 直接关
+ */
+function openLandmarkConfirm(idx, back) {
+  const me = S && S.players.find((p) => p.id === myId);
+  const cell = S && S.board[idx];
+  const t = BOARD[idx];
+  if (!me || !cell || !t) return;
+  const cards = me.landmarkCards || 0;
+  const why = !canManageAssets(me) ? '只能在自己回合立地标'
+    : cell.owner !== myId ? '这不是你的地'
+      : t.type !== 'property' ? '铁路和公用事业不能立地标'
+        : cell.mortgaged ? '抵押中的地块要先赎回，才能立地标'
+          : cards <= 0 ? '没有地标凭证（踩「机会」格有机会抽到）'
+            : null;
+  if (why) return toast(why, 'bad');
+
+  const lv = Math.min(cell.houses || 0, MAX_LEVEL);
+  const lmk = Math.max(0, Math.floor(Number(cell.landmark) || 0));
+  const now = rentAt(t, cell, myId);
+  const next = now * 2;
+  const full = ownsWholeGroup(t, myId);
+  const hotel = lv === MAX_LEVEL;
+  openModal(`
+    <h3 class="mc-title">🏛 立地标 · ${esc(t.name)}</h3>
+    <p class="mc-sub">消耗 <b>1 张</b>地标凭证，把这块地的过路费 <b>永久 ×2</b>（可反复叠加，无上限）</p>
+    <div class="mc-rows">
+      <div class="mc-row"><span>当前档位</span><b>${LEVEL_NAME[lv]}${full ? '　已集齐整组' : ''}</b></div>
+      <div class="mc-row"><span>当前过路费</span><b>${fmt(now)}${lmk ? `　🏛 ${lmk} 层（×${lmFactor(cell)}）` : ''}</b></div>
+      <div class="mc-row mc-row-next"><span>立完这一层</span><b>${fmt(next)}（×${lmFactor(cell) * 2}）</b></div>
+      <div class="mc-row"><span>凭证库存</span><b>${cards} 张　→　立完剩 ${cards - 1} 张</b></div>
+    </div>
+    <p class="it-warn">⚠️ <b>立完地标之后再盖房，就得从零开始。</b>
+      这块地一旦加盖（加 1 栋房、或把 4 栋升成旅馆都算），${lmk > 0 ? `现有 <b>${lmk} 层</b>` : '立好的'}地标会被<b>全部拆掉</b>，
+      过路费直接跌回裸租金，想再要只能重新拿凭证一层层立。</p>
+    <p class="am-note">${hotel
+      ? '这块地已经是旅馆，档位封顶 —— 立完就不会再有加盖把地标拆掉。'
+      : `建议：<b>先把旅馆盖满再立地标</b>。现在还是「${LEVEL_NAME[lv]}」，立完再升级等于白扔一张凭证。`}</p>
+    <div class="mc-actions" style="margin-top:16px">
+      <button class="btn btn-primary" onclick="mgLandmarkConfirm(${idx},'${back || ''}')">确认立地标（-1 张）</button>
+      <button class="btn btn-ghost" onclick="lmkBack('${back || ''}',${idx})">取消</button>
+    </div>
+  `);
+}
+window.openLandmarkConfirm = openLandmarkConfirm;
+
+/** 确认后回到来源面板（道具栏 / 地块详情）：数字会跟着刷新，方便继续叠加 */
+function mgLandmarkConfirm(idx, back) {
+  socket.emit('landmark:use', idx);
+  lmkBack(back, idx);
+}
+window.mgLandmarkConfirm = mgLandmarkConfirm;
+
+/** 取消 / 确认后的回跳：items = 道具栏，asset = 地块详情，其它 = 关掉弹窗 */
+function lmkBack(back, idx) {
+  if (back === 'items') return openItems();
+  if (back === 'asset' && idx != null) return openAssetManage(myId, idx);
+  closeModal();
+}
+window.lmkBack = lmkBack;
 function mgUnmortgage(playerId, idx) { socket.emit('unmortgage', idx); }
 window.openPlayerInfo = openPlayerInfo;
 window.openAssetManage = openAssetManage;
@@ -1711,7 +1776,7 @@ function renderActionBar() {
         (broke ? `　<b class="ab-lack">还差 ${fmt(short)}</b>` : '') + `</span>` +
       `<span class="ab-meta ab-limit">本次还可盖 ${left} 栋</span>` +
       (lostLmk > 0
-        ? `<span class="ab-meta ab-lack">🏛 这块地立了 ${lostLmk} 层地标（现在 ×${lmFactor(cell)}），加盖会把地标全部拆掉 —— 建完只剩裸租金</span>`
+        ? `<span class="ab-meta ab-lack">🏛 这块地立了 ${lostLmk} 层地标（现在 ×${lmFactor(cell)}），加盖会把地标全部拆掉、要从零重新立 —— 建完只剩裸租金</span>`
         : '') +
       (moot
         ? `<span class="ab-meta ab-lack">「${esc(t.name)}」已经不能加盖了（被抵押 / 已易主），这次机会作废</span>`
@@ -2848,7 +2913,7 @@ function itemsHtml() {
     const lmk = c.landmark || 0;
     const badge = c.houses === 5 ? ' 🏨' : c.houses > 0 ? ' ' + '🏠'.repeat(c.houses) : '';
     const clickable = canManage && cards > 0;
-    return `<button class="it-tile"${clickable ? '' : ' disabled'} onclick="mgLandmark('${myId}',${i})" title="${clickable ? `立一层地标：过路费 ${fmt(now)} → ${fmt(now * 2)}` : '只能在自己回合、且有凭证时使用'}">
+    return `<button class="it-tile"${clickable ? '' : ' disabled'} onclick="openLandmarkConfirm(${i},'items')" title="${clickable ? `立一层地标：过路费 ${fmt(now)} → ${fmt(now * 2)}（立完再盖房，地标要从零重立）` : '只能在自己回合、且有凭证时使用'}">
       <span class="it-tile-top"><b>${esc(t.short)}</b>${badge}${lmk > 0 ? `<em>🏛${lmk}</em>` : ''}</span>
       <span class="it-tile-rent">${fmt(now)}<i>→</i><b>${fmt(now * 2)}</b></span>
     </button>`;
@@ -2860,12 +2925,13 @@ function itemsHtml() {
         <span class="it-ico">🏛</span>
         <div class="it-txt">
           <div class="it-name">地标凭证 <b>×${cards + (lList ? 1 : 0)}</b></div>
-          <div class="it-sub">每张让一块自有地皮的过路费 <b>×2</b>，可反复叠加、无上限 · 加盖会清空层数</div>
+          <div class="it-sub">每张让一块自有地皮的过路费 <b>×2</b>，可反复叠加、无上限 · <b>立完再盖房，地标要从零重立</b></div>
         </div>
       </div>
       ${cards > 0
         ? (lmkTiles.length
-          ? `<p class="it-label">点一块地，立刻立一层地标${canManage ? '（选谁就是谁，不用踩到那块地）' : '（要等自己回合）'}</p>
+          ? `<p class="it-label">点一块地 → <b>确认后</b>才立一层（选谁就是谁，不用踩到那块地）</p>
+             <p class="it-warn sm">⚠️ 立完地标再盖房，这块地的地标会全部拆掉，得从零重立 —— 想省凭证就先盖满旅馆再立。</p>
              <div class="it-tiles">${tileBtns}</div>`
           : '<p class="am-note">你手上没有可立地标的地块 —— 需要自有、未抵押的地皮（铁路和公用事业不行）</p>')
         : '<p class="am-note">还没有凭证 —— 踩「机会」格有机会抽到（与车票等概率）</p>'}
@@ -2885,7 +2951,7 @@ function itemsHtml() {
     <p class="mc-sub">车票与地标凭证都在这里<b>使用</b>或<b>挂牌出售</b>；挂牌 = 先冻一张在货架上，谁先买谁得</p>
     ${empty ? '<p class="mc-sub">现在还没有道具 —— 踩「机会」格有机会抽到车票和地标凭证</p>' : ''}
     <div class="it-wrap">${ticketSec}${lmkSec}</div>
-    <p class="am-note">· 车票：<b>自己回合、掷骰前</b>才能用；挂牌与撤单不限回合（挂单限自己回合）。<br>· 地标凭证：<b>自己回合任意时刻</b>都能用，选一块自有且未抵押的地皮立即生效，每张 ×2 可叠加；<b>加盖会拆掉地标</b>，建议先盖满旅馆再立。</p>
+    <p class="am-note">· 车票：<b>自己回合、掷骰前</b>才能用；挂牌与撤单不限回合（挂单限自己回合）。<br>· 地标凭证：<b>自己回合任意时刻</b>都能用，选一块自有且未抵押的地皮、<b>点确认后</b>才生效，每张 ×2 可叠加；<b>立完再盖房 = 地标全部拆掉、要从零重新立</b>，建议先盖满旅馆再立。</p>
     <div class="mc-actions" style="margin-top:16px">
       <button class="btn btn-primary" onclick="closeModal()">关闭</button>
     </div>
