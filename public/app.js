@@ -3812,6 +3812,8 @@ function pkRaiseDraft() {
   pkBetDraft = null;
 }
 function pkNext() { socket.emit('poker:next'); }
+/** 桌主点「开始第 1 手」：结束准备窗口，立刻投盲注发牌（不点也会在窗口到点自动开始） */
+function pkBegin() { pokerDismissed = false; socket.emit('poker:begin'); }
 function pkJoin() { pokerDismissed = false; socket.emit('poker:join'); }
 /** 本手观战 / 参战（对标 21 点的「本把旁观」）：true = 这手不下注，false = 回到牌局 */
 function pkSitOut(on) { socket.emit('poker:sitout', !!on); }
@@ -3849,7 +3851,7 @@ function pkAway() {
 window.pkAct = pkAct; window.pkRaise = pkRaise; window.pkNext = pkNext;
 window.pkJoin = pkJoin; window.pkCloseTable = pkCloseTable; window.pkLeave = pkLeave;
 window.pkExtend = pkExtend; window.pkDraft = pkDraft; window.pkRaiseDraft = pkRaiseDraft;
-window.pkAway = pkAway; window.pkSitOut = pkSitOut;
+window.pkAway = pkAway; window.pkSitOut = pkSitOut; window.pkBegin = pkBegin;
 
 function pokerHtml() {
   const g = S && S.pending;
@@ -3950,7 +3952,24 @@ function pokerHtml() {
   const bottomBar = `<div class="mc-actions pk-bar">${sitOutBtn}${awayBtn}${showLeave ? leaveBtn : ''}</div>`;
 
   let actions = '';
-  if (g.phase === 'result') {
+  if (g.phase === 'ready') {
+    // 🎬 准备窗口（2026-10-18 用户要求，对齐 21 点「自己按下去才扣钱」）：
+    //    桌摆好但**没投盲注**，桌主可以提前开始；其他人趁这段时间入座，窗口到点自动开手。
+    //    ⚠️ 秒数别写进这里 —— 这段文案只在 state 重绘时更新，会僵在某个数字上；
+    //       实时秒数由顶部计时条（ticker 每 250ms）负责。
+    if (host) {
+      actions = `<div class="mc-actions"><button class="btn btn-gold" onclick="pkBegin()">♠ 开始第 1 手</button></div>
+        <div class="bj-quick">点下去才投盲注发牌（小盲 ${fmt(sb)} / 大盲 ${fmt(bb)}）—— 顶栏倒计时走完也会自动开始</div>`;
+    } else if (mySeat) {
+      actions = `<div class="bj-quick">♠ 已入座 —— 等 <b>${esc(hostName)}</b> 开局；顶栏倒计时走完会自动开始</div>`;
+    } else {
+      actions = myCash >= 1
+        ? `<div class="mc-actions"><button class="btn btn-blue" onclick="pkJoin()">♠ 入座</button></div>
+           <div class="bj-quick">牌桌刚摆好，现在坐下就能赶上第一手${shortOfChips
+             ? `（现金 ${fmt(myCash)} 不足小盲 ${fmt(sb)}，先坐着等筹钱）` : ''}</div>`
+        : `<div class="bj-quick">手上没有现金 —— 先回棋盘筹钱，再回来入座</div>`;
+    }
+  } else if (g.phase === 'result') {
     if (g.done) {
       actions = host
         ? `<div class="mc-actions"><button class="btn btn-gold" onclick="pkCloseTable()">散场</button></div>`
@@ -4056,7 +4075,9 @@ function pokerHtml() {
   return `
     <div class="bj-wrap">
       <h3 class="bj-title">♠ 游乐场 · 德州扑克</h3>
-      <div class="bj-meta">第 ${g.handNo}/${g.maxHands} 手 · 盲注 ${fmt(g.sb)} / ${fmt(g.bb)} · 奖池 ${fmt(S.pot)}</div>
+      <div class="bj-meta">${g.phase === 'ready'
+        ? `准备中 · 盲注 ${fmt(g.sb)} / ${fmt(g.bb)} · 奖池 ${fmt(S.pot)}`
+        : `第 ${g.handNo}/${g.maxHands} 手 · 盲注 ${fmt(g.sb)} / ${fmt(g.bb)} · 奖池 ${fmt(S.pot)}`}</div>
       <div class="bj-meta">桌主已赢 <b>${g.ownerWins || 0}/${g.needWins}</b> 手${(g.ownerWins || 0) >= g.needWins ? ' · 已领奖' : ' · 赢满即可领奖池'} · 我的现金 ${fmt(me ? me.money : 0)}</div>
       <div class="bj-timerrow">
         <div class="bj-timer"><span id="pkTimerFill"></span></div>

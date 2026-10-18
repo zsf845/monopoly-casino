@@ -191,6 +191,10 @@ const POKER_MAX_SEATS = MAX_PLAYERS + 1;
 // 桌上凑不够 2 个有筹码的人时，牌桌**不散场**，停下来等筹钱（和 21 点下注期同一个窗口长度）。
 // 到了还没筹到才兜底散场 —— 否则「all in 输光」会直接把没打完的手数和桌上的奖池一起吞掉。
 const POKER_WAIT_MS = 90000;
+// 摆好桌之后的「准备窗口」：桌主在座的这一刻**不投盲注、不发牌**，等他点「开始第 1 手」；
+// 其他人趁这 30 秒入座（以前一点德扑就开手，房间里的人根本来不及坐进来）。
+// 到点不管点没点都自动开手 —— 这期间回合计时是挂起的，不兜底会把整局卡死。
+const POKER_READY_MS = 30000;
 
 /**
  * 🚌 命运「发财车」的动态概率 —— **浴缸形：两端高、中间低**。
@@ -3103,7 +3107,7 @@ class Room {
       ownerWins: 0,
       sb: POKER_SB,
       bb: POKER_BB,
-      phase: 'play',
+      phase: 'ready',         // ready = 桌摆好了、还没投盲注（等桌主点开始 / 30 秒兜底）
       results: null,
       observers: [],          // 本手观战的座位（sitOut=true，不参与这一手）
       deadline: 0,
@@ -3122,7 +3126,29 @@ class Room {
         : '🤖 场上只有你一个能玩的真人 —— 庄家「陈刀仔」上桌陪你单挑，它赢走的筹码进游乐场奖池',
       'info'
     );
-    this.pokerStartHand(this.pending);
+    // 🎬 不立刻发牌：先摆 30 秒「准备窗口」—— 一来玩家能看清盲注和座位再决定，二来房间里
+    //    其他真人有机会坐下来（旧行为是一点德扑就开手，别人永远赶不上第一手）。
+    this.refreshGambleTimer(POKER_READY_MS);
+    this.log(
+      `🎬 牌桌摆好了 —— 点「开始第 1 手」就发牌，${Math.round(POKER_READY_MS / 1000)} 秒后自动开始；` +
+      `其他人趁现在入座还能赶上第一手`,
+      'info'
+    );
+    this.sendState();
+  }
+
+  /**
+   * 桌主点「开始第 1 手」：准备窗口提前结束，立刻投盲注发牌。
+   * 时间到也会走同一条路（见 timeoutPoker）—— 所以桌主掉线/走神不会把牌桌卡死。
+   */
+  pokerBegin(playerId) {
+    this.releaseAutoIfCurrent(playerId);
+    const g = this.pending;
+    if (!g || g.type !== 'poker' || g.phase !== 'ready') return;
+    if (playerId !== g.ownerId) {
+      return this.io.to(this.id).emit('toast', '等桌主开局 —— 你也可以先坐下，时间到会自动开始');
+    }
+    this.pokerStartHand(g);
   }
 
   /** 入座（只有两手之间能坐进来，发牌中途不插人） */
@@ -3136,8 +3162,8 @@ class Room {
       return this.io.to(p.socketId || this.id).emit('toast', `⛔ 你现在不能入座：${this.whyNotPlayable(p) || '当前状态不允许'}`);
     }
     if (this.pokerSeatOf(playerId)) return;
-    // 「等筹钱」阶段桌上没在发牌，随时可以坐回来
-    if (g.phase !== 'result' && g.phase !== 'broke') {
+    // 「等筹钱」/ 准备开局阶段桌上没在发牌，随时可以坐进来
+    if (g.phase !== 'result' && g.phase !== 'broke' && g.phase !== 'ready') {
       return this.io.to(this.id).emit('toast', '这一手正在进行，等这手打完再入座');
     }
     // 一元钱都没有的人先别给座位：坐下也开不了手，只会占着位子等倒计时。
@@ -3801,6 +3827,10 @@ class Room {
   timeoutPoker() {
     const g = this.pending;
     if (!g || g.type !== 'poker') return;
+    if (g.phase === 'ready') {
+      // 准备窗口到点：桌主没点也开始（这期间回合计时挂起，不兜底就整局卡死）
+      return this.pokerStartHand(g);
+    }
     if (g.phase === 'broke') {
       // 筹钱窗口到了：凑齐了就接着打完剩下的手数，还凑不齐才兜底散场
       const ready = g.seats.filter((s) => this.pokerStack(s) > 0);
