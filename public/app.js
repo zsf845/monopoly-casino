@@ -42,7 +42,8 @@ let sharkDraft = null;    // 🦈 高利贷输入框草稿
 
 const tileEls = [];
 const tokenEls = {};
-const buildEls = [];      // 🏠 建筑标记（棋盘中央内侧那一圈），按地块索引缓存
+const buildEls = [];      // 🏠 建筑标记（画在地块色带里），按地块索引缓存
+const lmkEls = [];        // 🏛 地标牌（画在棋盘内侧、紧贴地块），按地块索引缓存
 const vpos = {};          // 视觉位置（用于动画）
 const animating = new Set();
 let boardBuilt = false;
@@ -615,7 +616,7 @@ function buildBoard() {  const wrap = $('#tiles');
     tileEls[t.i] = e;
   });
   boardBuilt = true;
-  requestAnimationFrame(() => { positionTokens(); positionBuildings(); });
+  requestAnimationFrame(() => { positionTokens(); positionLandmarks(); });
 }
 
 function updateBoard() {
@@ -634,30 +635,31 @@ function updateBoard() {
     e.classList.toggle('mortgaged', !!cell.mortgaged);
     e.classList.toggle('listed', !!listingOf(i));
 
-    // 建筑：画在棋盘中央内侧、贴着各自地块的那一圈空地上（4 栋房排 2×2），
-    // 不占格子的色块 —— 色块只有 42×15，塞不下房子 + 地标牌。
+    // 建筑：回到地皮的色带（色块）里 —— 底/顶边横着排、左/右边竖着排，
+    // 4 栋房正好铺满一格，旅馆一栋大的。⛔ 别塞 emoji（色带只有一条窄带）。
     const lmk = Math.max(0, Math.floor(Number(cell.landmark) || 0));
     let bd = buildEls[i];
     if (cell.houses > 0) {
       if (!bd) {
-        bd = el('div', 'bld');
-        $('#buildLayer').appendChild(bd);
+        bd = el('div', 'houses');
+        e.appendChild(bd);
         buildEls[i] = bd;
       }
       const t = BOARD[i];
       if (t.type === 'property') {
-        // 地产：4 栋房排 2×2 / 旅馆一栋大的
-        bd.classList.remove('facility');
+        // 地产：4 栋房排成一排 / 旅馆一栋大的
         const hotel = cell.houses >= 5;
         bd.classList.toggle('hotel', hotel);
+        bd.classList.remove('fac');
         const want = hotel ? 1 : cell.houses;
-        if (bd.children.length !== want) {
+        if (bd.children.length !== want || (bd.dataset.k || '') !== (hotel ? 'h' : 'n' + want)) {
+          bd.dataset.k = hotel ? 'h' : 'n' + want;
           bd.innerHTML = Array.from({ length: want }, () => `<i class="${hotel ? 'ht' : ''}"></i>`).join('');
         }
       } else {
-        // 🚄 铁路扩能 / ⚡ 公用扩容：一个图标 + 等级数字（3 个 emoji 并排会盖住中央空地）
+        // 🚄 铁路扩能 / ⚡ 公用扩容：一个图标 + 等级数字（色带里只放得下这一种写法）
         const label = `${t.type === 'railroad' ? '🚄' : '⚡'}${cell.houses}`;
-        bd.classList.add('facility');
+        bd.classList.add('fac');
         bd.classList.remove('hotel');
         if (bd.dataset.k !== label) {
           bd.dataset.k = label;
@@ -668,17 +670,24 @@ function updateBoard() {
       bd.remove();
       delete buildEls[i];
     }
-    // 🏛 地标角标：「🏛×N」金色小牌，贴在格子色带的一角（挂牌 🏷 已挪到左上避开）
-    const oldLmk = e.querySelector('.lmk');
-    if (oldLmk) oldLmk.remove();
+    // 🏛 地标牌：「🏛×N」金色小牌，画在棋盘内侧、紧贴地块（不再占格子的色带）
+    let le = lmkEls[i];
     if (lmk > 0) {
-      const b = el('span', 'lmk', `🏛${lmLabel(cell)}`);
-      b.title = `地标 ${lmk} 层：这块地的过路费 ×${lmFactor(cell)}`;
-      e.appendChild(b);
+      if (!le) {
+        le = el('div', 'lmk');
+        $('#lmkLayer').appendChild(le);
+        lmkEls[i] = le;
+      }
+      const txt = `🏛${lmLabel(cell)}`;
+      if (le.textContent !== txt) le.textContent = txt;
+      le.title = `地标 ${lmk} 层：这块地的过路费 ×${lmFactor(cell)}`;
+    } else if (le) {
+      le.remove();
+      delete lmkEls[i];
     }
     e.classList.toggle('hasLandmark', lmk > 0);
   });
-  positionBuildings();
+  positionLandmarks();
 
   // 高亮当前待处理的地块（购买 / 加盖）
   $$('#tiles .tile.hl').forEach((x) => x.classList.remove('hl'));
@@ -687,25 +696,27 @@ function updateBoard() {
   }
 }
 
-/** 🏠 把建筑标记摆到「棋盘中央内侧、贴着地块」的位置（4 栋房 2×2、旅馆一栋大的）。
- *  这些标记不属于格子 DOM —— 格子有 overflow:hidden，飘不出格子边缘；
- *  所以统一画在 #buildLayer 上，按地块的 bounding rect 反推坐标。 */
-function positionBuildings() {
+/** 🏛 把地标牌摆到「棋盘内侧、紧贴地块」的位置。
+ *  这些牌子不属于格子 DOM —— 格子有 overflow:hidden，飘不出格子边缘；
+ *  所以统一画在 #lmkLayer 上，按地块的 bounding rect 反推坐标。
+ *  朝向跟着地块走：底边挂在色带上沿、顶边挂在色带下沿（横放居中）；
+ *  左边挂在色带右侧、右边挂在色带左侧（垂直居中）—— 沿边自然排成一行/一列，拐角不会互相压。 */
+function positionLandmarks() {
   if (!S || !boardBuilt) return;
   const boardRect = $('#board').getBoundingClientRect();
-  buildEls.forEach((e, i) => {
+  lmkEls.forEach((e, i) => {
     const tile = tileEls[i];
     if (!e || !tile) return;
     const r = tile.getBoundingClientRect();
     let x = r.left - boardRect.left + r.width / 2;
     let y = r.top - boardRect.top + r.height / 2;
-    const D = 13;                  // 离地块内缘的距离：让 2×2 的房子组整组落在格子外（中央那圈空地）
+    let tx = '-50%', ty = '-50%';
     const side = tile.dataset.side;
-    if (side === 'bottom') y = r.top - boardRect.top - D;         // 底边格子 → 往中心（上）
-    else if (side === 'top') y = r.bottom - boardRect.top + D;    // 顶边格子 → 往中心（下）
-    else if (side === 'left') x = r.right - boardRect.left + D;   // 左边格子 → 往中心（右）
-    else if (side === 'right') x = r.left - boardRect.left - D;   // 右边格子 → 往中心（左）
-    e.style.transform = `translate(${x}px, ${y}px) translate(-50%, -50%)`;
+    if (side === 'bottom') { y = r.top - boardRect.top - 2; ty = '-100%'; }
+    else if (side === 'top') { y = r.bottom - boardRect.top + 2; ty = '0'; }
+    else if (side === 'left') { x = r.right - boardRect.left + 2; tx = '0'; }
+    else if (side === 'right') { x = r.left - boardRect.left - 2; tx = '-100%'; }
+    e.style.transform = `translate(${x}px, ${y}px) translate(${tx}, ${ty})`;
   });
 }
 
@@ -735,7 +746,7 @@ function syncTokens() {
     e.classList.toggle('turn', !!cur && cur.id === pid && S.phase === 'playing');
   });
   positionTokens();
-  positionBuildings();
+  positionLandmarks();
 }
 
 function positionTokens() {
@@ -4891,11 +4902,12 @@ socket.on('game:start', () => {
   boardBuilt = false;
   $('#tiles').innerHTML = '';
   $('#tokenLayer').innerHTML = '';
-  $('#buildLayer').innerHTML = '';
+  $('#lmkLayer').innerHTML = '';
   Object.keys(tokenEls).forEach((k) => delete tokenEls[k]);
   buildEls.length = 0;
+  lmkEls.length = 0;
   buildBoard();
-  requestAnimationFrame(() => { positionTokens(); positionBuildings(); });
+  requestAnimationFrame(() => { positionTokens(); positionLandmarks(); });
   sfx.win();
 });
 
@@ -5147,7 +5159,7 @@ function fitBoard() {
   const size = Math.floor(Math.min(w, h));
   board.style.width = size + 'px';
   board.style.height = size + 'px';
-  requestAnimationFrame(() => { scaleTiles(); positionTokens(); positionBuildings(); });
+  requestAnimationFrame(() => { scaleTiles(); positionTokens(); positionLandmarks(); });
 }
 
 /** 地块文字跟着棋盘等比放大。

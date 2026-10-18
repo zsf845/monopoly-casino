@@ -483,60 +483,63 @@ input { font-family: inherit; }
   50% { box-shadow: 0 0 0 6px rgba(245,196,81,0), inset 0 0 20px rgba(245,196,81,.45); }
 }
 
-/* ------- 建筑（房子 / 旅馆）-------
-   ⚠️ 房子**不再画在格子的色块上**（色块只有 42×15，塞 4 个房子 + 🏛 牌必爆），
-   而是画在棋盘中央内侧、紧贴各自地块的那一圈空地上，4 栋房排 2×2。
-   位置由 JS 的 positionBuildings() 算，这里只管造型。 */
-#buildLayer { position: absolute; inset: 0; pointer-events: none; z-index: 5; }
-.bld {
-  position: absolute; left: 0; top: 0;
-  display: flex; flex-wrap: wrap; gap: 2px;
+/* ------- 建筑（房子 / 旅馆）：画在地皮的色带（色块）里 -------
+   色带 = 格子朝内那侧 20% 的窄条：底/顶边是横条、左/右边是竖条，
+   房子就跟着色带的方向排（横的横排、竖的竖排），4 栋房刚好铺满一格，旅馆一栋大的。
+   ⚠️ 色带本身是 .t-band，这里用叠在它上面的绝对定位层，别往格子色块外溢 ——
+   格子是 overflow:hidden，越界会被直接裁掉。 */
+.houses {
+  position: absolute; z-index: 2; pointer-events: none;
+  display: flex; gap: calc(1.2px * var(--tscale, 1));
   justify-content: center; align-items: center;
-  width: 20px;                       /* 9×2 + 2 gap：4 栋房正好排成 2×2，不足 4 栋时整行居中 */
-  will-change: transform;
 }
+.tile[data-side="bottom"] .houses,
+.tile:not([data-side]) .houses { top: 0; left: 2px; right: 2px; height: 20%; }
+.tile[data-side="top"] .houses { bottom: 0; left: 2px; right: 2px; height: 20%; }
+.tile[data-side="left"] .houses { right: 0; top: 2px; bottom: 2px; width: 20%; flex-direction: column; }
+.tile[data-side="right"] .houses { left: 0; top: 2px; bottom: 2px; width: 20%; flex-direction: column; }
+
 /* 小房子剪影：屋顶三角 + 屋身，比 emoji 清晰、颜色可控 */
-.bld i {
-  width: 9px; height: 9px; display: block;
-  background: #4ade80;
+.houses i {
+  width: calc(4.6px * var(--tscale, 1)); height: calc(4.6px * var(--tscale, 1));
+  display: block; background: #4ade80;
   clip-path: polygon(50% 0%, 100% 40%, 86% 40%, 86% 100%, 14% 100%, 14% 40%, 0% 40%);
-  filter: drop-shadow(0 0 3px rgba(74,222,128,.9));
+  filter: drop-shadow(0 0 calc(2px * var(--tscale, 1)) rgba(74,222,128,.9));
 }
-/* 旅馆：一栋明显更大的红房子（只有一栋，宽度自适应） */
-.bld.hotel { width: auto; }
-.bld i.ht {
-  width: 20px; height: 20px;
+/* 旅馆：一栋明显更大的红房子（只有一栋） */
+.houses.hotel { gap: 0; }
+.houses i.ht {
+  width: calc(11px * var(--tscale, 1)); height: calc(11px * var(--tscale, 1));
   background: #f87171;
   clip-path: polygon(50% 0%, 100% 38%, 88% 38%, 88% 100%, 12% 100%, 12% 38%, 0% 38%);
-  filter: drop-shadow(0 0 4px rgba(248,113,113,.95));
+  filter: drop-shadow(0 0 calc(3px * var(--tscale, 1)) rgba(248,113,113,.95));
 }
-/* 🚄 铁路扩能 / ⚡ 公用扩容：一个图标 + 等级数字（如「🚄3」）。
-   3 个 emoji 并排会盖住棋盘中央空地，所以这里不做「一栋一个」的排布。 */
-.bld.facility { width: auto; }
-.bld.facility i {
-  width: auto; height: auto;
+/* 🚄 铁路扩能 / ⚡ 公用扩容：一个图标 + 等级数字（色带里只放得下这一种写法） */
+.houses.fac { gap: 0; }
+.houses.fac i {
+  width: auto; height: auto; display: block;
   background: none; clip-path: none; filter: none;
-  font-size: 13px; line-height: 1; font-style: normal; font-weight: 800;
-  color: #e2e8f0;
-  text-shadow: 0 0 4px rgba(0,0,0,.85);
+  font-size: calc(8px * var(--tscale, 1)); line-height: 1; font-style: normal; font-weight: 800;
+  color: #f8fafc; text-shadow: 0 0 3px rgba(0,0,0,.9);
 }
+/* 左/右边色带是一条竖窄条：图标和数字只能上下摞着放 */
+.tile[data-side="left"] .houses.fac i,
+.tile[data-side="right"] .houses.fac i { writing-mode: vertical-rl; text-orientation: upright; letter-spacing: -.5px; }
 
-/* 🏛 地标角标：金色「🏛×N」小牌，贴在格子的角标带上。
-   ⚠️ 它是 .tile 的直接子元素（房子已经搬到中央空地，这里不会再被挤） */
-.tile > .lmk {
-  position: absolute; z-index: 3; pointer-events: none;
-  font-size: calc(8px * var(--tscale, 1)); line-height: calc(10px * var(--tscale, 1)); font-weight: 900;
-  padding: 0 calc(2.5px * var(--tscale, 1)); border-radius: 3px;
+/* ------- 🏛 地标牌：金色「🏛×N」，画在棋盘内侧、紧挨着地块 -------
+   位置由 JS 的 positionLandmarks() 按地块 rect 反推：
+   底/顶边挂在色带外侧居中（横排），左/右边挂在色带外侧垂直居中（沿边竖着排一列）。
+   ⚠️ 它不属于格子 DOM —— 格子 overflow:hidden，牌子必须放独立图层才飘得出去。 */
+#lmkLayer { position: absolute; inset: 0; pointer-events: none; z-index: 5; }
+.lmk {
+  position: absolute; left: 0; top: 0; will-change: transform;
+  font-size: calc(8.5px * var(--tscale, 1)); line-height: calc(12px * var(--tscale, 1)); font-weight: 900;
+  padding: 0 calc(3px * var(--tscale, 1)); border-radius: calc(3px * var(--tscale, 1));
   color: #2a1b02; letter-spacing: .2px; white-space: nowrap;
   background: linear-gradient(180deg, #ffe08a, #f59e0b);
-  box-shadow: 0 0 7px rgba(245,158,11,.95);
+  box-shadow: 0 0 7px rgba(245,158,11,.95), inset 0 0 0 1px rgba(255,224,138,.45);
   font-variant-numeric: tabular-nums;
 }
-.tile[data-side="bottom"] > .lmk,
-.tile:not([data-side]) > .lmk { top: 1px; right: 2px; }
-.tile[data-side="top"] > .lmk { bottom: 1px; right: 2px; }
-.tile[data-side="left"] > .lmk { bottom: 1px; right: 1px; }
-.tile[data-side="right"] > .lmk { bottom: 1px; right: 1px; }
 
 .tile.hasLandmark { outline: 2px solid rgba(245,158,11,.8); outline-offset: -2px; }
 
@@ -1311,13 +1314,12 @@ input { font-family: inherit; }
   .tile[data-side="right"] .t-name.long { letter-spacing: -.1em; }
 
   .token { width: 21px; height: 21px; margin: -10.5px 0 0 -10.5px; font-size: 12px; }
-  .bld { gap: 1.5px; width: 16px; }
-  .bld.hotel { width: auto; }
-  .bld i { width: 7px; height: 7px; }
-  .bld i.ht { width: 15px; height: 15px; }
-  .bld.facility { width: auto; }
-  .bld.facility i { font-size: 11px; }
-  .tile > .lmk { font-size: calc(7px * var(--tscale, 1)); line-height: calc(9px * var(--tscale, 1)); padding: 0 calc(1.5px * var(--tscale, 1)); border-radius: 2px; }
+  /* 窄屏：色带本身只有几像素高，房子/地标牌整体再收一档（尺寸已经跟着 --tscale 走） */
+  .houses { gap: 1px; }
+  .houses i { width: 3.6px; height: 3.6px; }
+  .houses i.ht { width: 8px; height: 8px; }
+  .houses.fac i { font-size: 7px; }
+  .lmk { font-size: 7px; line-height: 10px; padding: 0 2px; border-radius: 2px; }
 
   /* 棋盘中心收一收，别挤占格子 */
   .dice-area { margin: 8px 0 7px; gap: 9px; }
