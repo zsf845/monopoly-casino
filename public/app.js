@@ -3753,7 +3753,7 @@ function pokerHtml() {
         ${botPotIn > 0 ? `<div class="pk-jackpot">🏦 庄家赢走的 ${fmt(botPotIn)} 已进游乐场奖池（现 ${fmt(S.pot)}）</div>` : ''}
         <div class="bj-row pk-board">${board}</div>
       </div>
-      <div class="bj-seats">${seats}</div>
+      <div class="bj-seats pk-seats">${seats}</div>
       ${actions}
       ${awayRow}
     </div>`;

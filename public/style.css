@@ -1690,3 +1690,8 @@ html.gm-off #btnGM { display: none !important; }
 /* 常驻的「回棋盘筹钱」入口：不抢主按钮的视觉，但始终在场 */
 .pk-away-row { display: flex; justify-content: center; margin-top: 10px; }
 .pk-away-btn { font-size: 12.5px; padding: 7px 16px; border-radius: 10px; }
+/* 座位不设上限（最多 8 真人 + 庄家）：人一多就横向铺开，别把弹窗拉成一条长蛇 */
+.pk-seats { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 8px; }
+.pk-seats .pk-seat { min-width: 0; }
+.pk-seats .bj-seat-head { gap: 4px; }
+.pk-seats .bj-who { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
