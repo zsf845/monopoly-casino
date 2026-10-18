@@ -499,11 +499,62 @@ const TILE_META = {
 const LEVEL_NAME = ['无建筑', '1 栋房', '2 栋房', '3 栋房', '4 栋房', '旅馆'];
 const MAX_LEVEL = 5;
 
-/** 某地块当前的过路费：集齐整个街区时，所有档位（含旅馆）都翻倍 */
-function rentAt(tile, cell, ownerId) {
-  if (!tile || !tile.rent) return 0;
-  const lv = Math.min(cell && cell.houses ? cell.houses : 0, MAX_LEVEL);
-  return tile.rent[lv] * lmFactor(cell) * (ownsWholeGroup(tile, ownerId) ? 2 : 1);
+/* 🚄 铁路 / ⚡ 公用事业（与服务端 src/board.js **同口径**，改一边必须改另一边）
+ * 铁路每条 0~3 级扩能（每级 ¥200），公用每家 0~3 级扩容（每级 ¥150），每级 +100%；
+ * 两者的地标封顶 2 层（地产无上限）。等级同样存在 cell.houses。 */
+const RAILROAD_RENT = [0, 50, 100, 200, 400];
+const UTILITY_MULT = [0, 15, 40];
+const RAIL_UPGRADE_MAX = 3;
+const RAIL_UPGRADE_COST = 200;
+const UTIL_UPGRADE_MAX = 3;
+const UTIL_UPGRADE_COST = 150;
+const RAIL_LANDMARK_MAX = 2;
+const RAIL_LEVEL_NAME = ['未扩能', '1 级', '2 级', '3 级'];
+
+/** 该地块的等级上限：地产 5（4 房 + 旅馆），铁路 / 公用事业 3（扩能 / 扩容） */
+const maxLevelOf = (t) => (!t ? 0
+  : t.type === 'railroad' ? RAIL_UPGRADE_MAX
+  : t.type === 'utility' ? UTIL_UPGRADE_MAX : 5);
+
+/** 等级文案：地产「1 栋房 / 旅馆」，铁路/公用「1 级 / 未扩能」 */
+function levelLabel(t, lv) {
+  const n = Math.max(0, Math.min(Number(lv) || 0, maxLevelOf(t)));
+  return t && t.type === 'property' ? LEVEL_NAME[n] : (RAIL_LEVEL_NAME[n] || '');
+}
+
+/** 🚄 铁路 / ⚡ 公用事业的地标层数上限（地产无上限，只受服务端防溢出约束） */
+const landmarkCapOf = (t) => (t && t.type === 'property' ? Infinity : RAIL_LANDMARK_MAX);
+
+/** 该地块盖一级的单价（铁路扩能 / 公用扩容 / 地产建房） */
+const buildCostOf = (t) => (!t ? 0
+  : t.type === 'railroad' ? RAIL_UPGRADE_COST
+  : t.type === 'utility' ? UTIL_UPGRADE_COST
+  : (GROUPS[t.group] ? GROUPS[t.group].houseCost : 0));
+
+/** 是不是「地皮」（可盖房）/「设施」（可扩能）—— 两类都支持加盖面板 */
+const canBuildOn = (t) => !!t && (t.type === 'property' || t.type === 'railroad' || t.type === 'utility');
+
+/** 某玩家名下同类资产数量（铁路 4 条 / 公用 2 家） */
+function ownedCount(type, ownerId) {
+  if (!ownerId) return 0;
+  return BOARD.filter((x) => x.type === type && (S.board[x.i] || {}).owner === ownerId).length;
+}
+
+/** 某地块当前的过路费：地产集齐整组所有档位翻倍；铁路/公用按持有数取档 × 扩能等级 */
+function rentAt(tile, cell, ownerId, diceSum = 7) {
+  if (!tile || !cell) return 0;
+  const lv = Math.max(0, Math.min(cell.houses || 0, maxLevelOf(tile)));
+  const lm = lmFactor(cell);
+  if (tile.type === 'railroad') {
+    const base = RAILROAD_RENT[Math.min(ownedCount('railroad', ownerId), RAILROAD_RENT.length - 1)] || 0;
+    return base * (1 + lv) * lm;
+  }
+  if (tile.type === 'utility') {
+    const base = UTILITY_MULT[Math.min(ownedCount('utility', ownerId), UTILITY_MULT.length - 1)] || 0;
+    return base * (1 + lv) * lm * diceSum;
+  }
+  if (!tile.rent) return 0;
+  return tile.rent[lv] * lm * (ownsWholeGroup(tile, ownerId) ? 2 : 1);
 }
 
 /** 🏛 地标倍数：每层 ×2（与服务端 board.js rentOf 同口径，渲染和数据必须一致） */
@@ -593,11 +644,25 @@ function updateBoard() {
         $('#buildLayer').appendChild(bd);
         buildEls[i] = bd;
       }
-      const hotel = cell.houses >= 5;
-      bd.classList.toggle('hotel', hotel);
-      const want = hotel ? 1 : cell.houses;
-      if (bd.children.length !== want) {
-        bd.innerHTML = Array.from({ length: want }, () => `<i class="${hotel ? 'ht' : ''}"></i>`).join('');
+      const t = BOARD[i];
+      if (t.type === 'property') {
+        // 地产：4 栋房排 2×2 / 旅馆一栋大的
+        bd.classList.remove('facility');
+        const hotel = cell.houses >= 5;
+        bd.classList.toggle('hotel', hotel);
+        const want = hotel ? 1 : cell.houses;
+        if (bd.children.length !== want) {
+          bd.innerHTML = Array.from({ length: want }, () => `<i class="${hotel ? 'ht' : ''}"></i>`).join('');
+        }
+      } else {
+        // 🚄 铁路扩能 / ⚡ 公用扩容：一个图标 + 等级数字（3 个 emoji 并排会盖住中央空地）
+        const label = `${t.type === 'railroad' ? '🚄' : '⚡'}${cell.houses}`;
+        bd.classList.add('facility');
+        bd.classList.remove('hotel');
+        if (bd.dataset.k !== label) {
+          bd.dataset.k = label;
+          bd.innerHTML = `<i>${label}</i>`;
+        }
       }
     } else if (bd) {
       bd.remove();
@@ -744,8 +809,14 @@ function renderPlayers() {
       const t = BOARD[i];
       let badge = '';
       let hcls = '';
-      if (c.houses === 5) { badge = ' 🏨'; hcls = ' has-hotel'; }
-      else if (c.houses > 0) { badge = ' ' + '🏠'.repeat(c.houses); hcls = ' has-house'; }
+      if (t.type === 'property') {
+        if (c.houses === 5) { badge = ' 🏨'; hcls = ' has-hotel'; }
+        else if (c.houses > 0) { badge = ' ' + '🏠'.repeat(c.houses); hcls = ' has-house'; }
+      } else if (c.houses > 0) {
+        // 🚄 铁路扩能 / ⚡ 公用扩容：图标 + 等级数字，与棋盘中央的标记同口径
+        badge = ` ${t.type === 'railroad' ? '🚄' : '⚡'}${c.houses}`;
+        hcls = ' has-house';
+      }
       return `<div class="prop-chip${c.mortgaged ? ' mort' : ''}${hcls}" style="--pc:${t.color || '#64748b'}" title="${t.short}">${t.short}${badge}</div>`;
     }).join('');
 
@@ -809,8 +880,16 @@ const mortgageValue = (t) => Math.floor(t.price / 2);
  * 用整数运算：`price * 0.55` 在 price=100 时会因浮点误差算出 56，正确值是 55。
  */
 const redeemCost = (t) => Math.ceil((t.price * 11) / 20);
-/** 拆一级回收多少：建筑费的一半 */
-const demolishRefund = (t) => Math.floor(GROUPS[t.group].houseCost / 2);
+/** 拆一级回收多少：建筑费（铁路扩能 / 公用扩容同理）的一半 */
+const demolishRefund = (t) => Math.floor(buildCostOf(t) / 2);
+
+/** 等级徽章（列表 / 气泡 / 弹窗通用）：地产 🏨 / 🏠×N，铁路 🚄N，公用 ⚡N */
+function levelBadge(t, cell) {
+  const n = (cell && cell.houses) || 0;
+  if (n <= 0) return '';
+  if (!t || t.type === 'property') return n === 5 ? ' 🏨' : ' ' + '🏠'.repeat(n);
+  return ` ${t.type === 'railroad' ? '🚄' : '⚡'}${n}`;
+}
 
 /** 只有「自己的面板 + 自己的回合 + 对局进行中」才允许动资产；
  *  例外：坐在 21 点牌桌上的人要临时凑赌本，无论轮不轮到他都放行（与服务端 canManageAssets 对齐） */
@@ -844,7 +923,7 @@ function parkTicketBlockReason(p) {
 function mortgageBlockReason(idx) {
   const t = BOARD[idx], cell = S.board[idx];
   if (!t || !cell || cell.mortgaged) return '已抵押';
-  if (cell.houses > 0) return '先拆掉这块地上的建筑';
+  if (cell.houses > 0) return t.type === 'property' ? '先拆掉这块地上的建筑' : '先拆掉这块地上的扩能';
   // 只看自己名下同街区的地：别人在同一街区的楼不该挡着你抵押
   if (t.group && BOARD.filter((x) => x.group === t.group).some((x) => x.i !== idx && (S.board[x.i] || {}).owner === myId && (S.board[x.i] || {}).houses > 0)) {
     return '你在同街区还有带建筑的地，先拆完';
@@ -855,7 +934,7 @@ function mortgageBlockReason(idx) {
 /** 与服务端 sellHouse() 的守卫保持一致，仅用于交互提示（已取消同街区均衡限制） */
 function demolishBlockReason(idx) {
   const t = BOARD[idx], cell = S.board[idx];
-  if (!t || !cell || t.type !== 'property' || cell.houses <= 0) return '没有可拆的建筑';
+  if (!t || !cell || !canBuildOn(t) || cell.houses <= 0) return '没有可拆的建筑';
   return null;
 }
 
@@ -895,7 +974,7 @@ function playerInfoHtml(id) {
 
   const rows = Object.values(groups).map((g) => {
     const items = g.items.map(({ c, t, i }) => {
-      const badge = c.houses === 5 ? ' 🏨' : c.houses > 0 ? ' ' + '🏠'.repeat(c.houses) : '';
+      const badge = levelBadge(t, c);
       const lmTag = (c.landmark || 0) > 0 ? ` 🏛${lmLabel(c)}` : '';
       const listed = !!listingOf(i);
       const clickable = canManage || listed;      // 别人挂出来的地也能点开，直接在详情里买下
@@ -927,7 +1006,7 @@ function playerInfoHtml(id) {
   const cashable = props.reduce((sum, { c, i }) => {
     const t = BOARD[i];
     let v = 0;
-    if (t.type === 'property') v += demolishRefund(t) * c.houses;
+    if (canBuildOn(t)) v += demolishRefund(t) * c.houses;
     if (!c.mortgaged) v += mortgageValue(t);
     return sum + v;
   }, 0);
@@ -1266,6 +1345,7 @@ function assetManageHtml(playerId, idx) {
   const canManage = canManageAssets(p);
   const lv = cell.houses;
   const isProp = t.type === 'property';
+  const buildable = canBuildOn(t);                 // 地产 / 铁路 / 公用事业都能「盖一级」
   const label = t.group ? GROUPS[t.group].label : (t.type === 'railroad' ? '铁路' : '公用事业');
   const color = t.group ? GROUPS[t.group].color : '#64748b';
   // 街区进度 + 整组加成：过路费必须走 rentAt（集齐整组后所有档位都是双倍），
@@ -1273,17 +1353,19 @@ function assetManageHtml(playerId, idx) {
   const groupMem = isProp ? BOARD.filter((x) => x.group === t.group) : [];
   const groupOwned = groupMem.filter((x) => (S.board[x.i] || {}).owner === cell.owner).length;
   const groupFull = !!cell.owner && groupMem.length > 0 && groupOwned === groupMem.length;
-  const rentNow = isProp ? rentAt(t, cell, cell.owner) : null;
+  const rentNow = buildable ? rentAt(t, cell, cell.owner) : null;
   const lmk = Math.max(0, Math.floor(Number(cell.landmark) || 0));
   const myCards = (S.players.find((x) => x.id === myId) || {}).landmarkCards || 0;
 
   const rowsHtml = [
     `<div class="mc-row"><span>${isProp ? '所属街区' : '类型'}</span><b>${label}</b></div>`,
     isProp ? `<div class="mc-row"><span>街区进度</span><b>${groupOwned}/${groupMem.length}${groupFull ? '　<span class="up">已集齐</span>' : ''}</b></div>` : '',
-    isProp ? `<div class="mc-row"><span>当前等级</span><b>${LEVEL_NAME[lv]}</b></div>` : '',
-    isProp ? `<div class="mc-row"><span>当前过路费</span><b>${fmt(rentNow)}</b></div>` : '',
-    isProp && lmk > 0
-      ? `<div class="mc-row"><span>🏛 地标</span><b class="up">${lmk} 层 · 过路费 ×${lmFactor(cell)}</b></div>`
+    buildable ? `<div class="mc-row"><span>当前等级</span><b>${levelLabel(t, lv)}${buildable && lv >= maxLevelOf(t) ? '　<span class="up">已封顶</span>' : ''}</b></div>` : '',
+    buildable
+      ? `<div class="mc-row"><span>当前过路费</span><b>${fmt(rentNow)}${t.type === 'utility' ? '（按 7 点估，实际 × 骰子点数和）' : ''}</b></div>`
+      : '',
+    lmk > 0
+      ? `<div class="mc-row"><span>🏛 地标</span><b class="up">${lmk} 层 · 过路费 ×${lmFactor(cell)}${t.type === 'property' ? '' : `　（上限 ${RAIL_LANDMARK_MAX} 层）`}</b></div>`
       : '',
     groupFull
       ? `<div class="mc-row"><span>街区加成</span><b class="up">整组在手 · 所有档位过路费 ×2</b></div>`
@@ -1295,7 +1377,7 @@ function assetManageHtml(playerId, idx) {
 
   const acts = [];
   if (canManage) {
-    if (isProp && cell.houses > 0) {
+    if (buildable && cell.houses > 0) {
       acts.push(actBtn(`🔨 拆一级 +${fmt(demolishRefund(t))}`, 'btn-ghost', `mgSell('${p.id}',${idx})`, demolishBlockReason(idx)));
     }
     if (!cell.mortgaged) {
@@ -1305,13 +1387,15 @@ function assetManageHtml(playerId, idx) {
       const why = p.money < cost ? `现金不足（还差 ${fmt(cost - p.money)}）` : null;
       acts.push(actBtn(`↩ 赎回 -${fmt(cost)}`, 'btn-blue', `mgUnmortgage('${p.id}',${idx})`, why));
     }
-    // 🏛 立地标：自己回合、自有、未抵押、有凭证。层数无上限，每层 ×2。
-    if (isProp) {
+    // 🏛 立地标：自己回合、自有、未抵押、有凭证。地产无上限；铁路 / 公用封顶 2 层。
+    if (buildable) {
       const nextMult = lmFactor(cell) * 2;
+      const cap = landmarkCapOf(t);
       const why = p.id !== myId ? null
         : !myCards ? '没有地标凭证（机会卡「地标凭证」抽到后自动进背包）'
           : cell.mortgaged ? '抵押中的地块要先赎回，才能立地标'
-            : null;
+            : lmk >= cap ? `${t.type === 'property' ? '这块地' : t.type === 'railroad' ? '铁路' : '公用事业'}的地标最多 ${cap} 层（×${2 ** cap}）`
+              : null;
       acts.push(actBtn(
         `🏛 立地标 ×${nextMult < 10000 ? nextMult : Math.round(nextMult / 1000) + 'k'}`,
         'btn-blue', `openLandmarkConfirm(${idx},'asset')`, why
@@ -1319,7 +1403,7 @@ function assetManageHtml(playerId, idx) {
     }
   }
 
-  const state1 = cell.mortgaged ? '<b class="am-mort">抵押中</b>（这块地收不到过路费）' : (lv === 0 ? '正常，未抵押' : `正常，${LEVEL_NAME[lv]}`);
+  const state1 = cell.mortgaged ? '<b class="am-mort">抵押中</b>（这块地收不到过路费）' : (lv === 0 ? '正常，未抵押' : `正常，${levelLabel(t, lv)}`);
 
   /* ---- 交易市场：卖家挂牌区 / 买家买入区 ---- */
   const listing = listingOf(idx);
@@ -1339,7 +1423,7 @@ function assetManageHtml(playerId, idx) {
       </div>`;
     } else {
       const why = cell.mortgaged ? '抵押中的地产要先赎回才能出售'
-        : (isProp && lv > 0) ? '先把这块地上的建筑拆完才能出售' : null;
+        : (buildable && lv > 0) ? '先把这块地上的建筑 / 扩能拆完才能出售' : null;
       sellHtml = `<div class="am-sell">
         <div class="am-sell-head">🏷 挂牌出售</div>
         <p class="am-note">自己定价挂出去，随时可能被买走。<b>人机只按不高于原价收购。</b></p>
@@ -1389,8 +1473,8 @@ function assetManageHtml(playerId, idx) {
          <p class="am-note">
            · <b>抵押</b>拿半价，赎回付半价 +10%。<br>
            · <b>拆房</b>每级回收一半建筑费；拆掉的房子要再停到这块地才能重建。<br>
-           · <b>🏛 地标</b>每层让这块地的过路费 <b>×2</b>，无层数上限；<b>加盖会把地标拆掉</b>（层数清零），所以先盖满旅馆再立最划算。<br>
-           · 抵押中收不到过路费；有房子的地要先拆完才能抵押。
+           · <b>🏛 地标</b>每层让这块地的过路费 <b>×2</b>${t.type === 'property' ? '，无层数上限' : `，最多 ${RAIL_LANDMARK_MAX} 层`}；<b>加盖会把地标拆掉</b>（层数清零），所以先把等级拉满再立最划算。<br>
+           · 抵押中收不到过路费；有建筑的格子要先拆完才能抵押。
          </p>`
       : `<p class="am-note">${isMine ? '只有轮到自己回合时，才能操作自己的资产。' : '这是其他玩家的资产，无法直接操作。'}</p>`}
     <div class="mc-actions" style="margin-top:16px">
@@ -1427,35 +1511,38 @@ function openLandmarkConfirm(idx, back) {
   const t = BOARD[idx];
   if (!me || !cell || !t) return;
   const cards = me.landmarkCards || 0;
+  const lmkNow = Math.max(0, Math.floor(Number(cell.landmark) || 0));
+  const cap = landmarkCapOf(t);
+  const isProp = t.type === 'property';
   const why = !canManageAssets(me) ? '只能在自己回合立地标'
     : cell.owner !== myId ? '这不是你的地'
-      : t.type !== 'property' ? '铁路和公用事业不能立地标'
+      : !canBuildOn(t) ? '这个格子不能立地标'
         : cell.mortgaged ? '抵押中的地块要先赎回，才能立地标'
           : cards <= 0 ? '没有地标凭证（踩「机会」格有机会抽到）'
-            : null;
+            : lmkNow >= cap ? `地标最多 ${cap} 层（×${2 ** cap}）`
+              : null;
   if (why) return toast(why, 'bad');
 
-  const lv = Math.min(cell.houses || 0, MAX_LEVEL);
-  const lmk = Math.max(0, Math.floor(Number(cell.landmark) || 0));
+  const lv = Math.max(0, Math.min(cell.houses || 0, maxLevelOf(t)));
   const now = rentAt(t, cell, myId);
   const next = now * 2;
   const full = ownsWholeGroup(t, myId);
-  const hotel = lv === MAX_LEVEL;
+  const maxed = lv >= maxLevelOf(t);      // 地产 = 旅馆，铁路/公用 = 3 级
   openModal(`
     <h3 class="mc-title">🏛 立地标 · ${esc(t.name)}</h3>
-    <p class="mc-sub">消耗 <b>1 张</b>地标凭证，把这块地的过路费 <b>永久 ×2</b>（可反复叠加，无上限）</p>
+    <p class="mc-sub">消耗 <b>1 张</b>地标凭证，把这块地的过路费 <b>永久 ×2</b>${isProp ? '（可反复叠加，无上限）' : `（铁路 / 公用事业最多 ${RAIL_LANDMARK_MAX} 层）`}</p>
     <div class="mc-rows">
-      <div class="mc-row"><span>当前档位</span><b>${LEVEL_NAME[lv]}${full ? '　已集齐整组' : ''}</b></div>
-      <div class="mc-row"><span>当前过路费</span><b>${fmt(now)}${lmk ? `　🏛 ${lmk} 层（×${lmFactor(cell)}）` : ''}</b></div>
+      <div class="mc-row"><span>当前档位</span><b>${levelLabel(t, lv)}${full ? '　已集齐整组' : ''}</b></div>
+      <div class="mc-row"><span>当前过路费</span><b>${fmt(now)}${lmkNow ? `　🏛 ${lmkNow} 层（×${lmFactor(cell)}）` : ''}</b></div>
       <div class="mc-row mc-row-next"><span>立完这一层</span><b>${fmt(next)}（×${lmFactor(cell) * 2}）</b></div>
       <div class="mc-row"><span>凭证库存</span><b>${cards} 张　→　立完剩 ${cards - 1} 张</b></div>
     </div>
-    <p class="it-warn">⚠️ <b>立完地标之后再盖房，就得从零开始。</b>
-      这块地一旦加盖（加 1 栋房、或把 4 栋升成旅馆都算），${lmk > 0 ? `现有 <b>${lmk} 层</b>` : '立好的'}地标会被<b>全部拆掉</b>，
+    <p class="it-warn">⚠️ <b>立完地标之后再升级，就得从零开始。</b>
+      这块地一旦升级（${isProp ? '加 1 栋房、或把 4 栋升成旅馆都算' : '扩能 / 扩容 1 级'}），${lmkNow > 0 ? `现有 <b>${lmkNow} 层</b>` : '立好的'}地标会被<b>全部拆掉</b>，
       过路费直接跌回裸租金，想再要只能重新拿凭证一层层立。</p>
-    <p class="am-note">${hotel
-      ? '这块地已经是旅馆，档位封顶 —— 立完就不会再有加盖把地标拆掉。'
-      : `建议：<b>先把旅馆盖满再立地标</b>。现在还是「${LEVEL_NAME[lv]}」，立完再升级等于白扔一张凭证。`}</p>
+    <p class="am-note">${maxed
+      ? `这块地已经${isProp ? '是旅馆' : '扩到 3 级'}，档位封顶 —— 立完就不会再有升级把地标拆掉。`
+      : `建议：<b>先把等级拉满再立地标</b>。现在还是「${levelLabel(t, lv)}」，立完再升级等于白扔一张凭证。`}</p>
     <div class="mc-actions" style="margin-top:16px">
       <button class="btn btn-primary" onclick="mgLandmarkConfirm(${idx},'${back || ''}')">确认立地标（-1 张）</button>
       <button class="btn btn-ghost" onclick="lmkBack('${back || ''}',${idx})">取消</button>
@@ -1763,7 +1850,7 @@ function renderActionBar() {
     return;
   }
 
-  // 落在自己的地皮上 → 可以加盖房子 / 升级旅馆
+  // 落在自己的地皮上 → 加盖（地产建房 / 铁路扩能 / 公用扩容）
   // 钱不够 / 同街区不均衡也照样弹这张面板：按钮置灰 + 写清差多少 + 给个抵押筹钱的入口。
   // 以前这两种情况是直接跳过回合的，玩家会以为「回到自己地皮没反应」是 bug。
   if (S.pending && S.pending.type === 'build') {
@@ -1771,14 +1858,19 @@ function renderActionBar() {
     const t = BOARD[idx];
     const cell = S.board[idx] || { houses: 0 };
     const lv = cell.houses;
-    const cost = GROUPS[t.group].houseCost;
+    const isProp = t.type === 'property';
+    const isRail = t.type === 'railroad';
+    const cost = buildCostOf(t);
     // 集齐整组时所有档位翻倍，面板上的「过路费 A → B」必须跟着翻
     const fullGroup = ownsWholeGroup(t, myId);
     const rentNow = rentAt(t, cell, myId);
     // 加盖会把 🏛 地标拆掉（层数清零），所以「建完」那栏必须是不带地标的裸租金 —— 这点要显式提醒
-    const rentNext = (t.rent[lv + 1] || 0) * (fullGroup ? 2 : 1);
+    const rentNext = rentAt(t, { houses: lv + 1, landmark: 0 }, myId);
     const lostLmk = Math.max(0, Math.floor(Number(cell.landmark) || 0));
-    const nextName = lv + 1 === 5 ? '旅馆' : '房子';
+    const nextName = !isProp ? (isRail ? '扩能' : '扩容') : (lv + 1 === 5 ? '旅馆' : '房子');
+    const unitName = isProp ? '栋' : '次';
+    const icon = isProp ? '🏗' : (isRail ? '🚄' : '⚡');
+    const btnWord = !isProp ? (isRail ? '扩能' : '扩容') : (lv === 4 ? '升级旅馆' : '加盖房子');
 
     const reason = S.pending.reason || null;
     const lack = cost - me.money;
@@ -1803,14 +1895,14 @@ function renderActionBar() {
     const left = Math.max(0, ((S.pending && S.pending.max) || 2) - ((S.pending && S.pending.used) || 0));
     const box = el('div', 'ab-msg ab-build');
     box.innerHTML =
-      `<span class="ab-title">🏗 <b>${esc(t.name)}</b> 加盖${nextName}</span>` +
-      `<span class="ab-meta">${LEVEL_NAME[lv]} → <b>${LEVEL_NAME[lv + 1]}</b></span>` +
-      `<span class="ab-meta">过路费 ${fmt(rentNow)} → <b class="up">${fmt(rentNext)}</b></span>` +
+      `<span class="ab-title">${icon} <b>${esc(t.name)}</b> ${nextName === '房子' || nextName === '旅馆' ? '加盖' + nextName : nextName}</span>` +
+      `<span class="ab-meta">${levelLabel(t, lv)} → <b>${levelLabel(t, lv + 1)}</b></span>` +
+      `<span class="ab-meta">过路费 ${fmt(rentNow)} → <b class="up">${fmt(rentNext)}</b>${!isProp && !isRail ? '（按 7 点估）' : ''}</span>` +
       `<span class="ab-meta">花费 <b>${fmt(cost)}</b>　余额 ${fmt(me.money)}` +
         (broke ? `　<b class="ab-lack">还差 ${fmt(short)}</b>` : '') + `</span>` +
-      `<span class="ab-meta ab-limit">本次还可盖 ${left} 栋</span>` +
+      `<span class="ab-meta ab-limit">本次还可盖 ${left} ${unitName}</span>` +
       (lostLmk > 0
-        ? `<span class="ab-meta ab-lack">🏛 这块地立了 ${lostLmk} 层地标（现在 ×${lmFactor(cell)}），加盖会把地标全部拆掉、要从零重新立 —— 建完只剩裸租金</span>`
+        ? `<span class="ab-meta ab-lack">🏛 这块地立了 ${lostLmk} 层地标（现在 ×${lmFactor(cell)}），升级会把地标全部拆掉、要从零重新立 —— 建完只剩裸租金</span>`
         : '') +
       (moot
         ? `<span class="ab-meta ab-lack">「${esc(t.name)}」已经不能加盖了（被抵押 / 已易主），这次机会作废</span>`
@@ -1829,7 +1921,7 @@ function renderActionBar() {
     }
 
     const b = el('button', 'btn btn-good',
-      broke ? `盖不起 · 差 ${fmt(short)}` : lv === 4 ? `升级旅馆 ${fmt(cost)}` : `加盖房子 ${fmt(cost)}`);
+      broke ? `盖不起 · 差 ${fmt(short)}` : `${btnWord} ${fmt(cost)}`);
     b.disabled = broke || balance;
     b.onclick = () => { sfx.build(); socket.emit('build', idx); };
     bar.appendChild(b);
@@ -2537,7 +2629,7 @@ function marketHtml() {
     const mine = l.sellerId === myId;
     const rich = !!me && me.money >= l.price;
     const color = t.color || (t.group ? GROUPS[t.group].color : '#64748b');
-    const badge = cell.houses === 5 ? ' 🏨' : cell.houses > 0 ? ' ' + '🏠'.repeat(cell.houses) : '';
+    const badge = levelBadge(t, cell);
     return `<div class="mk-row">
       <div class="mk-band" style="background:${color}"></div>
       <div class="mk-main">
@@ -2918,7 +3010,8 @@ function itemsHtml() {
   const tkWhy = tickets > 0 ? parkTicketBlockReason(me) : '没有车票';
   // 🏛 可立地标的地块：自有 + 未抵押 + 有 rent 表（地皮；铁路 / 公用事业不算）
   const lmkTiles = S.board.map((c, i) => ({ c, i }))
-    .filter((x) => x.c.owner === myId && BOARD[x.i].type === 'property' && !x.c.mortgaged);
+    .filter((x) => x.c.owner === myId && canBuildOn(BOARD[x.i]) && !x.c.mortgaged
+      && (x.c.landmark || 0) < landmarkCapOf(BOARD[x.i]));
 
   const ticketSec = `
     <div class="it-sec">
@@ -2945,7 +3038,7 @@ function itemsHtml() {
     const t = BOARD[i];
     const now = rentAt(t, c, myId);
     const lmk = c.landmark || 0;
-    const badge = c.houses === 5 ? ' 🏨' : c.houses > 0 ? ' ' + '🏠'.repeat(c.houses) : '';
+    const badge = levelBadge(t, c);
     const clickable = canManage && cards > 0;
     return `<button class="it-tile"${clickable ? '' : ' disabled'} onclick="openLandmarkConfirm(${i},'items')" title="${clickable ? `立一层地标：过路费 ${fmt(now)} → ${fmt(now * 2)}（立完再盖房，地标要从零重立）` : '只能在自己回合、且有凭证时使用'}">
       <span class="it-tile-top"><b>${esc(t.short)}</b>${badge}${lmk > 0 ? `<em>🏛${lmk}</em>` : ''}</span>
@@ -2997,9 +3090,9 @@ function openDebtListing() {
   if (!S) return;
   const list = S.board.map((c, i) => ({ c, i })).filter((x) => (
     x.c.owner === myId && !x.c.mortgaged &&
-    !(BOARD[x.i].type === 'property' && x.c.houses > 0)
+    !(canBuildOn(BOARD[x.i]) && x.c.houses > 0)
   ));
-  if (!list.length) return toast('没有可挂牌的地：得先把建筑拆完、并把抵押的赎回', 'bad');
+  if (!list.length) return toast('没有可挂牌的地：得先把建筑 / 扩能拆完、并把抵押的赎回', 'bad');
   if (list.length === 1) return openListingForm(myId, list[0].i);
   openModal(`
     <h3 class="mc-title">🏷 挂牌卖地</h3>
@@ -3233,13 +3326,19 @@ function showActionNotice(n) {
   } else if (n.kind === 'sharkDue') {
     sub = `需偿还 <b>${fmt(n.amount)}</b>　现金不够可以抵押 / 拆房 / 挂牌筹钱`;
   } else if (n.kind === 'build') {
-    if (n.hotel) tag = '🏨 升级旅馆';
-    sub = `${lv(n.levelFrom)} → <b>${lv(n.levelTo)}</b>　花费 <b>${fmt(n.amount)}</b>` +
+    // 铁路扩能 / 公用扩容与地产加盖共用一个通知类型，靠 tileType 区分文案
+    const isProp = !n.tileType || n.tileType === 'property';
+    if (!isProp) tag = n.tileType === 'railroad' ? '🚄 铁路扩能' : '⚡ 公用扩容';
+    else if (n.hotel) tag = '🏨 升级旅馆';
+    const lvName = isProp ? lv : (v) => RAIL_LEVEL_NAME[Math.max(0, Math.min(RAIL_UPGRADE_MAX, v))] || '';
+    sub = `${lvName(n.levelFrom)} → <b>${lvName(n.levelTo)}</b>　花费 <b>${fmt(n.amount)}</b>` +
       (n.rentTo ? `　过路费 ${fmt(n.rentFrom)} → <b>${fmt(n.rentTo)}</b>` : '');
   } else if (n.kind === 'landmark') {
     sub = `第 <b>${n.level}</b> 层 · 过路费 <b>×${n.mult}</b> ⇒ <b>${fmt(n.rent)}</b>　剩 ${n.left} 张凭证`;
   } else if (n.kind === 'demolish') {
-    sub = `${lv(n.levelFrom)} → <b>${lv(n.levelTo)}</b>　回收 <b>+${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
+    const isProp = !n.tileType || n.tileType === 'property';
+    const lvName = isProp ? lv : (v) => RAIL_LEVEL_NAME[Math.max(0, Math.min(RAIL_UPGRADE_MAX, v))] || '';
+    sub = `${lvName(n.levelFrom)} → <b>${lvName(n.levelTo)}</b>　回收 <b>+${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
   } else if (n.kind === 'rent') {
     sub = `这块地是 ${n.ownerEmoji || '👤'} ${esc(n.ownerName || '')} 的　` +
       `付出 <b>-${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
@@ -4460,11 +4559,20 @@ function openTileInfo(i) {
   const fullName = t.name || t.short;
 
   if (t.type === 'property' || t.type === 'railroad' || t.type === 'utility') {
+    const isRail = t.type === 'railroad';
+    const isProp = t.type === 'property';
+    // 地产用房子/旅馆图标；铁路/公用事业用「图标 + 等级」（与棋盘上的标记同口径）
+    const levelTag = isProp
+      ? (cell.houses === 5 ? ' 🏨' : cell.houses > 0 ? ' ' + '🏠'.repeat(cell.houses) : '')
+      : (cell.houses > 0 ? ` ${isRail ? '🚄' : '⚡'}${cell.houses}` : '');
+    const subLine = isProp
+      ? `${GROUPS[t.group].label} 街区 · 每级建筑 ${fmt(GROUPS[t.group].houseCost)}`
+      : `${isRail ? '铁路' : '公用事业'} · ${isRail ? '扩能' : '扩容'}每级 ${fmt(buildCostOf(t))}（上限 ${maxLevelOf(t)} 级）`;
     head = `<div class="mc-band" style="background:${t.color}"></div>
-      <h3 class="mc-title">${fullName}${cell.houses === 5 ? ' 🏨' : cell.houses > 0 ? ' ' + '🏠'.repeat(cell.houses) : ''}</h3>
-      <p class="mc-sub">${t.group ? GROUPS[t.group].label + ' 街区 · 每级建筑 ' + fmt(GROUPS[t.group].houseCost) : '公共设施'}</p>`;
+      <h3 class="mc-title">${fullName}${levelTag}</h3>
+      <p class="mc-sub">${subLine}</p>`;
 
-    if (t.type === 'property') {
+    if (isProp) {
       const names = ['无建筑', '1 栋房', '2 栋房', '3 栋房', '4 栋房', '旅馆'];
       // 集齐整组后所有档位都翻倍：这张租金表要跟着翻，
       // 否则会和上面那行「当前过路费」自相矛盾，看起来就像「集齐了却没翻倍」
@@ -4491,13 +4599,31 @@ function openTileInfo(i) {
         const tag = full ? '　整组 ×2' : '';
         rows += `<div class="mc-row${cls}"><span>${names[k]}${tag}${tail}</span><b>${fmt(shown)}</b></div>`;
       });
-    } else if (t.type === 'railroad') {
-      [25, 50, 100, 200].forEach((r, k) => {
-        rows += `<div class="mc-row"><span>持有 ${k + 1} 条铁路</span><b>${fmt(r)}</b></div>`;
-      });
     } else {
-      rows += `<div class="mc-row"><span>持有 1 家公用事业</span><b>骰子点数 ×4</b></div>`;
-      rows += `<div class="mc-row"><span>持有 2 家公用事业</span><b>骰子点数 ×10</b></div>`;
+      // 🚄 铁路 / ⚡ 公用事业：按「持有条数/家数」列档，数值已含本格扩能等级与地标倍数
+      const maxLv = maxLevelOf(t);
+      const lvNow = Math.max(0, Math.min(cell.houses || 0, maxLv));
+      const cap = landmarkCapOf(t);
+      const mine = owner ? ownedCount(t.type, owner.id) : 0;
+      rows += `<div class="mc-row muted-row"><span>地价</span><b>${fmt(t.price)}</b></div>`;
+      rows += `<div class="mc-row"><span>${isRail ? '扩能等级' : '扩容等级'}</span><b>${levelLabel(t, lvNow)}${lvNow >= maxLv ? '　<span class="up">已封顶</span>' : ''}</b></div>`;
+      if (owner) {
+        rows += `<div class="mc-row"><span>当前过路费</span><b class="up">${fmt(rentAt(t, cell, owner.id))}${isRail ? '' : '（按 7 点估）'}</b></div>`;
+      }
+      if ((cell.landmark || 0) > 0) {
+        rows += `<div class="mc-row"><span>🏛 地标</span><b class="up">${cell.landmark} 层 · ×${lmFactor(cell)}（上限 ${cap} 层）</b></div>`;
+      }
+      const cnt = isRail ? RAILROAD_RENT.length - 1 : UTILITY_MULT.length - 1;
+      for (let k = 1; k <= cnt; k++) {
+        const base = isRail ? RAILROAD_RENT[k] : UTILITY_MULT[k];
+        const val = base * (1 + lvNow) * lmFactor(cell);
+        rows += `<div class="mc-row${mine === k ? ' mc-row-now' : ''}">
+          <span>持有 ${k} ${isRail ? '条' : '家'}${mine === k ? '　← 当前' : ''}</span>
+          <b>${isRail ? fmt(val) : `骰子 ×${val}　<span class="muted">（7 点 ${fmt(val * 7)}）</span>`}</b></div>`;
+      }
+      if (lvNow < maxLv) {
+        rows += `<div class="mc-row mc-row-next"><span>${isRail ? '再扩能 1 级' : '再扩容 1 级'}（${fmt(buildCostOf(t))}）</span><b>过路费翻倍</b></div>`;
+      }
     }
     rows += `<div class="mc-row"><span>持有人</span><b>${owner ? owner.emoji + ' ' + esc(owner.name) : '银行（可购买）'}</b></div>`;
     if (cell.mortgaged) rows += `<div class="mc-row"><span>状态</span><b style="color:#ffb3c0">已抵押</b></div>`;
@@ -4520,7 +4646,7 @@ function openTileInfo(i) {
   const act = card.querySelector('#tileActions');
   if (isMine && myTurn && S.phase === 'playing' && (t.type === 'property' || t.type === 'railroad' || t.type === 'utility')) {
     // 加盖不再从详情弹窗提供：只有重复走到自己的地皮时，操作栏才会给这一次机会
-    if (t.type === 'property' && cell.houses > 0) {
+    if (canBuildOn(t) && cell.houses > 0) {
       const b = el('button', 'btn btn-ghost', `拆一级 +${fmt(demolishRefund(t))}`);
       b.onclick = () => { socket.emit('sellHouse', i); closeModal(); };
       act.appendChild(b);
@@ -4563,6 +4689,7 @@ function showRules() {
           <li><b>钱不够买地 / 盖房时</b>：可点「<b>🏦 抵押筹钱</b>」当场换现金。</li>
           <li>只有<b>重复走到自己的地</b>才能加盖，<b>一次落点最多 2 栋</b>；满 <b>4 栋</b>升级为<b>旅馆 🏨</b>；集齐街区后要<b>均衡推进</b>（先给楼少的盖）。</li>
           <li>集齐同街区（同色）全部地块 → 该街区<b>过路费 ×2</b>（含房子与旅馆）。</li>
+          <li><b>🚄 铁路 / ⚡ 公用事业</b>同样能升级：重复走到自己的格子可<b>扩能 / 扩容</b>（铁道 ¥200 一级、公用 ¥150 一级，各 <b>3 级</b>封顶，每级收益 +100%）。铁路按<b>持有条数</b>取档（1 条 ¥50 → 4 条 ¥400），公用按<b>家数</b>（骰子 ×15 / ×40）。</li>
           <li>抵押拿<b>半价</b>、赎回付<b>半价 +10%</b>、拆房回收<b>一半</b>建筑费；抵押中收不到租，拆掉的房子要再停到这块地才能重建。</li>
         </ol>
       </section>

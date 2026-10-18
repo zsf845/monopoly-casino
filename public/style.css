@@ -505,6 +505,16 @@ input { font-family: inherit; }
   clip-path: polygon(50% 0%, 100% 38%, 88% 38%, 88% 100%, 12% 100%, 12% 38%, 0% 38%);
   filter: drop-shadow(0 0 4px rgba(248,113,113,.95));
 }
+/* 🚄 铁路扩能 / ⚡ 公用扩容：一个图标 + 等级数字（如「🚄3」）。
+   3 个 emoji 并排会盖住棋盘中央空地，所以这里不做「一栋一个」的排布。 */
+.bld.facility { width: auto; }
+.bld.facility i {
+  width: auto; height: auto;
+  background: none; clip-path: none; filter: none;
+  font-size: 13px; line-height: 1; font-style: normal; font-weight: 800;
+  color: #e2e8f0;
+  text-shadow: 0 0 4px rgba(0,0,0,.85);
+}
 
 /* 🏛 地标角标：金色「🏛×N」小牌，贴在格子的角标带上。
    ⚠️ 它是 .tile 的直接子元素（房子已经搬到中央空地，这里不会再被挤） */
@@ -1299,6 +1309,8 @@ input { font-family: inherit; }
   .bld.hotel { width: auto; }
   .bld i { width: 7px; height: 7px; }
   .bld i.ht { width: 15px; height: 15px; }
+  .bld.facility { width: auto; }
+  .bld.facility i { font-size: 11px; }
   .tile > .lmk { font-size: 7px; line-height: 9px; padding: 0 1.5px; border-radius: 2px; }
 
   /* 棋盘中心收一收，别挤占格子 */

@@ -67,8 +67,27 @@ const BOARD = [
   { i: 39, type: 'property', name: '上海',        short: '上海',   group: 'darkblue',  price: 400, rent: [50, 200, 600, 1400, 1700, 2000] }
 ];
 
-const RAILROAD_RENT = [0, 25, 50, 100, 200];
-const UTILITY_MULT = [0, 4, 10];
+/* ---------------- 🚄 铁路 / 💡 公用事业（2026-10-18 强化） ----------------
+ * 这两类资产原先照抄 1935 年原版的 4×/10×，又**没有任何可投资的成长通道**
+ * （不能盖房、不能立地标），在旅馆 ¥2000、地标 ×2ⁿ 的尺度下等于死资产：
+ * 满配 4 条铁路 ¥19/轮、2 家公用 ¥3.7/轮，而浅蓝满旅馆是 ¥73/轮。
+ *
+ * 现在给它们「扩能 / 扩容」通道，走与盖房完全一样的触发方式（重复踩到自己的格子）：
+ *   · 铁路 每条 0~3 级，每级 ¥200，收益 ×(1+级数)
+ *   · 公用 每家 0~3 级，每级 ¥150，收益 ×(1+级数)
+ * 等级存在 `cell.houses`（0~3），前端按类型换图标（🚄 车厢 / ⚡ 机组）。
+ *
+ * 地标同样可用，但**封顶 2 层**（RAIL_LANDMARK_MAX）：两类合占 6/40 格、
+ * 踩中率 14.7%（深蓝只有 4.5%），放开无上限会让「频率 × 倍率」的乘积盖过地产，
+ * 体感上变成每 10 次移动抽一次血。地产保持无上限，两条线定位不重叠。
+ */
+const RAILROAD_RENT = [0, 50, 100, 200, 400];   // 按「持有条数」取档，再乘这条铁路自己的扩能等级
+const UTILITY_MULT  = [0, 15, 40];               // 按「持有家数」取档，再乘这家的扩容等级
+const RAIL_UPGRADE_MAX = 3;                      // 铁路扩能上限（级）
+const RAIL_UPGRADE_COST = 200;                   // 铁路每级扩能费
+const UTIL_UPGRADE_MAX = 3;                      // 公用事业扩容上限（级）
+const UTIL_UPGRADE_COST = 150;                   // 公用事业每级扩容费
+const RAIL_LANDMARK_MAX = 2;                     // 铁路 / 公用事业的地标层数上限（地产无上限）
 
 // 棋子从 index 0 开始的屏幕方向：0 号在右下角，顺时针视觉推进
 for (const t of BOARD) {
@@ -107,6 +126,81 @@ function rentOf(tile, houses, full, landmark = 0) {
 }
 
 /**
+ * 🚄 铁路过路费：按持有条数取档 × 这条铁路的扩能等级 × 地标倍数。
+ * @param {number} count    持有人名下的铁路条数（1~4）
+ * @param {number} level    这条铁路的扩能等级 0~3（每级 +100%）
+ * @param {number} [landmark] 地标层数（**调用方负责按 RAIL_LANDMARK_MAX 封顶**）
+ */
+function railRentOf(count, level, landmark = 0) {
+  const base = RAILROAD_RENT[Math.max(0, Math.min(Math.floor(Number(count) || 0), RAILROAD_RENT.length - 1))] || 0;
+  const lv = Math.max(0, Math.min(Math.floor(Number(level) || 0), RAIL_UPGRADE_MAX));
+  const lmk = Math.max(0, Math.min(Math.floor(Number(landmark) || 0), LANDMARK_MAX_LEVEL));
+  return base * (1 + lv) * (lmk > 0 ? 2 ** lmk : 1);
+}
+
+/** 💡 公用事业倍率：按持有家数取档 × 扩容等级 × 地标倍数（骰子点数在 utilityRentOf 里乘） */
+function utilityMultOf(count, level, landmark = 0) {
+  const base = UTILITY_MULT[Math.max(0, Math.min(Math.floor(Number(count) || 0), UTILITY_MULT.length - 1))] || 0;
+  const lv = Math.max(0, Math.min(Math.floor(Number(level) || 0), UTIL_UPGRADE_MAX));
+  const lmk = Math.max(0, Math.min(Math.floor(Number(landmark) || 0), LANDMARK_MAX_LEVEL));
+  return base * (1 + lv) * (lmk > 0 ? 2 ** lmk : 1);
+}
+
+/** 💡 公用事业过路费 = 倍率 × 本次骰子点数和（缺省按期望值 7） */
+function utilityRentOf(count, level, diceSum, landmark = 0) {
+  const sum = Number(diceSum) > 0 ? Number(diceSum) : 7;
+  return utilityMultOf(count, level, landmark) * sum;
+}
+
+/** 该地块的「建筑」等级上限：地产 5（4 房 + 旅馆），铁路 / 公用事业 3（扩能 / 扩容） */
+function maxLevelOf(tile) {
+  if (!tile) return 0;
+  if (tile.type === 'railroad') return RAIL_UPGRADE_MAX;
+  if (tile.type === 'utility') return UTIL_UPGRADE_MAX;
+  return 5;
+}
+
+/** 这块地盖一级的单价（铁路扩能 / 公用扩容 / 地产建房）；不可建造返回 0 */
+function buildCostOf(tile) {
+  if (!tile) return 0;
+  if (tile.type === 'railroad') return RAIL_UPGRADE_COST;
+  if (tile.type === 'utility') return UTIL_UPGRADE_COST;
+  const g = GROUPS[tile.group];
+  return g ? g.houseCost : 0;
+}
+
+/** 这块地能不能「盖」（地产建房 / 铁路扩能 / 公用扩容） */
+function canBuildOn(tile) {
+  return !!tile && (tile.type === 'property' || tile.type === 'railroad' || tile.type === 'utility');
+}
+
+/**
+ * 单格过路费 —— **全项目唯一口径**。地产 / 铁路 / 公用事业都走这里，
+ * 引擎结算（calcRent）、面板预告、战报文案全部复用，避免「显示一个数、实际扣另一个数」。
+ * @param {object} tile 棋盘格子
+ * @param {object} cell 该格状态（要 houses / landmark，可传「假设值」来做建完预告）
+ * @param {object} [ctx]
+ * @param {number} [ctx.count] 持有人名下同类资产数（铁路 / 公用事业用）
+ * @param {boolean} [ctx.full] 持有人是否集齐整组（地产用）
+ * @param {number} [ctx.dice]  骰子点数和（公用事业用）
+ */
+function rentFor(tile, cell, ctx = {}) {
+  if (!tile || !cell) return 0;
+  const level = cell.houses || 0;
+  const landmark = cell.landmark || 0;
+  if (tile.type === 'property') return rentOf(tile, level, !!ctx.full, landmark);
+  if (tile.type === 'railroad') return railRentOf(ctx.count || 0, level, landmark);
+  if (tile.type === 'utility') return utilityRentOf(ctx.count || 0, level, ctx.dice, landmark);
+  return 0;
+}
+
+/** 某玩家名下某一类资产的数量（铁路 4 条 / 公用 2 家） */
+function countOwned(room, type, ownerId) {
+  if (!ownerId) return 0;
+  return room.board.filter((c, i) => BOARD[i].type === type && c.owner === ownerId).length;
+}
+
+/**
  * 计算某格子的实际租金
  * @param {number} tileIndex
  * @param {object} room 房间状态（需要 board / players）
@@ -115,25 +209,11 @@ function rentOf(tile, houses, full, landmark = 0) {
 function calcRent(tileIndex, room, dice) {
   const tile = BOARD[tileIndex];
   const cell = room.board[tileIndex];
-  const owner = room.players.find((p) => p.id === cell.owner);
-
-  if (tile.type === 'property') {
-    return rentOf(tile, cell.houses, ownsFullGroup(room, cell.owner, tile.group), cell.landmark);
-  }
-
-  if (tile.type === 'railroad') {
-    const count = room.board.filter((c, i) => BOARD[i].type === 'railroad' && c.owner === cell.owner).length;
-    return RAILROAD_RENT[count] || 0;
-  }
-
-  if (tile.type === 'utility') {
-    const count = room.board.filter((c, i) => BOARD[i].type === 'utility' && c.owner === cell.owner).length;
-    const mult = UTILITY_MULT[count] || 0;
-    const sum = (dice && dice[0] + dice[1]) || 7;
-    return mult * sum;
-  }
-
-  return 0;
+  return rentFor(tile, cell, {
+    count: countOwned(room, tile.type, cell.owner),
+    full: ownsFullGroup(room, cell.owner, tile.group),
+    dice: (dice && dice[0] + dice[1]) || 7,
+  });
 }
 
 function ownsFullGroup(room, playerId, group) {
@@ -148,5 +228,7 @@ function groupMembers(group) {
 
 module.exports = {
   BOARD, GROUPS, RAILROAD_RENT, UTILITY_MULT, GROUP_BONUS, LANDMARK_MAX_LEVEL,
-  calcRent, rentOf, ownsFullGroup, groupMembers,
+  RAIL_UPGRADE_MAX, RAIL_UPGRADE_COST, UTIL_UPGRADE_MAX, UTIL_UPGRADE_COST, RAIL_LANDMARK_MAX,
+  calcRent, rentOf, rentFor, railRentOf, utilityMultOf, utilityRentOf, countOwned,
+  maxLevelOf, buildCostOf, canBuildOn, ownsFullGroup, groupMembers,
 };

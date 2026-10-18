@@ -1,6 +1,9 @@
 'use strict';
 
-const { BOARD, GROUPS, calcRent, rentOf, ownsFullGroup, groupMembers } = require('./board');
+const {
+  BOARD, GROUPS, calcRent, rentOf, rentFor, ownsFullGroup, groupMembers,
+  countOwned, maxLevelOf, buildCostOf, canBuildOn, RAIL_LANDMARK_MAX, LANDMARK_MAX_LEVEL,
+} = require('./board');
 const { drawChance, drawChest, isBusCard, CHEST } = require('./cards');
 const { newDeck, handValue, isBlackjack } = require('./blackjack');
 const PK = require('./poker');
@@ -538,7 +541,12 @@ class Room {
       if (cell.owner !== p.id) return;
       const tile = BOARD[i];
       total += cell.mortgaged ? mortgagePrice(tile.price) : tile.price;
-      if (cell.houses > 0) total += Math.min(cell.houses, 4) * GROUPS[tile.group].houseCost;
+      if (cell.houses > 0) {
+        // 地产：旅馆是「4 栋房升级而来」，只按 4 级计建筑作价；
+        // 铁路扩能 / 公用扩容没有旅馆这回事，每一级都是实打实付过钱的，全算。
+        const levels = tile.type === 'property' ? Math.min(cell.houses, 4) : cell.houses;
+        total += levels * buildCostOf(tile);
+      }
     });
     return total - (p.loan ? p.loan.amount : 0) - (p.shark ? p.shark.amount : 0);
   }
@@ -1389,7 +1397,7 @@ class Room {
   botShouldBuild(p, idx) {
     if (!this.canBuild(p, idx)) return false;
     const t = this.botTrait(p);
-    const cost = GROUPS[BOARD[idx].group].houseCost;
+    const cost = buildCostOf(BOARD[idx]);
     if (p.money - cost < t.buildReserve) return false;
     if (t.buildChance != null && Math.random() >= t.buildChance) return false;
     return true;
@@ -1892,10 +1900,10 @@ class Room {
             affordable ? 'action' : 'warn'
           );
         } else if (cell.owner === p.id) {
-          // 回到自己的地皮 → 可以加盖房子（满 4 栋后升级为旅馆）
+          // 回到自己的地皮 → 可以加盖：地产建房（满 4 栋升旅馆）、铁路扩能、公用扩容
           // 盖不动照样弹面板：钱不够给「抵押筹钱」入口、同街区不均衡就说清该先盖哪一块。
           // 以前只在战报写一行「现金不足」然后静默跳过，玩家会以为「回到自己地皮没反应」是 bug。
-          if (tile.type === 'property' && !cell.mortgaged && cell.houses < 5) {
+          if (canBuildOn(tile) && !cell.mortgaged && cell.houses < maxLevelOf(tile)) {
             this.offerBuild(p, p.pos, 0, this.buildBlockReason(p, p.pos));
           } else {
             this.log(`${p.name} 回到自己的地产「${tile.name}」`, 'info');
@@ -2052,7 +2060,7 @@ class Room {
     const i = Math.round(Number(idx));
     const tile = BOARD[i];
     const cell = this.board[i];
-    if (!tile || !cell || !tile.rent) {
+    if (!tile || !cell || !canBuildOn(tile)) {
       return this.io.to(this.id).emit('toast', '这块地不能设立地标');
     }
     if (cell.owner !== p.id) {
@@ -2061,11 +2069,17 @@ class Room {
     if (cell.mortgaged) {
       return this.io.to(this.id).emit('toast', '抵押中的地块要先赎回，才能设立地标');
     }
+    // 🚄 铁路 / ⚡ 公用事业的地标封顶 2 层：它们合占 6/40 格、踩中率 14.7%，
+    // 无上限会让「频率 × 倍率」盖过地产。地产保持无上限（LANDMARK_MAX_LEVEL 只是防溢出）。
+    const cap = tile.type === 'property' ? LANDMARK_MAX_LEVEL : RAIL_LANDMARK_MAX;
+    if ((cell.landmark || 0) >= cap) {
+      return this.io.to(this.id).emit('toast',
+        tile.type === 'property' ? `地标层数已达上限（${cap} 层）` : `${tile.type === 'railroad' ? '铁路' : '公用事业'}的地标最多 ${cap} 层（×${2 ** cap}）`);
+    }
 
     p.landmarkCards--;
     cell.landmark = (cell.landmark || 0) + 1;
-    const full = ownsFullGroup(this, p.id, tile.group);
-    const rent = rentOf(tile, cell.houses, full, cell.landmark);
+    const rent = this.rentAtLevel(i, cell.houses, cell.landmark);
     const mult = 2 ** cell.landmark;
     this.log(
       `🏛 ${p.name} 把「${tile.name}」认证为地标（第 ${cell.landmark} 层 · ×${mult}），过路费升至 ¥${rent}`,
@@ -4052,6 +4066,8 @@ class Room {
         let houses = 0, hotels = 0;
         this.board.forEach((cell, i) => {
           if (cell.owner !== p.id) return;
+          // 🚄 铁路扩能 / ⚡ 公用扩容不是「房子」，不该被房屋维修费算进去
+          if (BOARD[i].type !== 'property') return;
           if (cell.houses === 5) hotels++;
           else houses += cell.houses;
         });
@@ -4347,10 +4363,10 @@ class Room {
       if (built.length) {
         const idx = built[0];
         const tile = BOARD[idx];
-        const refund = Math.floor(GROUPS[tile.group].houseCost / 2);
+        const refund = Math.floor(buildCostOf(tile) / 2);
         this.board[idx].houses--;
         p.money += refund; count++; raised += refund;
-        this.log(`🔨 ${p.name} 拆除「${tile.name}」一级建筑，回收 ¥${refund}`, 'warn');
+        this.log(`🔨 ${p.name} 拆除「${tile.name}」${tile.type === 'property' ? '一级建筑' : '一级扩能'}，回收 ¥${refund}`, 'warn');
         continue;
       }
       break;                                   // 再没有能动的东西了
@@ -4535,9 +4551,10 @@ class Room {
   /**
    * 建造条件（大富翁经典规则：走到自己的地皮就能加盖）
    * - 地必须是自己的、未抵押
-   * - 等级 0~4 是房子，第 5 级是旅馆，到顶不能再建
-   * - 现金足够支付本街区的建筑费
-   * - 同街区若已持有，仍需均衡推进（各级数量相差不超过 1）
+   * - **地产**：0~4 级房子、第 5 级旅馆，到顶不能再建，同街区要均衡推进
+   * - **铁路 / 公用事业**：0~3 级「扩能 / 扩容」，各自独立，没有均衡要求
+   *   （街区均衡是「同色地块互相牵制」的规则，铁路/公用事业不成街区，硬套只会让人困惑）
+   * - 现金足够支付本级的建造费
    *
    * 盖不动时到底卡在哪一条，见 buildBlockReason()。canBuild 只是它的布尔外壳：
    * 「回到自己的地皮却什么也没发生」是玩家最容易当成 bug 的体验，
@@ -4550,24 +4567,25 @@ class Room {
   /**
    * 这块地现在盖不了的原因（null = 可以盖）
    * - 'type' / 'owner' / 'mortgaged'：根本不该弹加盖面板
-   * - 'max'：已经是旅馆
-   * - 'balance'：同街区要均衡推进，得先给楼少的那块盖
-   * - 'money'：现金不够这一次的建筑费（可以抵押筹钱再回来盖）
+   * - 'max'：地产已是旅馆 / 铁路已扩到 3 级 / 公用已扩到 3 级
+   * - 'balance'：同街区要均衡推进，得先给楼少的那块盖（仅地产）
+   * - 'money'：现金不够这一次的建造费（可以抵押筹钱再回来盖）
    */
   buildBlockReason(p, idx) {
     const tile = BOARD[idx];
     const cell = this.board[idx];
-    if (!p || !tile || tile.type !== 'property' || !tile.group) return 'type';
+    if (!p || !tile || !canBuildOn(tile)) return 'type';
     if (cell.owner !== p.id) return 'owner';
     if (cell.mortgaged) return 'mortgaged';
-    if (cell.houses >= 5) return 'max';
+    if (cell.houses >= maxLevelOf(tile)) return 'max';
 
-    // 只有把整个街区拿在手里时才要求均衡（否则单块地也会被规则挡住）
-    if (ownsFullGroup(this, p.id, tile.group)) {
+    // 只有街区地产要求均衡推进（否则单块地也会被规则挡住）；
+    // 铁路 / 公用事业不属任何街区，各自独立扩能，互不牵制。
+    if (tile.type === 'property' && tile.group && ownsFullGroup(this, p.id, tile.group)) {
       const counts = groupMembers(tile.group).map((i) => this.board[i].houses);
       if (cell.houses > Math.min(...counts)) return 'balance';
     }
-    if (p.money < GROUPS[tile.group].houseCost) return 'money';
+    if (p.money < buildCostOf(tile)) return 'money';
     return null;
   }
 
@@ -4590,6 +4608,27 @@ class Room {
   }
 
   /**
+   * 某地块在「指定等级 / 地标」下的过路费 —— 面板预告专用（不读 cell 的当前值）。
+   * 公用事业按骰子期望值 7 估，面板上会写「点数和」，所以这里只做量级预告。
+   */
+  rentAtLevel(idx, level, landmark = 0) {
+    const tile = BOARD[idx];
+    const cell = this.board[idx];
+    return rentFor(tile, { houses: level, landmark }, {
+      count: countOwned(this, tile.type, cell.owner),
+      full: ownsFullGroup(this, cell.owner, tile.group),
+      dice: 7,
+    });
+  }
+
+  /** 「盖一级」在 UI / 战报里的说法：地产叫加盖房子，铁路叫扩能，公用叫扩容 */
+  buildActionLabel(tile, level) {
+    if (tile.type === 'railroad') return '扩能 1 级';
+    if (tile.type === 'utility') return '扩容 1 级';
+    return level === 5 ? '加盖第 4 栋房子，升级为旅馆' : '加盖 1 栋房子';
+  }
+
+  /**
    * 落在自己地皮上时的加盖提示：写 pending，等玩家点「建造」或「不建了」
    * @param {number} used 本次落点已经盖过的次数，用于限制「一次落点最多连盖 BUILD_PER_LANDING 栋」
    * @param {string|null} reason 盖不动的原因（'money' / 'balance'），null = 正常可盖。
@@ -4598,26 +4637,23 @@ class Room {
   offerBuild(p, idx, used = 0, reason = null) {
     const tile = BOARD[idx];
     const cell = this.board[idx];
-    const cost = GROUPS[tile.group].houseCost;
+    const cost = buildCostOf(tile);
     // deadline 是绝对时间戳，随 state 下发给客户端做本地倒计时（每次重新计时都会刷新）
     this.pending = {
       type: 'build', playerId: p.id, tile: idx, cost, used, max: BUILD_PER_LANDING,
       reason: reason || null,
       deadline: Date.now() + BUILD_OFFER_MS, ms: BUILD_OFFER_MS,
     };
-    const isHotelStep = cell.houses + 1 === 5;
-    const act = isHotelStep ? '加盖第 4 栋房子，升级为旅馆' : '加盖 1 栋房子';
-    // 集齐整组时所有档位都翻倍，面板上的「过路费 A → B」必须跟着翻，
-    // 否则玩家会看到「建完只涨了表里的一半」，跟实际收租对不上。
-    const full = ownsFullGroup(this, p.id, tile.group);
+    const act = this.buildActionLabel(tile, cell.houses + 1);
     // 「建完」那栏必须是不带地标的裸租金（加盖会把地标拆掉），所以两个数不能共用同一个 landmark 参数
-    const rentNow = rentOf(tile, cell.houses, full, cell.landmark);
-    const rentNext = rentOf(tile, cell.houses + 1, full, 0);
+    const rentNow = this.rentAtLevel(idx, cell.houses, cell.landmark);
+    const rentNext = this.rentAtLevel(idx, cell.houses + 1, 0);
     const left = BUILD_PER_LANDING - used;
+    const icon = tile.type === 'railroad' ? '🚄' : tile.type === 'utility' ? '⚡' : '🏗';
 
     if (reason === 'money') {
       this.log(
-        `🏗 ${p.name} 回到自己的「${tile.name}」，现金 ¥${p.money} 不足以${act}（需 ¥${cost}），可先抵押地产筹钱`,
+        `${icon} ${p.name} 回到自己的「${tile.name}」，现金 ¥${p.money} 不足以${act}（需 ¥${cost}），可先抵押地产筹钱`,
         'warn'
       );
     } else if (reason === 'balance') {
@@ -4625,14 +4661,14 @@ class Room {
       const min = Math.min(...members.map((i) => this.board[i].houses));
       const first = members.find((i) => this.board[i].houses === min);
       this.log(
-        `🏗 ${p.name} 想给「${tile.name}」${act}，但「${GROUPS[tile.group].label}」街区要均衡推进，得先给「${BOARD[first].name}」盖`,
+        `${icon} ${p.name} 想给「${tile.name}」${act}，但「${GROUPS[tile.group].label}」街区要均衡推进，得先给「${BOARD[first].name}」盖`,
         'warn'
       );
     } else {
       this.log(
         used === 0
-          ? `🏗 ${p.name} 可以给「${tile.name}」${act}（¥${cost}），过路费 ${rentNow} → ${rentNext}`
-          : `🏗 还可以再盖：本次剩 ${left} 次机会，${act}（¥${cost}），过路费 ${rentNow} → ${rentNext}`,
+          ? `${icon} ${p.name} 可以给「${tile.name}」${act}（¥${cost}），过路费 ${rentNow} → ${rentNext}`
+          : `${icon} 还可以再盖：本次剩 ${left} 次机会，${act}（¥${cost}），过路费 ${rentNow} → ${rentNext}`,
         'action'
       );
     }
@@ -4680,40 +4716,58 @@ class Room {
     const used = (offer.used || 0) + 1;
 
     const tile = BOARD[idx];
-    const cost = GROUPS[tile.group].houseCost;
+    const cost = buildCostOf(tile);
     // 🏛 加盖 = 拆掉地标重建：层数清零（2026-10-18 用户拍板）。
-    // 这条让「先盖满旅馆再立地标」自然成为最优解，不用额外加限制。
+    // 铁路扩能 / 公用扩容同理 —— 「升级即重建」，否则会出现「先立地标再升级」白赚一层倍率。
     const lostLandmark = this.board[idx].landmark || 0;
     p.money -= cost;
     this.board[idx].houses++;
     this.board[idx].landmark = 0;
     this.fx({ type: 'money', playerId: p.id, amount: -cost });
     const level = this.board[idx].houses;
-    // 文案红线：这里必须写清「本次只盖了 1 栋」+「这块地现在一共几栋」。
+    // 文案红线：这里必须写清「本次只盖了 1 级」+「这块地现在一共几级」。
     // level 是盖完之后的总级数，若直接写成「建造了 N 栋房子（-¥cost）」，
     // 会被读成「一次建了 N 栋却只收了一栋的钱」——玩家会以为扣款出了 bug。
     // 集齐整组时所有档位翻倍：战报与气泡里的「过路费升至」必须与实际收租同口径
     const full = ownsFullGroup(this, p.id, tile.group);
-    const rentBefore = rentOf(tile, level - 1, full, lostLandmark);
-    const rentAfter = rentOf(tile, level, full, 0);
+    const rentBefore = this.rentAtLevel(idx, level - 1, lostLandmark);
+    const rentAfter = this.rentAtLevel(idx, level, 0);
     const bonusTag = full ? '（已集齐整组 ×2）' : '';
-    const nowLabel = level === 5 ? '旅馆' : `${level} 栋房`;
     const landmarkTag = lostLandmark > 0 ? `，原有 ${lostLandmark} 层地标被拆除` : '';
-    this.log(
-      level === 5
-        ? `🏗 ${p.name} 在「${tile.name}」把第 4 栋房升级为旅馆（-¥${cost}）${landmarkTag}，过路费升至 ¥${rentAfter}${bonusTag}`
-        : `🏗 ${p.name} 在「${tile.name}」加盖 1 栋房子（-¥${cost}），这块地现有 ${nowLabel}${landmarkTag}，过路费升至 ¥${rentAfter}${bonusTag}`,
-      'good'
-    );
+    const isHotel = tile.type === 'property' && level === 5;
+    if (tile.type === 'railroad') {
+      this.log(
+        `🚄 ${p.name} 给「${tile.name}」扩能 1 级（-¥${cost}），这条铁路现有 ${level} 级${landmarkTag}，过路费升至 ¥${rentAfter}`,
+        'good'
+      );
+    } else if (tile.type === 'utility') {
+      // 公用事业租金随骰子点数浮动 → 战报写「倍率」而不是写死一个数，否则玩家会以为租金被改了
+      const mult = rentAfter / 7;
+      this.log(
+        `⚡ ${p.name} 给「${tile.name}」扩容 1 级（-¥${cost}），这家现有 ${level} 级${landmarkTag}，过路费升至 骰子点数 ×${mult}（7 点约 ¥${rentAfter}）`,
+        'good'
+      );
+    } else {
+      const nowLabel = level === 5 ? '旅馆' : `${level} 栋房`;
+      this.log(
+        isHotel
+          ? `🏗 ${p.name} 在「${tile.name}」把第 4 栋房升级为旅馆（-¥${cost}）${landmarkTag}，过路费升至 ¥${rentAfter}${bonusTag}`
+          : `🏗 ${p.name} 在「${tile.name}」加盖 1 栋房子（-¥${cost}），这块地现有 ${nowLabel}${landmarkTag}，过路费升至 ¥${rentAfter}${bonusTag}`,
+        'good'
+      );
+    }
     this.notifyDeed('build', p, idx, {
       amount: cost,
       levelFrom: level - 1,
       levelTo: level,
       rentFrom: rentBefore,
       rentTo: rentAfter,
-      hotel: level === 5,
+      hotel: isHotel,
+      tileType: tile.type,    // 'property' | 'railroad' | 'utility' —— 前端据此换图标与文案
+                            // ⚠️ 字段名不能叫 kind：notifyDeed 的 ...extra 会把 kind='build' 覆盖掉
+      max: maxLevelOf(tile),
     });
-    if (level === 5) this.log(`🏨 「${tile.name}」升级为旅馆！过路费 ¥${rentAfter}${bonusTag}`, 'good');
+    if (isHotel) this.log(`🏨 「${tile.name}」升级为旅馆！过路费 ¥${rentAfter}${bonusTag}`, 'good');
 
     // 一次落点最多连盖 BUILD_PER_LANDING 栋：还有次数就继续给机会。
     // 钱不够也把面板留着（reason='money'）：玩家能看见「还差多少」和一个抵押筹钱的入口，
@@ -4762,15 +4816,20 @@ class Room {
     if (!this.canManageAssets(p)) return this.io.to(this.id).emit('toast', '只能在自己回合（或牌桌上筹钱时）操作');
     const cell = this.board[idx];
     const tile = BOARD[idx];
-    if (!tile.group || cell.owner !== p.id || cell.houses <= 0) return;
+    if (!canBuildOn(tile) || cell.owner !== p.id || cell.houses <= 0) return;
 
-    const refund = Math.floor(GROUPS[tile.group].houseCost / 2);
+    const refund = Math.floor(buildCostOf(tile) / 2);
     const before = cell.houses;
     cell.houses--;
     p.money += refund;
     this.fx({ type: 'money', playerId: p.id, amount: refund });
-    this.log(`🔨 ${p.name} 拆除「${tile.name}」一级建筑，回收 ¥${refund}`, 'info');
-    this.notifyDeed('demolish', p, idx, { amount: refund, levelFrom: before, levelTo: before - 1 });
+    const icon = tile.type === 'railroad' ? '🚄' : tile.type === 'utility' ? '⚡' : '🔨';
+    const what = tile.type === 'property' ? '一级建筑' : '一级扩能';
+    this.log(`${icon} ${p.name} 拆除「${tile.name}」${what}，回收 ¥${refund}`, 'info');
+    this.notifyDeed('demolish', p, idx, {
+      amount: refund, levelFrom: before, levelTo: before - 1,
+      tileType: tile.type, max: maxLevelOf(tile),
+    });
     this.sendState();
   }
 
@@ -4797,7 +4856,10 @@ class Room {
     const cell = this.board[idx];
     const tile = BOARD[idx];
     if (cell.owner !== p.id || cell.mortgaged) return;
-    if (cell.houses > 0) return this.io.to(this.id).emit('toast', '请先拆除该地块上的建筑');
+    if (cell.houses > 0) {
+      return this.io.to(this.id).emit('toast',
+        tile.type === 'property' ? '请先拆除该地块上的建筑' : '请先拆掉该地块上的扩能');
+    }
     // 只看**自己名下**同街区的地：别人在同一街区的楼不该挡着你抵押（分持街区很常见）
     if (tile.group && groupMembers(tile.group).some((i) => this.board[i].owner === p.id && this.board[i].houses > 0)) {
       return this.io.to(this.id).emit('toast', '你在同街区还有带建筑的地，先拆完再抵押');
@@ -5052,8 +5114,9 @@ class Room {
     if (!tile || !cell) return;
     if (cell.owner !== playerId) return this.io.to(this.id).emit('toast', '只能出售自己的地产');
     if (cell.mortgaged) return this.io.to(this.id).emit('toast', '抵押中的地产要先赎回才能出售');
-    if (tile.type === 'property' && cell.houses > 0) {
-      return this.io.to(this.id).emit('toast', '要先把这块地上的建筑拆完才能出售');
+    if (canBuildOn(tile) && cell.houses > 0) {
+      return this.io.to(this.id).emit('toast',
+        tile.type === 'property' ? '要先把这块地上的建筑拆完才能出售' : '要先把这条铁路 / 这家公用事业的扩能拆完才能出售');
     }
     const val = Math.round(Number(price));
     if (!Number.isFinite(val) || val <= 0) return this.io.to(this.id).emit('toast', '标价要大于 0');
