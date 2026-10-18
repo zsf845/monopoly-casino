@@ -3105,6 +3105,11 @@ class Room {
     if (g.phase !== 'result' && g.phase !== 'broke') {
       return this.io.to(this.id).emit('toast', '这一手正在进行，等这手打完再入座');
     }
+    // 一元钱都没有的人先别给座位：坐下也开不了手，只会占着位子等倒计时。
+    // （现金在 ¥1 ~ ¥49 之间的人可以坐下等筹钱 —— 系统会把他挂成观战席，钱一到自动参战）
+    if ((p.money || 0) < 1) {
+      return this.io.to(this.id).emit('toast', '💰 手上没有现金 —— 先回棋盘筹钱（抵押 / 拆房 / 贷款），再回来入座');
+    }
     // ⚠️ 庄家座**不让位**：它一让位，桌上就再没有一路能把钱送进游乐场奖池了。
     //    （旧逻辑是「有真人上来 AI 就让位」，那是单挑陪玩时代的口径，2026-10-18 改掉）
     //    座位不设桌位上限：房间最多 MAX_PLAYERS 人，真人全坐满 + 庄家一座才叫满。
@@ -3112,12 +3117,20 @@ class Room {
     if (total >= POKER_MAX_SEATS) {
       return this.io.to(this.id).emit('toast', `这桌坐满了（${MAX_PLAYERS} 位真人 + 1 位庄家）`);
     }
+    // 现金不够小盲的人：照样给座位，但先挂成「等筹钱」观战席（不投盲、不发牌），
+    // 筹到钱下一手自动坐回牌局 —— 否则点了入座又被打回，看着像没反应。
+    const poor = (p.money || 0) < POKER_SB;
     g.seats.push({
       playerId, isBot: false, hole: [],
       folded: false, allIn: false, bet: 0, total: 0, acted: false, lastAction: null,
-      sitOut: false, seatNo: total,
+      sitOut: poor, autoSitOut: poor, seatNo: total,
     });
-    this.log(`🃏 ${p.name} 坐上了德州牌桌（下一手开始参与）`, 'info');
+    this.log(
+      poor
+        ? `🃏 ${p.name} 坐上了德州牌桌 —— 现金不足 ¥${POKER_SB}（小盲），先观战等筹钱，钱一到自动参战`
+        : `🃏 ${p.name} 坐上了德州牌桌（下一手开始参与）`,
+      'info'
+    );
     // 卡在「等筹钱」时坐回来 → 立刻试着续上（钱还不够会再停回这个阶段，不会散场）
     if (g.phase === 'broke') return this.pokerStartHand(g);
     this.sendState();
@@ -3217,6 +3230,7 @@ class Room {
     }
     const p = this.getPlayer(playerId);
     seat.sitOut = want;
+    seat.autoSitOut = false;      // 玩家自己按的，就不算「系统让他等筹钱」
     if (want) {
       // 观战席不该还挂着上一手的牌和注
       seat.hole = []; seat.bet = 0; seat.total = 0;
@@ -3226,6 +3240,7 @@ class Room {
     // 参战要坐得起（连小盲都掏不出就别给一个点了没反应的按钮）
     if (!want && this.pokerStack(seat) < POKER_SB) {
       seat.sitOut = true;
+      seat.autoSitOut = true;     // 钱一到位，下一手自动坐回牌局
       return this.io.to(this.id).emit('toast', `手上不足 ¥${POKER_SB}（小盲），先回棋盘筹钱再参战`);
     }
     if (want) {
@@ -3271,16 +3286,41 @@ class Room {
       const p = this.getPlayer(s.playerId);
       return p && !p.bankrupt && !p.left && this.isManual(p);
     });
+    // ⛔ **不够钱不能摘座**（2026-10-18 用户实测的 bug）：旧实现把人从 g.seats 里删掉，
+    //    人就整张牌桌上消失了 —— 看不到牌局、点不了「延时」，想坐回来又因为「现金 < 小盲」
+    //    被前端挡住，只能干等倒计时。现在统一挂成**系统观战席**（autoSitOut）：
+    //    座位留着、能看能延时，钱一到位下一手自动坐回牌局（不用再手点「参战」）。
+    for (const s of g.seats) {
+      if (s.isBot) continue;
+      if (this.pokerStack(s) >= POKER_SB) {
+        if (s.autoSitOut) {
+          s.autoSitOut = false;
+          s.sitOut = false;
+          this.log(`🃏 ${this.pokerName(s)} 筹到钱了，本手坐回牌局`, 'good');
+        }
+        continue;
+      }
+      s.sitOut = true;
+      if (!s.autoSitOut) {
+        s.autoSitOut = true;
+        this.log(`🃏 ${this.pokerName(s)} 手上不足 ¥${POKER_SB}（小盲），先坐着等筹钱 —— 座位保留`, 'warn');
+      }
+    }
+
     // 「本手观战」的座位从发牌名单里摘出去（放到 observers，牌桌照常显示他们）
     // ⚠️ 必须在投盲注**之前**摘 —— 否则盲注位、按钮轮转、行动顺序都会被观测席顶歪。
     const watching = g.seats.filter((s) => s.sitOut);
     if (watching.length) {
       g.observers = (g.observers || []).concat(watching);
       g.seats = g.seats.filter((s) => !s.sitOut);
-      this.log(
-        `👀 ${watching.map((s) => this.pokerName(s)).join('、')} 本手观战（不下注），座位保留`,
-        'info'
-      );
+      // 等筹钱的自动观战上面已经播报过，这里只播报玩家自己点的
+      const manual = watching.filter((s) => !s.autoSitOut);
+      if (manual.length) {
+        this.log(
+          `👀 ${manual.map((s) => this.pokerName(s)).join('、')} 本手观战（不下注），座位保留`,
+          'info'
+        );
+      }
     }
 
     // AI 陪打座的筹码是银行发的：烧光了就重新买入，否则单挑局会因为 AI 没钱把牌桌一起拖散
@@ -3290,18 +3330,9 @@ class Room {
       this.log(`🤖 ${this.pokerName(s)} 筹码见底，重新买入 ¥${POKER_BOT_STACK}`, 'info');
     }
 
-    // 手上一个筹码都没有的人，这一手参与不了（连小盲都投不出）
-    const ready = g.seats.filter((s) => this.pokerStack(s) > 0);
+    // 能开手的人 = 手上至少掏得起小盲（不够的人上面已经挂成等筹钱观战席了）
+    const ready = g.seats.filter((s) => this.pokerStack(s) >= POKER_SB);
     if (ready.length < 2) return this.pokerWaitForMoney(g);
-
-    // 有筹码的人接着打；没筹码的本手先下桌（筹到钱点「♠ 入座」还能坐回来）
-    if (ready.length !== g.seats.length) {
-      for (const s of g.seats) {
-        if (ready.includes(s)) continue;
-        this.log(`🃏 ${this.pokerName(s)} 手上没有筹码，本手先下桌（筹到钱可以重新入座）`, 'warn');
-      }
-      g.seats = ready;
-    }
 
     g.handNo = (g.handNo || 0) + 1;
     g.street = 'preflop';
@@ -3355,6 +3386,9 @@ class Room {
    */
   pokerWaitForMoney(g) {
     this.clearPokerTimers();
+    // 等筹钱期间桌上没在发牌 —— 观战席全部排回座位表（座位、标号都保留），
+    // 这样「谁在等钱」一眼看得见，broke 期也能点「延时」。
+    this.pokerMergeSeats(g);
     g.phase = 'broke';
     g.actor = -1;
     g.street = 'preflop';

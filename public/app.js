@@ -3818,7 +3818,8 @@ function pokerHtml() {
     if (seatIdx === g.sbIdx && seatIdx >= 0) tags.push('<span class="pk-tag sb">SB</span>');
     if (seatIdx === g.bbIdx && seatIdx >= 0) tags.push('<span class="pk-tag bb">BB</span>');
     if (s.isBot) tags.push('<span class="pk-tag house">庄</span>');
-    if (s.sitOut) tags.push('<span class="pk-tag sitout">观战</span>');
+    // 系统让他等筹钱的座位（现钱不足小盲）和玩家自己点的「观战」分开标，别混为一谈
+    if (s.sitOut) tags.push(`<span class="pk-tag sitout">${s.autoSitOut ? '等筹钱' : '观战'}</span>`);
     if (s.allIn) tags.push('<span class="pk-tag allin">全下</span>');
     if (s.away) tags.push('<span class="pk-tag away">筹钱中</span>');
     const shownCards = (s.hole || []).map((c) => bjCard(c)).join('');
@@ -3833,7 +3834,7 @@ function pokerHtml() {
         </div>
         <div class="bj-row">${shownCards}${backs}</div>
         <div class="bj-seat-foot">
-          ${s.sitOut ? '<span class="bj-none">👀 本手观战</span>' : ''}
+          ${s.sitOut ? `<span class="bj-none">${s.autoSitOut ? '💰 等筹钱' : '👀 本手观战'}</span>` : ''}
           ${!s.sitOut && s.folded ? '<span class="bj-none">已弃牌</span>' : ''}
           ${s.away ? '<span class="bj-none">💰 回棋盘筹钱中</span>' : ''}
           ${s.handName ? `<span class="pk-hand">${esc(s.handName)}</span>` : ''}
@@ -3855,7 +3856,26 @@ function pokerHtml() {
     : `<button class="btn btn-ghost" disabled title="这一手你已经投了筹码，打完才能${leaveLabel}">${leaveLabel}</button>`);
 
   const sb = g.sb || 50;
-  const shortOfChips = (me ? me.money : 0) < sb;   // 连小盲都投不出来 = 下一手开不了
+  const myCash = me ? me.money : 0;
+  const shortOfChips = myCash < sb;   // 连小盲都投不出来 = 开不了手（只能坐着等筹钱）
+
+  // ── 底部次要按钮（2026-10-18 用户要求：和 21 点完全同一套 `.mc-actions` + `.btn`
+  //    样式与尺寸；原来那两颗 12.5px 的小胶囊字太小、和牌桌上的按钮也对不齐）──
+  // 👀 观战 / 参战：本手正在打的人不给切；手上不足小盲时也不给「参战」（服务端会拒，
+  //    钱到位后下一手会自动坐回牌局）。
+  const canToggleSitOut = !!mySeat
+    && !(g.phase === 'play' && (g.seats || []).includes(mySeat))
+    && !(mySeat.sitOut && shortOfChips);
+  const sitOutBtn = canToggleSitOut
+    ? `<button class="btn btn-ghost" onclick="pkSitOut(${mySeat.sitOut ? 'false' : 'true'})"
+        title="${mySeat.sitOut ? '回到牌局：下一手开始下注，座位一直留着' : '这手不下注，只坐着看；想打随时点回来'}">
+        ${mySeat.sitOut ? '♠ 参战' : '👀 本手观战'}</button>`
+    : '';
+  // 💰 常驻：任何阶段都能收起面板回棋盘筹钱，座位 / 奖池 / 剩余手数全部保留
+  const awayBtn = `<button class="btn btn-blue" onclick="pkAway()"
+      title="收起牌桌去抵押 / 拆房 / 挂牌 / 贷款；座位与奖池都留着，回来点右下角「♠ 回牌桌」">💰 回棋盘筹钱</button>`;
+  const showLeave = !!mySeat && !(g.phase === 'result' && g.done);   // 打完三手时主按钮就是散场
+  const bottomBar = `<div class="mc-actions pk-bar">${sitOutBtn}${awayBtn}${showLeave ? leaveBtn : ''}</div>`;
 
   let actions = '';
   if (g.phase === 'result') {
@@ -3865,25 +3885,17 @@ function pokerHtml() {
         : `<div class="bj-quick">本桌 ${g.maxHands} 手已打完 —— 等 <b>${esc(hostName)}</b> 散场</div>`;
     } else if (mySeat && mySeat.sitOut) {
       // 观战中：桌主照样能开下一手（他只是不下注），其他人等桌主
-      actions = `<div class="bj-quick">👀 你这手在观战（没下注、不参与发牌）—— 想打就点下面「♠ 参战」</div>
-        <div class="mc-actions">
-          ${host ? `<button class="btn btn-blue" onclick="pkNext()">开第 ${g.handNo + 1}/${g.maxHands} 手</button>` : ''}
-          ${leaveBtn}
-        </div>`;
+      actions = `<div class="bj-quick">👀 你这手在观战（没下注、不参与发牌）—— 想打就点下面「♠ 参战」${shortOfChips
+        ? `；现在现金 ${fmt(myCash)} 不够小盲 ${fmt(sb)}，筹到钱会自动坐回牌局` : ''}</div>
+        ${host ? `<div class="mc-actions"><button class="btn btn-blue" onclick="pkNext()">开第 ${g.handNo + 1}/${g.maxHands} 手</button></div>` : ''}`;
     } else if (shortOfChips) {
       // 现金已经输光：别让「开下一手」把人直接踢下桌 —— 先给筹钱入口（和 21 点一致）
-      actions = `<div class="bj-quick">⚠️ 你手上只剩 <b>${fmt(me ? me.money : 0)}</b>，不够小盲 ${fmt(sb)} ——
+      actions = `<div class="bj-quick">⚠️ 你手上只剩 <b>${fmt(myCash)}</b>，不够小盲 ${fmt(sb)} ——
           先回棋盘筹钱，剩下的手数还等着你（奖池 ${fmt(S.pot)} 留在桌上）</div>
-        <div class="mc-actions">
-          ${host ? `<button class="btn btn-ghost" onclick="pkNext()" title="手上没筹码，这一手你只能旁观">继续（我旁观）</button>` : ''}
-          ${!host ? leaveBtn : ''}
-        </div>`;
+        ${host ? `<div class="mc-actions"><button class="btn btn-ghost" onclick="pkNext()" title="手上没筹码，这一手你只能旁观">继续（我旁观）</button></div>` : ''}`;
     } else {
       actions = host
-        ? `<div class="mc-actions">
-             <button class="btn btn-blue" onclick="pkNext()">开第 ${g.handNo + 1}/${g.maxHands} 手</button>
-             ${leaveBtn}
-           </div>`
+        ? `<div class="mc-actions"><button class="btn btn-blue" onclick="pkNext()">开第 ${g.handNo + 1}/${g.maxHands} 手</button></div>`
         : `<div class="bj-quick">这一手结束了 —— 等 <b>${esc(hostName)}</b> 开下一手</div>`;
     }
   } else if (g.phase === 'broke') {
@@ -3891,31 +3903,28 @@ function pokerHtml() {
     const need = g.needChips || sb;
     const remain = g.remainHands != null ? g.remainHands : Math.max(0, g.maxHands - g.handNo);
     const names = (g.brokeIds || []).map((id) => seatName(id)).filter(Boolean).join('、') || '桌上有人';
-    const mainBtn = (!mySeat && !shortOfChips)
+    const mainBtn = (!mySeat && myCash >= 1)
       ? `<button class="btn btn-blue" onclick="pkJoin()">♠ 入座</button>`
       : '';   // 自己缺钱时的入口由下方常驻「回棋盘筹钱」提供
     actions = `<div class="bj-quick">⚠️ <b>${esc(names)}</b> 筹码不足 ${fmt(need)}，牌局暂停等筹钱 ——
         还剩 <b>${remain}</b> 手没打完，奖池 <b>${fmt(S.pot)}</b> 一直留在桌上</div>
-      <div class="mc-actions">${mainBtn}${host ? leaveBtn : ''}</div>`;
+      ${mainBtn ? `<div class="mc-actions">${mainBtn}</div>` : ''}`;
   } else if (mySeat && mySeat.sitOut) {
     // 本手正在打、自己在观战：参战只能等下一手生效（服务端不会把人插进正在发牌的一手里）
-    actions = `<div class="bj-quick">👀 你本手在观战（不下注、不参与发牌）—— 点下面「♠ 参战」，下一手开始下注</div>
-      <div class="mc-actions">${leaveBtn}</div>`;
+    actions = `<div class="bj-quick">👀 你本手在观战（不下注、不参与发牌）—— 点下面「♠ 参战」，下一手开始下注</div>`;
   } else if (!mySeat) {
-    actions = shortOfChips
-      ? `<div class="bj-quick">手上没有筹码，先筹钱再入座</div>`
-      : `<div class="mc-actions"><button class="btn btn-blue" onclick="pkJoin()">♠ 入座</button></div>
-         <div class="bj-quick">庄家「🤖 阿飞」常驻 · 这一手打完即可参与</div>`;
+    actions = myCash >= 1
+      ? `<div class="mc-actions"><button class="btn btn-blue" onclick="pkJoin()">♠ 入座</button></div>
+         <div class="bj-quick">庄家「🤖 阿飞」常驻 · 这一手打完即可参与${shortOfChips
+           ? `（现在现金 ${fmt(myCash)} 不足小盲 ${fmt(sb)}，可以先坐下等筹钱）` : ''}</div>`
+      : `<div class="bj-quick">手上没有现金 —— 先回棋盘筹钱，再回来入座</div>`;
   } else if (mySeat.folded) {
-    actions = `<div class="bj-quick">这一手你已弃牌 —— 等结算后自动进入下一手</div>
-      <div class="mc-actions">${leaveBtn}</div>`;
+    actions = `<div class="bj-quick">这一手你已弃牌 —— 等结算后自动进入下一手</div>`;
   } else if (mySeat.allIn) {
-    actions = `<div class="bj-quick">已经全下 —— 看牌吧</div>
-      <div class="mc-actions">${leaveBtn}</div>`;
+    actions = `<div class="bj-quick">已经全下 —— 看牌吧</div>`;
   } else if (!myTurn) {
     const waitName = actor ? (actor.isBot ? (actor.botName || '🤖 机器人') : seatName(actor.playerId)) : '';
-    actions = `<div class="bj-quick">等 <b>${esc(waitName || '对手')}</b> 行动……</div>
-      <div class="mc-actions">${leaveBtn}</div>`;
+    actions = `<div class="bj-quick">等 <b>${esc(waitName || '对手')}</b> 行动……</div>`;
   } else {
     const cap = (mySeat.bet || 0) + myStack;      // 本轮最多能投到的总额（含已投）
     const cur = g.currentBet || 0;
@@ -3964,8 +3973,7 @@ function pokerHtml() {
         </div>
         ${raiseBtns.length ? `<div class="bj-chips">${raiseBtns.join('')}</div>` : ''}
         ${inputHtml}
-      </div>
-      <div class="mc-actions">${leaveBtn}</div>`;
+      </div>`;
   }
 
   const left = Math.max(0, (g.deadline || 0) - Date.now());
@@ -3973,25 +3981,6 @@ function pokerHtml() {
   const botPotIn = g.phase === 'result'
     ? (g.results || []).reduce((n, r) => n + (r.potIn || 0), 0)
     : 0;
-  // 💰 **常驻入口**（2026-10-18 用户要求）：自己回合 / 等对手 / 已弃牌 / 结算 / 没入座，
-  //    任何阶段都能收起面板回棋盘筹钱。座位、牌桌、剩余手数、奖池全部保留，
-  //    回来点右下角「♠ 回牌桌」接着打 —— 和 21 点的 `gambleAway` 完全同构。
-  // 👀 本手观战 / 参战（对标 21 点的「本把旁观」）：
-  //    两手之间（结算 / 等筹钱）随时能切；**本手正在打的人不给切**（筹码已经投进去了，
-  //    要退出请点「离席」），服务端同样会拦。
-  const canToggleSitOut = !!mySeat && !(g.phase === 'play' && (g.seats || []).includes(mySeat));
-  const sitOutRow = canToggleSitOut
-    ? `<div class="pk-sitout-row">
-        <button class="btn btn-ghost pk-sitout-btn" onclick="pkSitOut(${mySeat.sitOut ? 'false' : 'true'})"
-          title="${mySeat.sitOut ? '回到牌局：下一手开始下注，座位一直留着' : '这手不下注，只坐着看；想打随时点回来'}">
-          ${mySeat.sitOut ? '♠ 参战' : '👀 本手观战'}
-        </button>
-      </div>`
-    : '';
-  const awayRow = `<div class="pk-away-row">
-      <button class="btn btn-ghost pk-away-btn" onclick="pkAway()"
-        title="收起牌桌去抵押 / 拆房 / 挂牌 / 贷款；座位与奖池都留着，回来点右下角「♠ 回牌桌」">💰 回棋盘筹钱</button>
-    </div>`;
   return `
     <div class="bj-wrap">
       <h3 class="bj-title">♠ 游乐场 · 德州扑克</h3>
@@ -4014,8 +4003,7 @@ function pokerHtml() {
       </div>
       <div class="bj-seats pk-seats">${seats}</div>
       ${actions}
-      ${sitOutRow}
-      ${awayRow}
+      ${bottomBar}
     </div>`;
 }
 
