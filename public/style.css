@@ -1717,8 +1717,7 @@ html.gm-off #btnGM { display: none !important; }
 
 /* 「回棋盘筹钱中」的座位标记：和 BTN/SB/BB 同一套胶囊样式，但用金色区分 */
 .pk-tag.away { background: #f5c451; color: #3a2a05; }
-/* 庄家（AI 常驻座）标记：它赢走的筹码会进游乐场奖池，所以要和普通玩家区分开 */
-.pk-tag.house { background: #22c55e; color: #04240f; }
+/* 庄家（AI 常驻座）不挂标签：名字自带 🤖、筹码位写「🏦 银行」，足够辨识（.pk-tag.house 已移除） */
 /* 结算时点明「庄家赢走的钱进奖池」 */
 .pk-jackpot { margin-top: 4px; font-size: 11.5px; font-weight: 700; color: var(--gold); }
 /* 🏦 庄家座位不显示筹码数字，改挂「银行」二字：它的深度永远盖得住最富的真人 */

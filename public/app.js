@@ -3817,7 +3817,8 @@ function pokerHtml() {
     if (seatIdx === g.button && seatIdx >= 0) tags.push('<span class="pk-tag btn">D</span>');
     if (seatIdx === g.sbIdx && seatIdx >= 0) tags.push('<span class="pk-tag sb">SB</span>');
     if (seatIdx === g.bbIdx && seatIdx >= 0) tags.push('<span class="pk-tag bb">BB</span>');
-    if (s.isBot) tags.push('<span class="pk-tag house">庄</span>');
+    // 🤖 庄家不再单独打「庄」标签（2026-10-18 用户要求）：名字自带 🤖 前缀、筹码位写着「🏦 银行」，
+    //    已经认得出来；而且德扑里 dealer 就叫「庄」，再多一个「庄」只会让人分不清谁是按钮位。
     // 系统让他等筹钱的座位（现钱不足小盲）和玩家自己点的「观战」分开标，别混为一谈
     if (s.sitOut) tags.push(`<span class="pk-tag sitout">${s.autoSitOut ? '等筹钱' : '观战'}</span>`);
     if (s.allIn) tags.push('<span class="pk-tag allin">全下</span>');
