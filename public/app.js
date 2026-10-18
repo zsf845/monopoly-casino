@@ -2193,7 +2193,7 @@ function bankHtml() {
       </div>
     ` : `
       <p class="mc-sub">总资产还太少（可借上限要至少 ${fmt(B.min)}），银行暂时借不到。</p>
-      <p class="mc-sub">💡 但<b>高利贷不看总资产</b> —— 切到「🦈 高利贷」还能借到 ¥${fmt(sharkCfg().max)}。</p>
+      <p class="mc-sub">💡 但<b>高利贷不看总资产</b> —— 切到「🦈 高利贷」还能借到 ${fmt(sharkCfg().max)}。</p>
       <div class="mc-actions">
         <button class="btn btn-blue" onclick="pickBankTab('shark')">🦈 看看高利贷</button>
         <button class="btn btn-ghost" onclick="closeModal()">知道了</button>
@@ -3004,20 +3004,24 @@ function bjSeatRow(g, s) {
   }
   else if (watch) foot = '🔒 观战（监狱中，本把未参战）';
   else if (s.sitOut) foot = '本把观战（没下注）';
-  else if (s.bust) foot = `${v == null ? '' : `${v} 点 · `}爆牌`;
   else if (s.result) {
     // 打平走中性色（钱数常为 ¥0，染成绿/红都会误导），文案沿用已有的 push:'打平'
     const cls = s.result === 'push' ? 'mid' : (s.profit >= 0 ? 'pos' : 'neg');
-    foot = `${bjResultText(s.result)}　<span class="${cls}">${bjSigned(s.profit)}</span>`;
+    // 爆牌的座位在结算时也要报金额：原来走的是 bust 分支，只显示「25 点 · 爆牌」，
+    // 反而看不到自己这一把亏了多少（别的输家都显示「输了 −¥200」）
+    const label = (s.bust && s.result !== 'void') ? '爆牌' : bjResultText(s.result);
+    foot = `${label}　<span class="${cls}">${bjSigned(s.profit)}</span>`;
   }
+  else if (s.bust) foot = `${v == null ? '' : `${v} 点 · `}爆牌`;
   else if (v != null) foot = `${v} 点 · ${s.stood ? '已停牌' : '要牌中'}`;
   else foot = `${count} 张牌 · ${s.stood ? '已停牌' : '要牌中'}`;
   const isWin = s.result === 'win' || s.result === 'blackjack';
   const isPush = s.result === 'push';        // 并列最大：不打皇冠，挂个中性「打平」标
+  const isBust = !!s.bust && !s.sitOut;      // 爆牌出局：牌照旧全亮，但要有「这是出局」的视觉标记
   return `
-    <div class="bj-seat${mine ? ' mine' : ''}${s.away ? ' away' : ''}${s.sitOut ? ' out' : ''}${isWin ? ' win' : ''}${isPush ? ' push' : ''}">
+    <div class="bj-seat${mine ? ' mine' : ''}${s.away ? ' away' : ''}${s.sitOut ? ' out' : ''}${isBust ? ' bust' : ''}${isWin ? ' win' : ''}${isPush ? ' push' : ''}">
       <div class="bj-seat-head">
-        <span class="bj-who">${p.emoji} ${esc(p.name)}${mine ? ' <span class="bj-tag">我</span>' : ''}${s.playerId === g.ownerId ? ' <span class="bj-tag host">桌主</span>' : ''}${isWin ? ' <span class="bj-tag crown">最大</span>' : ''}${isPush ? ' <span class="bj-tag push">打平</span>' : ''}${watch ? ' <span class="bj-tag watch">🔒 观战</span>' : ''}</span>
+        <span class="bj-who">${p.emoji} ${esc(p.name)}${mine ? ' <span class="bj-tag">我</span>' : ''}${s.playerId === g.ownerId ? ' <span class="bj-tag host">桌主</span>' : ''}${isBust ? ' <span class="bj-tag bust">爆</span>' : ''}${isWin ? ' <span class="bj-tag crown">最大</span>' : ''}${isPush ? ' <span class="bj-tag push">打平</span>' : ''}${watch ? ' <span class="bj-tag watch">🔒 观战</span>' : ''}</span>
         <span class="bj-stake">${s.stake == null ? '—' : fmt(s.stake)}</span>
       </div>
       <div class="bj-row">${s.sitOut ? `<span class="bj-none">${watch ? '🔒 监狱观战中' : '👀 本把观战中'}</span>` : (bjCast(shown, hiddenN) || '<span class="bj-none">未发牌</span>')}</div>
@@ -3342,8 +3346,11 @@ function bjAway() {
 /** 从主界面回到牌桌 */
 function backToTable() {
   if (!(S && S.pending && S.pending.type === 'gamble')) {
-    // ♠ 德州牌桌：点浮标 = 重新把面板顶回来（不吃 gamble 那套「回棋盘筹钱」逻辑）
+    // ♠ 德州牌桌：点浮标 = 结束「回棋盘筹钱」状态，把面板顶回来。
+    // 告诉服务端 away=false —— 若正卡在「等筹钱」阶段，服务端会就着现在的现金立刻续上一手。
     if (S && S.pending && S.pending.type === 'poker') {
+      socket.emit('poker:away', false);
+      pokerAwayState = false;
       pokerDismissed = false;
       casinoKind = null;
       closeModal();
@@ -3371,6 +3378,8 @@ function backToTable() {
 let casinoKind = null;
 let pokerDismissed = false;
 let pokerTicker = null;
+/** 在座玩家临时「回棋盘筹钱」：期间不自动把弹窗顶回来，主界面留着「♠ 回牌桌」入口（对齐 21 点的 gambleAway） */
+let pokerAwayState = false;
 /** 玩家正在拖的「加注到多少」（本轮最终要投的总额）：弹窗重绘时靠它恢复滑块，不会被刷回默认值 */
 let pkBetDraft = null;
 
@@ -3464,9 +3473,28 @@ function pkLeave() {
   socket.emit('poker:leave');
   renderBackTableFab();
 }
+
+/**
+ * 「回棋盘筹钱」—— 和 21 点的 bjAway 完全同款：
+ * 收起面板 → 回主界面抵押 / 拆房 / 挂牌 / 贷款 → 右下角「♠ 回牌桌」坐回去接着打。
+ * **不是离席**：座位和牌桌都留着，剩下的手数、桌上的奖池都还在。
+ * 倒计时不因为筹钱动作重新计时（显示即真实），不够就点计时条旁边的「延时」。
+ */
+function pkAway() {
+  socket.emit('poker:away', true);
+  pokerAwayState = true;
+  pokerDismissed = true;
+  casinoKind = null;
+  stopPokerTicker();
+  closeModal();
+  const need = (S && S.pending && S.pending.needChips) || (S && S.pending && S.pending.sb) || 50;
+  toast(`💰 回棋盘筹钱：抵押 / 拆房 / 挂牌在「玩家资产」，贷款点顶栏 🏦。凑够 ¥${need} 点右下角「♠ 回牌桌」接着打`, 'gold');
+  renderBackTableFab();
+}
 window.pkAct = pkAct; window.pkRaise = pkRaise; window.pkNext = pkNext;
 window.pkJoin = pkJoin; window.pkCloseTable = pkCloseTable; window.pkLeave = pkLeave;
 window.pkExtend = pkExtend; window.pkDraft = pkDraft; window.pkRaiseDraft = pkRaiseDraft;
+window.pkAway = pkAway;
 
 function pokerHtml() {
   const g = S && S.pending;
@@ -3497,6 +3525,7 @@ function pokerHtml() {
     if (i === g.sbIdx) tags.push('<span class="pk-tag sb">SB</span>');
     if (i === g.bbIdx) tags.push('<span class="pk-tag bb">BB</span>');
     if (s.allIn) tags.push('<span class="pk-tag allin">全下</span>');
+    if (s.away) tags.push('<span class="pk-tag away">筹钱中</span>');
     const shownCards = (s.hole || []).map((c) => bjCard(c)).join('');
     const backs = Array.from({ length: s.hiddenCount || 0 }, () => '<div class="bj-card back"></div>').join('');
     const stack = s.isBot ? (s.stack || 0) : (p ? p.money : 0);
@@ -3510,6 +3539,7 @@ function pokerHtml() {
         <div class="bj-row">${shownCards}${backs}</div>
         <div class="bj-seat-foot">
           ${s.folded ? '<span class="bj-none">已弃牌</span>' : ''}
+          ${s.away ? '<span class="bj-none">💰 回棋盘筹钱中</span>' : ''}
           ${s.handName ? `<span class="pk-hand">${esc(s.handName)}</span>` : ''}
           ${s.lastAction && !s.folded ? `<span class="pk-act">${esc(s.lastAction)}</span>` : ''}
           ${showProfit ? `<b class="pk-profit ${s.profit >= 0 ? 'pos' : 'neg'}">${s.profit >= 0 ? '+' : ''}${fmt(s.profit)}</b>` : ''}
@@ -3519,7 +3549,8 @@ function pokerHtml() {
 
   // 「散场 / 离席」与 21 点同一口径（2026-10-18 用户要求 UI 对齐）：
   //   桌主点 = 解散本场，其他人点 = 让出座位；这一手已经投过筹码时不给走（服务端也拦）。
-  const canLeave = !(g.phase === 'play' && (mySeat.total || 0) > 0 && !mySeat.folded);
+  //   ⚠️ mySeat 可能是 null（旁观 / 被下桌），这里必须容错，不然整个弹窗渲染会抛异常。
+  const canLeave = !(g.phase === 'play' && (mySeat && mySeat.total || 0) > 0 && !mySeat.folded);
   const leaveLabel = host ? '散场' : '离席';
   const leaveBtn = !mySeat ? '' : (canLeave
     ? `<button class="btn btn-ghost" onclick="${host ? 'pkCloseTable()' : 'pkLeave()'}" title="${host
@@ -3527,12 +3558,24 @@ function pokerHtml() {
         : '让出座位 —— 两手之间还能再点「♠ 入座」坐回来'}">${leaveLabel}</button>`
     : `<button class="btn btn-ghost" disabled title="这一手你已经投了筹码，打完才能${leaveLabel}">${leaveLabel}</button>`);
 
+  const sb = g.sb || 50;
+  const shortOfChips = (me ? me.money : 0) < sb;   // 连小盲都投不出来 = 下一手开不了
+
   let actions = '';
   if (g.phase === 'result') {
     if (g.done) {
       actions = host
         ? `<div class="mc-actions"><button class="btn btn-gold" onclick="pkCloseTable()">散场</button></div>`
         : `<div class="bj-quick">本桌 ${g.maxHands} 手已打完 —— 等 <b>${esc(hostName)}</b> 散场</div>`;
+    } else if (shortOfChips) {
+      // 现金已经输光：别让「开下一手」把人直接踢下桌 —— 先给筹钱入口（和 21 点一致）
+      actions = `<div class="bj-quick">⚠️ 你手上只剩 <b>${fmt(me ? me.money : 0)}</b>，不够小盲 ${fmt(sb)} ——
+          先回棋盘筹钱，剩下的手数还等着你（奖池 ${fmt(S.pot)} 留在桌上）</div>
+        <div class="mc-actions">
+          <button class="btn btn-blue" onclick="pkAway()">💰 回棋盘筹钱</button>
+          ${host ? `<button class="btn btn-ghost" onclick="pkNext()" title="手上没筹码，这一手你只能旁观">继续（我旁观）</button>` : ''}
+          ${!host ? leaveBtn : ''}
+        </div>`;
     } else {
       actions = host
         ? `<div class="mc-actions">
@@ -3541,9 +3584,24 @@ function pokerHtml() {
            </div>`
         : `<div class="bj-quick">这一手结束了 —— 等 <b>${esc(hostName)}</b> 开下一手</div>`;
     }
+  } else if (g.phase === 'broke') {
+    // 桌上凑不够两家有筹码：牌桌**不散场**，停下来等筹钱（服务端 POKER_WAIT_MS 才兜底）
+    const need = g.needChips || sb;
+    const remain = g.remainHands != null ? g.remainHands : Math.max(0, g.maxHands - g.handNo);
+    const names = (g.brokeIds || []).map((id) => seatName(id)).filter(Boolean).join('、') || '桌上有人';
+    const mine = mySeat ? (me ? me.money : 0) < need : shortOfChips;
+    const mainBtn = mine
+      ? `<button class="btn btn-blue" onclick="pkAway()">💰 回棋盘筹钱</button>`
+      : (!mySeat ? `<button class="btn btn-blue" onclick="pkJoin()">♠ 入座</button>` : '');
+    actions = `<div class="bj-quick">⚠️ <b>${esc(names)}</b> 筹码不足 ${fmt(need)}，牌局暂停等筹钱 ——
+        还剩 <b>${remain}</b> 手没打完，奖池 <b>${fmt(S.pot)}</b> 一直留在桌上</div>
+      <div class="mc-actions">${mainBtn}${host ? leaveBtn : ''}</div>`;
   } else if (!mySeat) {
-    actions = `<div class="mc-actions"><button class="btn btn-blue" onclick="pkJoin()">♠ 入座</button></div>
-      <div class="bj-quick">有真人上来 AI 就让位 · 这一手打完即可参与</div>`;
+    actions = shortOfChips
+      ? `<div class="mc-actions"><button class="btn btn-blue" onclick="pkAway()">💰 回棋盘筹钱</button></div>
+         <div class="bj-quick">手上没有筹码，先筹钱再入座</div>`
+      : `<div class="mc-actions"><button class="btn btn-blue" onclick="pkJoin()">♠ 入座</button></div>
+         <div class="bj-quick">有真人上来 AI 就让位 · 这一手打完即可参与</div>`;
   } else if (mySeat.folded) {
     actions = `<div class="bj-quick">这一手你已弃牌 —— 等结算后自动进入下一手</div>
       <div class="mc-actions">${leaveBtn}</div>`;
@@ -3617,7 +3675,9 @@ function pokerHtml() {
         <span class="pk-timertext" id="pkTimerText">${Math.ceil(left / 1000)} 秒</span>
         ${myTurn
           ? `<button class="bj-extend" onclick="pkExtend()" title="本次行动时间 +30 秒（可反复点）">延时</button>`
-          : ''}
+          : (g.phase === 'broke' && mySeat
+            ? `<button class="bj-extend" onclick="pkExtend()" title="筹钱窗口 +30 秒（可反复点）">延时</button>`
+            : '')}
       </div>
       <div class="bj-dealer">
         <div class="bj-label">底池</div>
@@ -3635,12 +3695,17 @@ function maybePoker() {
   const on = !!(g && g.type === 'poker' && S.phase === 'playing');
   if (!on) {
     if (casinoKind === 'poker') { casinoKind = null; stopPokerTicker(); closeModal(); }
-    if (!g || (g.type !== 'poker' && g.type !== 'gamble' && g.type !== 'pick')) pokerDismissed = false;
+    if (!g || (g.type !== 'poker' && g.type !== 'gamble' && g.type !== 'pick')) {
+      pokerDismissed = false;
+      pokerAwayState = false;          // 牌桌散了 → 筹钱状态一并复位（和 21 点的 gambleAway 同口径）
+    }
     return;
   }
   const mySeat = (g.seats || []).find((s) => s.playerId === myId) || null;
   const actor = g.seats[g.actor] || null;
   const myTurn = !!(mySeat && actor && actor.playerId === myId && g.phase === 'play' && !mySeat.folded && !mySeat.allIn);
+  // 主动「回棋盘筹钱」→ 弹窗不顶回来，改由右下角浮标回桌（21 点同款）
+  if (pokerAwayState) { renderBackTableFab(); return; }
   if (myTurn) pokerDismissed = false;
   else pkBetDraft = null;      // 不轮到自己就别留着上一次的加注草稿（下一手会从最小加注重新起）
   if (pokerDismissed) { renderBackTableFab(); return; }

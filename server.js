@@ -442,6 +442,8 @@ io.on('connection', (socket) => {
   socket.on('poker:raise', (amount) => withRoom((room) => room.pokerAction(joined.playerId, 'raise', Number(amount))));
   socket.on('poker:allin', () => withRoom((room) => room.pokerAction(joined.playerId, 'allin')));
   socket.on('poker:extend', () => withRoom((room) => room.pokerExtend(joined.playerId)));
+  // 回棋盘筹钱 / 回牌桌：和 21 点的 gamble:away 同构（座位留着，筹好了回来接着打）
+  socket.on('poker:away', (away) => withRoom((room) => room.pokerAway(joined.playerId, away)));
   socket.on('poker:next', () => withRoom((room) => room.pokerNextHand(joined.playerId)));
   socket.on('poker:leave', () => withRoom((room) => room.pokerLeave(joined.playerId)));
   socket.on('poker:close', () => withRoom((room) => room.pokerClose(joined.playerId)));

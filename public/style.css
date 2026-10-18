@@ -1461,6 +1461,12 @@ input { font-family: inherit; }
 /* 并列最大（打平）：不打金边、不挂皇冠 —— 中性灰边框 + 「打平」标，和「通吃」区分开 */
 .bj-seat.push { border-color: rgba(148, 163, 184, .58); }
 .bj-tag.push { background: #94a3b8; color: #0f172a; }
+/* 爆牌出局：暗红边框 + 「爆」角标 + 手牌压暗。
+   爆牌的牌照旧全亮（出局是公开状态，藏起来会变成信息真空），
+   但必须和「结算全翻」长得不一样 —— 否则玩家分不清这张亮牌代表"他死了"还是"这把打完了"。 */
+.bj-seat.bust { border-color: rgba(248, 113, 113, .52); }
+.bj-seat.bust .bj-row { opacity: .7; }
+.bj-tag.bust { background: #ef4444; color: #fff; }
 /* 中央底池（互比模式取代了庄家牌位） */
 .bj-pot-num { font-size: 26px; font-weight: 900; color: var(--gold); line-height: 1.15; }
 /* 牌桌里的禁用按钮：只给 opacity 的话，金色按钮半透明看着仍像能点 —— 明确铺灰底 */
@@ -1662,3 +1668,6 @@ html.gm-off #btnGM { display: none !important; }
   color: #2a1e04; background: linear-gradient(135deg, #ffd977, #eda930);
   border-color: rgba(255,255,255,.28);
 }
+
+/* 「回棋盘筹钱中」的座位标记：和 BTN/SB/BB 同一套胶囊样式，但用金色区分 */
+.pk-tag.away { background: #f5c451; color: #3a2a05; }

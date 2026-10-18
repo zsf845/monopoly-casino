@@ -182,6 +182,9 @@ const POKER_BOT_STACK = 2000;         // AI 陪打座的初始筹码（银行出
 const POKER_BOT_MS = 1400;            // AI 思考时长（给玩家一点节奏感）
 const POKER_EXTEND_MS = 30000;        // 「延时」按钮一次把本次行动时间往后推多少（可反复点）
 const POKER_MAX_SEATS = 4;            // 一张桌最多 4 座
+// 桌上凑不够 2 个有筹码的人时，牌桌**不散场**，停下来等筹钱（和 21 点下注期同一个窗口长度）。
+// 到了还没筹到才兜底散场 —— 否则「all in 输光」会直接把没打完的手数和桌上的奖池一起吞掉。
+const POKER_WAIT_MS = 90000;
 
 /**
  * 🚌 命运「发财车」的动态概率 —— **浴缸形：两端高、中间低**。
@@ -3019,7 +3022,10 @@ class Room {
       return this.io.to(p.socketId || this.id).emit('toast', `⛔ 你现在不能入座：${this.whyNotPlayable(p) || '当前状态不允许'}`);
     }
     if (this.pokerSeatOf(playerId)) return;
-    if (g.phase !== 'result') return this.io.to(this.id).emit('toast', '这一手正在进行，等这手打完再入座');
+    // 「等筹钱」阶段桌上没在发牌，随时可以坐回来
+    if (g.phase !== 'result' && g.phase !== 'broke') {
+      return this.io.to(this.id).emit('toast', '这一手正在进行，等这手打完再入座');
+    }
     if (g.seats.length >= POKER_MAX_SEATS) return this.io.to(this.id).emit('toast', `这桌坐满了（${POKER_MAX_SEATS} 座）`);
     // 有真人上来 → 先把 AI 位让出来（口径：有真人时就是纯真人桌）
     const botIdx = g.seats.findIndex((s) => s.isBot);
@@ -3033,6 +3039,8 @@ class Room {
       folded: false, allIn: false, bet: 0, total: 0, acted: false, lastAction: null,
     });
     this.log(`🃏 ${p.name} 坐上了德州牌桌（下一手开始参与）`, 'info');
+    // 卡在「等筹钱」时坐回来 → 立刻试着续上（钱还不够会再停回这个阶段，不会散场）
+    if (g.phase === 'broke') return this.pokerStartHand(g);
     this.sendState();
   }
 
@@ -3062,19 +3070,60 @@ class Room {
     this.finishPoker();
   }
 
+  /**
+   * 暂离牌桌回棋盘筹钱 —— 和 21 点的 `gambleAway` 完全同构：
+   * 座位保留、牌桌不倒、倒计时照跑（显示即真实），只是把面板收起来让玩家去抵押 / 拆房 / 挂牌 / 贷款。
+   * 筹到钱点右下角「♠ 回牌桌」→ 这里收到 away=false → 若正卡在「等筹钱」阶段就立刻重试开手。
+   */
+  pokerAway(playerId, away) {
+    if (this.phase !== 'playing') return;
+    const g = this.pending;
+    if (!g || g.type !== 'poker') return;
+    const seat = this.pokerSeatOf(playerId);
+    if (!seat) return;
+    const p = this.getPlayer(playerId);
+    const want = away === undefined ? true : !!away;
+    if (!!seat.away === want) return;
+    seat.away = want;
+    this.log(
+      `💰 ${p ? p.name : '玩家'} ${want ? '回棋盘筹钱（座位留着，回来接着打）' : '回到了德州牌桌'}`,
+      'info'
+    );
+    // 人回来了：卡在「等筹钱」就直接再试一次开手（钱还不够会再回到这个阶段，不会散场）
+    if (!want && g.phase === 'broke') return this.pokerStartHand(g);
+    this.sendState();
+  }
+
   /** 开一手：清状态 → 移按钮 → 投盲注 → 发底牌 → 从大盲左侧开始行动 */
   pokerStartHand(g) {
     if (!g || g.type !== 'poker') return;
     this.clearPokerTimers();
-    // 掉线 / 破产 / 托管 的真人离席；AI 烧光筹码也下桌
+    // 掉线 / 破产 / 托管 / 已离开 的真人直接离席；
+    // ⚠️ **只是没钱**的人不能在这里踢掉 —— 那样 all in 输光就会变成「能上桌的人不够 → 整桌散场」，
+    //    剩下的手数打不完、桌上的奖池也一起没了（2026-10-18 用户实测）。没钱的人交给下面「等筹钱」分支。
     g.seats = g.seats.filter((s) => {
-      if (s.isBot) return (s.stack || 0) >= POKER_BB;
+      if (s.isBot) return true;
       const p = this.getPlayer(s.playerId);
-      return p && !p.bankrupt && !p.left && this.isManual(p) && p.money > 0;
+      return p && !p.bankrupt && !p.left && this.isManual(p);
     });
-    if (g.seats.length < 2) {
-      this.log('🃏 能上桌的人不够，牌桌散了', 'info');
-      return this.finishPoker();
+    // AI 陪打座的筹码是银行发的：烧光了就重新买入，否则单挑局会因为 AI 没钱把牌桌一起拖散
+    for (const s of g.seats) {
+      if (!s.isBot || (s.stack || 0) >= POKER_BB) continue;
+      s.stack = POKER_BOT_STACK;
+      this.log(`🤖 ${this.pokerName(s)} 筹码见底，重新买入 ¥${POKER_BOT_STACK}`, 'info');
+    }
+
+    // 手上一个筹码都没有的人，这一手参与不了（连小盲都投不出）
+    const ready = g.seats.filter((s) => this.pokerStack(s) > 0);
+    if (ready.length < 2) return this.pokerWaitForMoney(g);
+
+    // 有筹码的人接着打；没筹码的本手先下桌（筹到钱点「♠ 入座」还能坐回来）
+    if (ready.length !== g.seats.length) {
+      for (const s of g.seats) {
+        if (ready.includes(s)) continue;
+        this.log(`🃏 ${this.pokerName(s)} 手上没有筹码，本手先下桌（筹到钱可以重新入座）`, 'warn');
+      }
+      g.seats = ready;
     }
 
     g.handNo = (g.handNo || 0) + 1;
@@ -3118,6 +3167,43 @@ class Room {
 
     g.actor = bbIdx;
     this.pokerAdvanceFrom(g, bbIdx);
+  }
+
+  /**
+   * 凑不够两家有筹码 → **不散场**，停在「等筹钱」阶段：
+   * 座位全部保留、桌面清空、挂一条 POKER_WAIT_MS 的倒计时。
+   * 玩家点「💰 回棋盘筹钱」去抵押 / 拆房 / 挂牌 / 贷款，筹够 ¥50 点「♠ 回牌桌」立刻续上；
+   * 倒计时到点还凑不齐才兜底散场（和 21 点下注超时同口径）。
+   * ⚠️ 这里的 g 不能清 pending —— 清了就等于「游戏自动结束」，剩下的手数和奖池全没了。
+   */
+  pokerWaitForMoney(g) {
+    this.clearPokerTimers();
+    g.phase = 'broke';
+    g.actor = -1;
+    g.street = 'preflop';
+    g.board = [];
+    g.pot = 0;
+    g.currentBet = 0;
+    g.minRaise = POKER_BB;
+    g.results = null;
+    for (const s of g.seats) {
+      s.hole = []; s.bet = 0; s.total = 0;
+      s.folded = false; s.allIn = false; s.acted = false;
+      s.lastAction = null; s.result = null; s.profit = 0;
+    }
+    g.brokeIds = g.seats.filter((s) => this.pokerStack(s) < POKER_SB).map((s) => s.playerId);
+    g.needChips = POKER_SB;
+    g.remainHands = Math.max(0, (g.maxHands || 0) - (g.handNo || 0));
+    this.refreshGambleTimer(POKER_WAIT_MS);
+    const names = g.brokeIds.map((id) => (this.getPlayer(id) || {}).name).filter(Boolean);
+    const who = names.length ? names.join('、') : '桌上的人';
+    this.log(
+      `🃏 筹码不够开局 —— ${who} 至少要凑到 ¥${POKER_SB} 才能继续；` +
+      `座位和奖池都留着，${g.remainHands} 手还没打完（${Math.round(POKER_WAIT_MS / 1000)} 秒内点「回牌桌」接着打）`,
+      'warn'
+    );
+    this.fx({ type: 'toast', text: `🃏 ${who} 筹码不足，先回棋盘筹钱 —— 剩下的手数还在桌上`, kind: 'warn' });
+    this.sendState();
   }
 
   /** 投盲注 / 补盲（金额不足自动全下） */
@@ -3260,7 +3346,20 @@ class Room {
   pokerExtend(playerId) {
     if (this.phase !== 'playing') return;
     const g = this.pending;
-    if (!g || g.type !== 'poker' || g.phase !== 'play') return;
+    if (!g || g.type !== 'poker') return;
+    // 「等筹钱」阶段也允许延时：正在抵押 / 拆房的人需要多一点时间，和 21 点下注期同口径
+    if (g.phase === 'broke') {
+      const seat = this.pokerSeatOf(playerId);
+      if (!seat) return this.io.to(this.id).emit('toast', '只有牌桌上的人才能延时');
+      const p0 = this.getPlayer(playerId);
+      const now0 = Date.now();
+      g.deadline = Math.max(g.deadline || 0, now0) + POKER_EXTEND_MS;
+      g.ms = Math.max(g.ms || 0, g.deadline - now0);
+      this.armGambleTimeout();
+      this.log(`⏳ ${p0 ? p0.name : '玩家'} 延时 ${Math.round(POKER_EXTEND_MS / 1000)} 秒（筹钱窗口往后推）`, 'info');
+      return this.sendState();
+    }
+    if (g.phase !== 'play') return;
     const seat = g.seats[g.actor];
     if (!seat || seat.playerId !== playerId) {
       return this.io.to(this.id).emit('toast', '只有轮到你行动时才能延时');
@@ -3420,7 +3519,9 @@ class Room {
     const g = this.pending;
     if (!g || g.type !== 'poker') return;
     if (g.done) return this.finishPoker();
-    if (g.phase !== 'result') return this.io.to(this.id).emit('toast', '这一手还没打完');
+    if (g.phase !== 'result' && g.phase !== 'broke') {
+      return this.io.to(this.id).emit('toast', '这一手还没打完');
+    }
     if (playerId !== g.ownerId) return this.io.to(this.id).emit('toast', '等开桌的人决定要不要继续');
     this.pokerStartHand(g);
   }
@@ -3429,6 +3530,13 @@ class Room {
   timeoutPoker() {
     const g = this.pending;
     if (!g || g.type !== 'poker') return;
+    if (g.phase === 'broke') {
+      // 筹钱窗口到了：凑齐了就接着打完剩下的手数，还凑不齐才兜底散场
+      const ready = g.seats.filter((s) => this.pokerStack(s) > 0);
+      if (ready.length >= 2) return this.pokerStartHand(g);
+      this.log(`🃏 筹钱时间到，桌上仍凑不够两家 —— 牌桌散了（奖池 ¥${this.pot} 留在场上）`, 'warn');
+      return this.finishPoker();
+    }
     if (g.phase === 'result') {
       if (g.done) return this.finishPoker();
       return this.pokerStartHand(g);
@@ -4350,6 +4458,8 @@ class Room {
     if (this.currentPlayer() && this.currentPlayer().id === p.id) return true;
     const g = this.pending;
     if (g && g.type === 'gamble') return !!this.gambleSeat(p.id);
+    // 德州牌桌上同样允许筹钱（座位在 = 筹码见底时能抵押 / 拆房 / 挂牌 / 贷款，和 21 点一个口径）
+    if (g && g.type === 'poker') return !!this.pokerSeatOf(p.id);
     return false;
   }
 
