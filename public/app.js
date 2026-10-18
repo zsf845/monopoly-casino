@@ -700,10 +700,16 @@ function updateBoard() {
  *  这些牌子不属于格子 DOM —— 格子有 overflow:hidden，飘不出格子边缘；
  *  所以统一画在 #lmkLayer 上，按地块的 bounding rect 反推坐标。
  *  朝向跟着地块走：底边挂在色带上沿、顶边挂在色带下沿（横放居中）；
- *  左边挂在色带右侧、右边挂在色带左侧（垂直居中）—— 沿边自然排成一行/一列，拐角不会互相压。 */
+ *  左边挂在色带右侧、右边挂在色带左侧（垂直居中）—— 沿边自然排成一行/一列。
+ *
+ *  ⚠️ 拐角会擦边（窄屏实测 390px：拐角格 39px、边格高 45.7px，横边牌底沿与竖边牌顶沿
+ *  重合 1.3px）。所以排完再走一遍「实测矩形退让」：竖边牌沿边方向让、同排相邻牌沿排列方向让，
+ *  保证 ≥1.5px 间隙。用实测 rect 而不是估算尺寸，才能适配任意屏宽 + 任意牌宽（🏛×16 更宽）。 */
+const LMK_GAP = 1.5;           // 牌与牌之间至少留的间隙（px）
 function positionLandmarks() {
   if (!S || !boardBuilt) return;
   const boardRect = $('#board').getBoundingClientRect();
+  const items = [];
   lmkEls.forEach((e, i) => {
     const tile = tileEls[i];
     if (!e || !tile) return;
@@ -716,8 +722,41 @@ function positionLandmarks() {
     else if (side === 'top') { y = r.bottom - boardRect.top + 2; ty = '0'; }
     else if (side === 'left') { x = r.right - boardRect.left + 2; tx = '0'; }
     else if (side === 'right') { x = r.left - boardRect.left - 2; tx = '-100%'; }
+    const it = { e, x, y, tx, ty, vert: side === 'left' || side === 'right' };
+    e._lm = it;
     e.style.transform = `translate(${x}px, ${y}px) translate(${tx}, ${ty})`;
+    items.push(it);
   });
+  // 碰撞退让：每轮只挪一块再重量，最多 8 轮（四个拐角各可能撞一次，4 轮起步）
+  for (let pass = 0; pass < 8; pass++) {
+    const rects = items.map((it) => it.e.getBoundingClientRect());
+    let moved = false;
+    outer: for (let a = 0; a < items.length; a++) {
+      for (let b = a + 1; b < items.length; b++) {
+        const ra = rects[a], rb = rects[b];
+        const ox = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
+        const oy = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+        if (ox <= 0 || oy <= 0) continue;
+        const A = items[a], B = items[b];
+        // 混搭时让竖边那块（沿边让，保持与色带的贴合）；都竖边沿 y、都横边沿 x
+        const byY = A.vert !== B.vert ? true : A.vert;
+        const t = A.vert !== B.vert ? (A.vert ? A : B) : B;
+        const o = t === A ? B : A;
+        const rt = t.e.getBoundingClientRect(), ro = o.e.getBoundingClientRect();
+        if (byY) {
+          const dir = (rt.top + rt.height / 2) <= (ro.top + ro.height / 2) ? -1 : 1;
+          t.y += dir * (oy + LMK_GAP);
+        } else {
+          const dir = (rt.left + rt.width / 2) <= (ro.left + ro.width / 2) ? -1 : 1;
+          t.x += dir * (ox + LMK_GAP);
+        }
+        t.e.style.transform = `translate(${t.x}px, ${t.y}px) translate(${t.tx}, ${t.ty})`;
+        moved = true;
+        break outer;
+      }
+    }
+    if (!moved) break;
+  }
 }
 
 /* ---- 棋子 ---- */
