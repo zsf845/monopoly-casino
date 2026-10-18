@@ -582,24 +582,28 @@ function updateBoard() {
     e.classList.toggle('mortgaged', !!cell.mortgaged);
     e.classList.toggle('listed', !!listingOf(i));
 
-    // 建筑 + 🏛 地标：两者共用「内侧边」那条角标带（房子是圆点、地标是金色倍数牌）。
-    // 地标放着也会有，所以条件从「有房子」放宽到「有房子或有地标」。
+    // 建筑：房子圆点贴在「内侧边」那条角标带上。
     const old = e.querySelector('.houses');
     if (old) old.remove();
     const lmk = Math.max(0, Math.floor(Number(cell.landmark) || 0));
-    if (cell.houses > 0 || lmk > 0) {
+    if (cell.houses > 0) {
       const h = el('div', 'houses');
       if (cell.houses === 5) {
         h.innerHTML = '<i class="hotel"></i>';
-      } else if (cell.houses > 0) {
+      } else {
         h.innerHTML = Array.from({ length: cell.houses }, () => '<i></i>').join('');
       }
-      if (lmk > 0) {
-        const b = el('span', 'lmk', `🏛${lmLabel(cell)}`);
-        b.title = `地标 ${lmk} 层：这块地的过路费 ×${lmFactor(cell)}`;
-        h.appendChild(b);
-      }
       e.appendChild(h);
+    }
+    // 🏛 地标角标：必须是独立元素，**不能塞进 .houses**。
+    // 角标带只有 42×15（底/顶边），4 栋房已占 24.5px，再塞一块 25px 的倍数牌就会
+    // 触发 flex 换行，一半房子掉到第二行、溢出色块 —— 也就是「房子没画在色块上」。
+    const oldLmk = e.querySelector('.lmk');
+    if (oldLmk) oldLmk.remove();
+    if (lmk > 0) {
+      const b = el('span', 'lmk', lmLabel(cell));
+      b.title = `地标 ${lmk} 层：这块地的过路费 ×${lmFactor(cell)}`;
+      e.appendChild(b);
     }
     e.classList.toggle('hasLandmark', lmk > 0);
   });

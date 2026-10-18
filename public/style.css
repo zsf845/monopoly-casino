@@ -490,9 +490,11 @@ input { font-family: inherit; }
 }
 .houses i.hotel { width: 9px; height: 6px; border-radius: 2px; background: #f87171; box-shadow: 0 0 7px rgba(248,113,113,.9); }
 
-/* 🏛 地标角标：金色的「×N」小牌，和房子共用内侧那条角标带（房子在后、地标在前） */
-.houses .lmk {
-  order: -1;                              /* 排在房子圆点前面，一眼能看见倍数 */
+/* 🏛 地标角标：金色「×N」小牌，贴在角标带上「挂牌角标之外」的那一端。
+   ⚠️ 它是 .tile 的直接子元素，**不能放进 .houses** —— 角标带只有 42×15（底/顶边），
+   4 栋房已占 24.5px，再挤一块 25px 的倍数牌会触发 flex 换行，房子掉到第二行溢出色块。 */
+.tile > .lmk {
+  position: absolute; z-index: 3; pointer-events: none;
   font-size: 8px; line-height: 10px; font-weight: 900;
   padding: 0 2.5px; border-radius: 3px;
   color: #2a1b02; letter-spacing: .2px; white-space: nowrap;
@@ -500,6 +502,19 @@ input { font-family: inherit; }
   box-shadow: 0 0 7px rgba(245,158,11,.95);
   font-variant-numeric: tabular-nums;
 }
+.tile[data-side="bottom"] > .lmk,
+.tile:not([data-side]) > .lmk { top: 1px; left: 2px; }
+.tile[data-side="top"] > .lmk { bottom: 1px; left: 2px; }
+.tile[data-side="left"] > .lmk { bottom: 1px; right: 1px; }
+.tile[data-side="right"] > .lmk { bottom: 1px; left: 1px; }
+
+/* 有地标的格子：房子靠另一端排、且绝不换行 —— 和倍数牌各占一头，互不挤占 */
+.tile.hasLandmark[data-side="bottom"] > .houses,
+.tile.hasLandmark[data-side="top"] > .houses,
+.tile:not([data-side]).hasLandmark > .houses { justify-content: flex-end; flex-wrap: nowrap; }
+.tile.hasLandmark[data-side="left"] > .houses,
+.tile.hasLandmark[data-side="right"] > .houses { justify-content: flex-start; flex-wrap: nowrap; }
+
 .tile.hasLandmark { outline: 2px solid rgba(245,158,11,.8); outline-offset: -2px; }
 
 /* ------- 棋子 ------- */
@@ -1274,6 +1289,7 @@ input { font-family: inherit; }
   .token { width: 21px; height: 21px; margin: -10.5px 0 0 -10.5px; font-size: 12px; }
   .houses i { width: 4px; height: 4px; }
   .houses i.hotel { width: 7px; height: 5px; }
+  .tile > .lmk { font-size: 7px; line-height: 9px; padding: 0 1.5px; border-radius: 2px; }
 
   /* 棋盘中心收一收，别挤占格子 */
   .dice-area { margin: 8px 0 7px; gap: 9px; }
