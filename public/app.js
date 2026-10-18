@@ -42,6 +42,7 @@ let sharkDraft = null;    // 🦈 高利贷输入框草稿
 
 const tileEls = [];
 const tokenEls = {};
+const buildEls = [];      // 🏠 建筑标记（棋盘中央内侧那一圈），按地块索引缓存
 const vpos = {};          // 视觉位置（用于动画）
 const animating = new Set();
 let boardBuilt = false;
@@ -563,7 +564,7 @@ function buildBoard() {  const wrap = $('#tiles');
     tileEls[t.i] = e;
   });
   boardBuilt = true;
-  requestAnimationFrame(() => positionTokens());
+  requestAnimationFrame(() => { positionTokens(); positionBuildings(); });
 }
 
 function updateBoard() {
@@ -582,37 +583,65 @@ function updateBoard() {
     e.classList.toggle('mortgaged', !!cell.mortgaged);
     e.classList.toggle('listed', !!listingOf(i));
 
-    // 建筑：房子圆点贴在「内侧边」那条角标带上。
-    const old = e.querySelector('.houses');
-    if (old) old.remove();
+    // 建筑：画在棋盘中央内侧、贴着各自地块的那一圈空地上（4 栋房排 2×2），
+    // 不占格子的色块 —— 色块只有 42×15，塞不下房子 + 地标牌。
     const lmk = Math.max(0, Math.floor(Number(cell.landmark) || 0));
+    let bd = buildEls[i];
     if (cell.houses > 0) {
-      const h = el('div', 'houses');
-      if (cell.houses === 5) {
-        h.innerHTML = '<i class="hotel"></i>';
-      } else {
-        h.innerHTML = Array.from({ length: cell.houses }, () => '<i></i>').join('');
+      if (!bd) {
+        bd = el('div', 'bld');
+        $('#buildLayer').appendChild(bd);
+        buildEls[i] = bd;
       }
-      e.appendChild(h);
+      const hotel = cell.houses >= 5;
+      bd.classList.toggle('hotel', hotel);
+      const want = hotel ? 1 : cell.houses;
+      if (bd.children.length !== want) {
+        bd.innerHTML = Array.from({ length: want }, () => `<i class="${hotel ? 'ht' : ''}"></i>`).join('');
+      }
+    } else if (bd) {
+      bd.remove();
+      delete buildEls[i];
     }
-    // 🏛 地标角标：必须是独立元素，**不能塞进 .houses**。
-    // 角标带只有 42×15（底/顶边），4 栋房已占 24.5px，再塞一块 25px 的倍数牌就会
-    // 触发 flex 换行，一半房子掉到第二行、溢出色块 —— 也就是「房子没画在色块上」。
+    // 🏛 地标角标：「🏛×N」金色小牌，贴在格子色带的一角（挂牌 🏷 已挪到左上避开）
     const oldLmk = e.querySelector('.lmk');
     if (oldLmk) oldLmk.remove();
     if (lmk > 0) {
-      const b = el('span', 'lmk', lmLabel(cell));
+      const b = el('span', 'lmk', `🏛${lmLabel(cell)}`);
       b.title = `地标 ${lmk} 层：这块地的过路费 ×${lmFactor(cell)}`;
       e.appendChild(b);
     }
     e.classList.toggle('hasLandmark', lmk > 0);
   });
+  positionBuildings();
 
   // 高亮当前待处理的地块（购买 / 加盖）
   $$('#tiles .tile.hl').forEach((x) => x.classList.remove('hl'));
   if (S.pending && (S.pending.type === 'buy' || S.pending.type === 'build') && S.pending.playerId === myId) {
     tileEls[S.pending.tile]?.classList.add('hl');
   }
+}
+
+/** 🏠 把建筑标记摆到「棋盘中央内侧、贴着地块」的位置（4 栋房 2×2、旅馆一栋大的）。
+ *  这些标记不属于格子 DOM —— 格子有 overflow:hidden，飘不出格子边缘；
+ *  所以统一画在 #buildLayer 上，按地块的 bounding rect 反推坐标。 */
+function positionBuildings() {
+  if (!S || !boardBuilt) return;
+  const boardRect = $('#board').getBoundingClientRect();
+  buildEls.forEach((e, i) => {
+    const tile = tileEls[i];
+    if (!e || !tile) return;
+    const r = tile.getBoundingClientRect();
+    let x = r.left - boardRect.left + r.width / 2;
+    let y = r.top - boardRect.top + r.height / 2;
+    const D = 13;                  // 离地块内缘的距离：让 2×2 的房子组整组落在格子外（中央那圈空地）
+    const side = tile.dataset.side;
+    if (side === 'bottom') y = r.top - boardRect.top - D;         // 底边格子 → 往中心（上）
+    else if (side === 'top') y = r.bottom - boardRect.top + D;    // 顶边格子 → 往中心（下）
+    else if (side === 'left') x = r.right - boardRect.left + D;   // 左边格子 → 往中心（右）
+    else if (side === 'right') x = r.left - boardRect.left - D;   // 右边格子 → 往中心（左）
+    e.style.transform = `translate(${x}px, ${y}px) translate(-50%, -50%)`;
+  });
 }
 
 /* ---- 棋子 ---- */
@@ -641,6 +670,7 @@ function syncTokens() {
     e.classList.toggle('turn', !!cur && cur.id === pid && S.phase === 'playing');
   });
   positionTokens();
+  positionBuildings();
 }
 
 function positionTokens() {
@@ -4693,9 +4723,11 @@ socket.on('game:start', () => {
   boardBuilt = false;
   $('#tiles').innerHTML = '';
   $('#tokenLayer').innerHTML = '';
+  $('#buildLayer').innerHTML = '';
   Object.keys(tokenEls).forEach((k) => delete tokenEls[k]);
+  buildEls.length = 0;
   buildBoard();
-  requestAnimationFrame(positionTokens);
+  requestAnimationFrame(() => { positionTokens(); positionBuildings(); });
   sfx.win();
 });
 
@@ -4947,7 +4979,7 @@ function fitBoard() {
   const size = Math.floor(Math.min(w, h));
   board.style.width = size + 'px';
   board.style.height = size + 'px';
-  requestAnimationFrame(positionTokens);
+  requestAnimationFrame(() => { positionTokens(); positionBuildings(); });
 }
 
 /** 顶栏高度会随断点变（窄屏换成「信息一行 + 按钮一行」，从 46px 涨到 68px）。

@@ -478,21 +478,36 @@ input { font-family: inherit; }
   50% { box-shadow: 0 0 0 6px rgba(245,196,81,0), inset 0 0 20px rgba(245,196,81,.45); }
 }
 
-.houses { position: absolute; z-index: 2; display: flex; gap: 1.5px; flex-wrap: wrap; justify-content: center; align-items: center; }
-.tile[data-side="bottom"] .houses { top: 1px; left: 2px; right: 2px; }
-.tile[data-side="top"] .houses { bottom: 1px; left: 2px; right: 2px; }
-.tile[data-side="left"] .houses { right: 1px; top: 2px; bottom: 2px; flex-direction: column; }
-.tile[data-side="right"] .houses { left: 1px; top: 2px; bottom: 2px; flex-direction: column; }
-.tile:not([data-side]) .houses { top: 1px; left: 2px; right: 2px; }
-.houses i {
-  width: 5px; height: 5px; border-radius: 1.5px; background: #4ade80;
-  box-shadow: 0 0 5px rgba(74,222,128,.85), inset 0 -1px 0 rgba(0,0,0,.35);
+/* ------- 建筑（房子 / 旅馆）-------
+   ⚠️ 房子**不再画在格子的色块上**（色块只有 42×15，塞 4 个房子 + 🏛 牌必爆），
+   而是画在棋盘中央内侧、紧贴各自地块的那一圈空地上，4 栋房排 2×2。
+   位置由 JS 的 positionBuildings() 算，这里只管造型。 */
+#buildLayer { position: absolute; inset: 0; pointer-events: none; z-index: 5; }
+.bld {
+  position: absolute; left: 0; top: 0;
+  display: flex; flex-wrap: wrap; gap: 2px;
+  justify-content: center; align-items: center;
+  width: 20px;                       /* 9×2 + 2 gap：4 栋房正好排成 2×2，不足 4 栋时整行居中 */
+  will-change: transform;
 }
-.houses i.hotel { width: 9px; height: 6px; border-radius: 2px; background: #f87171; box-shadow: 0 0 7px rgba(248,113,113,.9); }
+/* 小房子剪影：屋顶三角 + 屋身，比 emoji 清晰、颜色可控 */
+.bld i {
+  width: 9px; height: 9px; display: block;
+  background: #4ade80;
+  clip-path: polygon(50% 0%, 100% 40%, 86% 40%, 86% 100%, 14% 100%, 14% 40%, 0% 40%);
+  filter: drop-shadow(0 0 3px rgba(74,222,128,.9));
+}
+/* 旅馆：一栋明显更大的红房子（只有一栋，宽度自适应） */
+.bld.hotel { width: auto; }
+.bld i.ht {
+  width: 20px; height: 20px;
+  background: #f87171;
+  clip-path: polygon(50% 0%, 100% 38%, 88% 38%, 88% 100%, 12% 100%, 12% 38%, 0% 38%);
+  filter: drop-shadow(0 0 4px rgba(248,113,113,.95));
+}
 
-/* 🏛 地标角标：金色「×N」小牌，贴在角标带上「挂牌角标之外」的那一端。
-   ⚠️ 它是 .tile 的直接子元素，**不能放进 .houses** —— 角标带只有 42×15（底/顶边），
-   4 栋房已占 24.5px，再挤一块 25px 的倍数牌会触发 flex 换行，房子掉到第二行溢出色块。 */
+/* 🏛 地标角标：金色「🏛×N」小牌，贴在格子的角标带上。
+   ⚠️ 它是 .tile 的直接子元素（房子已经搬到中央空地，这里不会再被挤） */
 .tile > .lmk {
   position: absolute; z-index: 3; pointer-events: none;
   font-size: 8px; line-height: 10px; font-weight: 900;
@@ -503,17 +518,10 @@ input { font-family: inherit; }
   font-variant-numeric: tabular-nums;
 }
 .tile[data-side="bottom"] > .lmk,
-.tile:not([data-side]) > .lmk { top: 1px; left: 2px; }
-.tile[data-side="top"] > .lmk { bottom: 1px; left: 2px; }
+.tile:not([data-side]) > .lmk { top: 1px; right: 2px; }
+.tile[data-side="top"] > .lmk { bottom: 1px; right: 2px; }
 .tile[data-side="left"] > .lmk { bottom: 1px; right: 1px; }
-.tile[data-side="right"] > .lmk { bottom: 1px; left: 1px; }
-
-/* 有地标的格子：房子靠另一端排、且绝不换行 —— 和倍数牌各占一头，互不挤占 */
-.tile.hasLandmark[data-side="bottom"] > .houses,
-.tile.hasLandmark[data-side="top"] > .houses,
-.tile:not([data-side]).hasLandmark > .houses { justify-content: flex-end; flex-wrap: nowrap; }
-.tile.hasLandmark[data-side="left"] > .houses,
-.tile.hasLandmark[data-side="right"] > .houses { justify-content: flex-start; flex-wrap: nowrap; }
+.tile[data-side="right"] > .lmk { bottom: 1px; right: 1px; }
 
 .tile.hasLandmark { outline: 2px solid rgba(245,158,11,.8); outline-offset: -2px; }
 
@@ -908,7 +916,7 @@ input { font-family: inherit; }
 /* 在售标记：棋盘右上角一个小标签 */
 .tile.listed::after {
   content: '🏷';
-  position: absolute; top: 1px; right: 2px;
+  position: absolute; top: 1px; left: 2px;      /* 让给右下角的地标牌，自己挪到左上 */
   font-size: 9px; line-height: 1;
   filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .7));
   pointer-events: none; z-index: 2;
@@ -1287,8 +1295,10 @@ input { font-family: inherit; }
   .tile[data-side="right"] .t-name.long { letter-spacing: -0.9px; }
 
   .token { width: 21px; height: 21px; margin: -10.5px 0 0 -10.5px; font-size: 12px; }
-  .houses i { width: 4px; height: 4px; }
-  .houses i.hotel { width: 7px; height: 5px; }
+  .bld { gap: 1.5px; width: 16px; }
+  .bld.hotel { width: auto; }
+  .bld i { width: 7px; height: 7px; }
+  .bld i.ht { width: 15px; height: 15px; }
   .tile > .lmk { font-size: 7px; line-height: 9px; padding: 0 1.5px; border-radius: 2px; }
 
   /* 棋盘中心收一收，别挤占格子 */
