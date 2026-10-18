@@ -1721,9 +1721,16 @@ html.gm-off #btnGM { display: none !important; }
 .pk-tag.house { background: #22c55e; color: #04240f; }
 /* 结算时点明「庄家赢走的钱进奖池」 */
 .pk-jackpot { margin-top: 4px; font-size: 11.5px; font-weight: 700; color: var(--gold); }
+/* 本手观战：座位留人、但整张卡片压暗，一眼能和参战的人分开 */
+.pk-tag.sitout { background: #64748b; color: #f8fafc; }
+.pk-seat.sitout { opacity: .62; }
+.pk-seat.sitout .bj-row { opacity: .5; }
 /* 常驻的「回棋盘筹钱」入口：不抢主按钮的视觉，但始终在场 */
 .pk-away-row { display: flex; justify-content: center; margin-top: 10px; }
 .pk-away-btn { font-size: 12.5px; padding: 7px 16px; border-radius: 10px; }
+/* 「本手观战 / 参战」入口：和筹钱按钮同一行尺寸，但用中性色（这是可逆的开关，不是退场） */
+.pk-sitout-row { display: flex; justify-content: center; margin-top: 10px; }
+.pk-sitout-btn { font-size: 12.5px; padding: 7px 16px; border-radius: 10px; }
 /* 座位不设上限（最多 8 真人 + 庄家）：人一多就横向铺开，别把弹窗拉成一条长蛇 */
 .pk-seats { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 8px; }
 .pk-seats .pk-seat { min-width: 0; }

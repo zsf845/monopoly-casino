@@ -2862,10 +2862,13 @@ class Room {
     return !!g && (g.type === 'gamble' || g.type === 'poker' || g.type === 'pick');
   }
 
+  /** 本手观战的座位也在桌上（欠债 / 筹钱 / 离席都要认它），所以两处一起查 */
   pokerSeatOf(playerId) {
     const g = this.pending;
     if (!g || g.type !== 'poker') return null;
-    return (g.seats || []).find((s) => s.playerId === playerId) || null;
+    return (g.seats || []).find((s) => s.playerId === playerId)
+      || (g.observers || []).find((s) => s.playerId === playerId)
+      || null;
   }
 
   pokerName(seat) {
@@ -3029,17 +3032,22 @@ class Room {
     const humans = this.players.filter((x) => this.isManual(x));
     // 真人**一个都不落**（房间上限 MAX_PLAYERS 人全上桌），庄家再额外占一座
     const roster = [p, ...humans.filter((x) => x.id !== p.id)];
-    const mkSeat = (pl) => ({
+    // sitOut：**本手观战**（不投盲注、不发牌、不行动），座位保留、下一手可随时参战。
+    // seatNo：固定座位序号 —— 观战座位每手会被摘到 g.observers 里，结算后再按它排回原顺序，
+    //         否则按钮/盲注的轮转顺序会因为「谁在观战」而漂移。
+    const mkSeat = (pl, i) => ({
       playerId: pl.id, isBot: false, hole: [],
       folded: false, allIn: false, bet: 0, total: 0, acted: false, lastAction: null,
+      sitOut: false, seatNo: i,
     });
-    const seats = roster.map(mkSeat);
+    const seats = roster.map((pl, i) => mkSeat(pl, i));
     // 🤖 庄家座**常驻**（哪怕满桌真人）：德扑的钱本来只在玩家之间转手，
     //    没有一路流进「游乐场奖池」的通道 —— 玩家输多少，奖池都永远是 0。
     //    AI 赢的净部分由 pokerSettle 直接记进 this.pot，相当于 21 点里的庄家。
     seats.push({
       playerId: 'ai:poker', isBot: true, house: true, botName: '🤖 阿飞', stack: POKER_BOT_STACK,
       hole: [], folded: false, allIn: false, bet: 0, total: 0, acted: false, lastAction: null,
+      sitOut: false, seatNo: seats.length,
     });
     this.pending = {
       type: 'poker',
@@ -3062,6 +3070,7 @@ class Room {
       bb: POKER_BB,
       phase: 'play',
       results: null,
+      observers: [],          // 本手观战的座位（sitOut=true，不参与这一手）
       deadline: 0,
       ms: 0,
     };
@@ -3099,12 +3108,14 @@ class Room {
     // ⚠️ 庄家座**不让位**：它一让位，桌上就再没有一路能把钱送进游乐场奖池了。
     //    （旧逻辑是「有真人上来 AI 就让位」，那是单挑陪玩时代的口径，2026-10-18 改掉）
     //    座位不设桌位上限：房间最多 MAX_PLAYERS 人，真人全坐满 + 庄家一座才叫满。
-    if (g.seats.length >= POKER_MAX_SEATS) {
+    const total = g.seats.length + (g.observers || []).length;
+    if (total >= POKER_MAX_SEATS) {
       return this.io.to(this.id).emit('toast', `这桌坐满了（${MAX_PLAYERS} 位真人 + 1 位庄家）`);
     }
     g.seats.push({
       playerId, isBot: false, hole: [],
       folded: false, allIn: false, bet: 0, total: 0, acted: false, lastAction: null,
+      sitOut: false, seatNo: total,
     });
     this.log(`🃏 ${p.name} 坐上了德州牌桌（下一手开始参与）`, 'info');
     // 卡在「等筹钱」时坐回来 → 立刻试着续上（钱还不够会再停回这个阶段，不会散场）
@@ -3124,6 +3135,7 @@ class Room {
     }
     if (playerId === g.ownerId) return this.finishPoker();   // 桌主走人 = 整桌收摊
     g.seats = g.seats.filter((s) => s !== seat);
+    g.observers = (g.observers || []).filter((s) => s !== seat);   // 观战席也要能走
     if (p) this.log(`🃏 ${p.name} 离开了德州牌桌`, 'info');
     if (g.seats.length < 2) return this.finishPoker();
     this.sendState();
@@ -3162,10 +3174,95 @@ class Room {
     this.sendState();
   }
 
+  /** 把观战座位排回座位表（结算 / 等筹钱 / 下一手开始前都要做一次，保证顺序稳定） */
+  pokerMergeSeats(g) {
+    if (!g || !g.observers || !g.observers.length) return;
+    for (const s of g.observers) {
+      if (!g.seats.includes(s)) g.seats.push(s);
+    }
+    g.observers = [];
+    g.seats.sort((a, b) => (a.seatNo || 0) - (b.seatNo || 0));
+  }
+
+  /**
+   * 本手观战 / 参战 —— 对标 21 点的「本把旁观」。
+   * · 观战 = 座位留着，但**不投盲注、不发牌、不行动**；想打就点回来。
+   * · 只有**两手之间**（结算 / 等筹钱）能切：本手已经在打的人得把这手打完（想走点「离席」）。
+   * · 桌上至少留一位真人参战 —— 庄家一个人打不了牌。
+   */
+  pokerSitOut(playerId, on) {
+    this.releaseAutoIfCurrent(playerId);
+    const g = this.pending;
+    if (!g || g.type !== 'poker') return;
+    const seat = this.pokerSeatOf(playerId);
+    if (!seat) return this.io.to(this.id).emit('toast', '你不在德州牌桌上');
+    if (seat.isBot) return;
+    const want = on === undefined ? true : !!on;
+    if (!!seat.sitOut === want) return;
+
+    // 本手正在进行、而且他正在这手里：
+    // · 想**参战** → 不给（不能把一个人插进正在发牌的一手，等结算）
+    // · 想**观战** → 只要还没投过筹码就放行（等于免费弃掉这手），投过钱的必须打完
+    const inHand = g.phase === 'play' && (g.seats || []).includes(seat);
+    if (inHand) {
+      if (!want) {
+        return this.io.to(this.id).emit('toast', '这一手你正在打 —— 等结算后再点「参战」');
+      }
+      if ((seat.total || 0) > 0) {
+        return this.io.to(this.id).emit(
+          'toast',
+          '这一手你已经投了筹码，打完再观战（想现在退出就点「离席」）'
+        );
+      }
+    }
+    const p = this.getPlayer(playerId);
+    seat.sitOut = want;
+    if (want) {
+      // 观战席不该还挂着上一手的牌和注
+      seat.hole = []; seat.bet = 0; seat.total = 0;
+      seat.folded = false; seat.allIn = false; seat.acted = false;
+      seat.lastAction = null; seat.result = null; seat.profit = 0;
+    }
+    // 参战要坐得起（连小盲都掏不出就别给一个点了没反应的按钮）
+    if (!want && this.pokerStack(seat) < POKER_SB) {
+      seat.sitOut = true;
+      return this.io.to(this.id).emit('toast', `手上不足 ¥${POKER_SB}（小盲），先回棋盘筹钱再参战`);
+    }
+    if (want) {
+      const stillIn = (g.seats || []).concat(g.observers || []).filter((s) => !s.sitOut && !s.isBot);
+      if (!stillIn.length) {
+        seat.sitOut = false;
+        return this.io.to(this.id).emit('toast', '桌上至少得留一位真人参战 —— 庄家一个人打不了牌');
+      }
+    }
+    this.log(
+      `🃏 ${p ? p.name : '玩家'} ${want
+        ? '本手观战（不下注，座位留着 —— 想打点「参战」）'
+        : '点了参战，下一手开始下注'}`,
+      'info'
+    );
+    // 本手还没投钱的人点观战 → 直接把这一手弃掉（不损失筹码），并把牌局推进下去
+    if (inHand) {
+      seat.hole = [];
+      seat.folded = true;
+      seat.acted = true;
+      seat.lastAction = '观战';
+      const idx = g.seats.indexOf(seat);
+      if (idx === g.actor) return this.pokerAdvanceFrom(g, idx);
+      if (this.pokerStreetDone(g)) return this.pokerEndStreet(g);
+      return this.sendState();
+    }
+    // 卡在「等筹钱」时有人点参战 → 立刻试着续上（钱还不够会再停回来，不会散场）
+    if (!want && g.phase === 'broke') return this.pokerStartHand(g);
+    this.sendState();
+  }
+
   /** 开一手：清状态 → 移按钮 → 投盲注 → 发底牌 → 从大盲左侧开始行动 */
   pokerStartHand(g) {
     if (!g || g.type !== 'poker') return;
     this.clearPokerTimers();
+    // 上一手观战的人先排回座位表（顺序按 seatNo），下面统一做「掉线 / 破产」清理
+    this.pokerMergeSeats(g);
     // 掉线 / 破产 / 托管 / 已离开 的真人直接离席；
     // ⚠️ **只是没钱**的人不能在这里踢掉 —— 那样 all in 输光就会变成「能上桌的人不够 → 整桌散场」，
     //    剩下的手数打不完、桌上的奖池也一起没了（2026-10-18 用户实测）。没钱的人交给下面「等筹钱」分支。
@@ -3174,6 +3271,18 @@ class Room {
       const p = this.getPlayer(s.playerId);
       return p && !p.bankrupt && !p.left && this.isManual(p);
     });
+    // 「本手观战」的座位从发牌名单里摘出去（放到 observers，牌桌照常显示他们）
+    // ⚠️ 必须在投盲注**之前**摘 —— 否则盲注位、按钮轮转、行动顺序都会被观测席顶歪。
+    const watching = g.seats.filter((s) => s.sitOut);
+    if (watching.length) {
+      g.observers = (g.observers || []).concat(watching);
+      g.seats = g.seats.filter((s) => !s.sitOut);
+      this.log(
+        `👀 ${watching.map((s) => this.pokerName(s)).join('、')} 本手观战（不下注），座位保留`,
+        'info'
+      );
+    }
+
     // AI 陪打座的筹码是银行发的：烧光了就重新买入，否则单挑局会因为 AI 没钱把牌桌一起拖散
     for (const s of g.seats) {
       if (!s.isBot || (s.stack || 0) >= POKER_BB) continue;
@@ -3575,10 +3684,12 @@ class Room {
     g.results = results;
     g.phase = 'result';
     g.actor = -1;
+    // 观战座位排回桌面上（结算面板要能看到「他在观战」，下一手也由他决定要不要参战）
+    this.pokerMergeSeats(g);
 
     // 领奖进度：只有**桌主**记（踩中游乐场的那个人），单手净赚 > 0 算一把
     const owner = g.seats.find((s) => s.playerId === g.ownerId);
-    if (owner && (owner.profit || 0) > 0) {
+    if (owner && !owner.sitOut && (owner.profit || 0) > 0) {
       g.ownerWins = (g.ownerWins || 0) + 1;
       const op = this.getPlayer(g.ownerId);
       if (op) this.settleCasinoRound(op, true);
