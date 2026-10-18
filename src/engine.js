@@ -266,7 +266,7 @@ class Room {
     this.io = io;
     this.phase = 'lobby'; // lobby | playing | ended
     this.players = [];
-    this.board = BOARD.map(() => ({ owner: null, houses: 0, mortgaged: false }));
+    this.board = BOARD.map(() => ({ owner: null, houses: 0, mortgaged: false, landmark: 0 }));
     this.turnIndex = 0;
     this.round = 1;
     this.dice = [0, 0];
@@ -492,6 +492,7 @@ class Room {
         jailTurns: p.jailTurns,
         jailCards: p.jailCards,
         parkTickets: p.parkTickets || 0,      // 🎫 游乐场车票张数（个人信息面板里点用）
+        landmarkCards: p.landmarkCards || 0,  // 🏛 地标凭证张数（自己回合对自有地块使用）
         bankrupt: p.bankrupt,
         left: p.left,
         ready: p.ready,
@@ -608,6 +609,7 @@ class Room {
       jailTurns: 0,
       jailCards: 0,
       parkTickets: 0,        // 🎫 游乐场车票：机会卡抽到的库存，可在个人信息面板使用
+      landmarkCards: 0,      // 🏛 地标凭证：机会卡抽到的库存，自己回合对自有地块使用（每张 ×2，可叠加）
       bankrupt: false,
       left: false,
       ready: isBot,          // 机器人默认已准备
@@ -802,7 +804,7 @@ class Room {
     this.phase = 'playing';
     this.turnIndex = 0;
     this.round = 1;
-    this.board = BOARD.map(() => ({ owner: null, houses: 0, mortgaged: false }));
+    this.board = BOARD.map(() => ({ owner: null, houses: 0, mortgaged: false, landmark: 0 }));
     this.listings = [];
     this.ticketListings = [];     // 🎫 车票挂牌不带进新一局
     this.players.forEach((p) => {
@@ -812,6 +814,7 @@ class Room {
       p.jailTurns = 0;
       p.jailCards = 0;
       p.parkTickets = 0;      // 🎫 车票不带进新一局
+      p.landmarkCards = 0;    // 🏛 地标凭证同样从零开始
       p.bankrupt = false;
       p.ready = !!p.isBot;
       p.loan = null;
@@ -832,11 +835,11 @@ class Room {
     this.logs = [];
     this.listings = [];
     this.ticketListings = [];     // 🎫 车票挂牌一并清空
-    this.board = BOARD.map(() => ({ owner: null, houses: 0, mortgaged: false }));
+    this.board = BOARD.map(() => ({ owner: null, houses: 0, mortgaged: false, landmark: 0 }));
     this.players = this.players.filter((p) => !p.left);
     this.players.forEach((p) => {
       p.money = START_MONEY; p.pos = 0; p.jail = false; p.jailTurns = 0;
-      p.jailCards = 0; p.parkTickets = 0; p.bankrupt = false; p.ready = !!p.isBot; p.auto = false;
+      p.jailCards = 0; p.parkTickets = 0; p.landmarkCards = 0; p.bankrupt = false; p.ready = !!p.isBot; p.auto = false;
       p.loan = null; p.shark = null;
     });
     this.clearTimers();
@@ -922,7 +925,8 @@ class Room {
       connected: false,               // 进程刚起来，谁都还没连上
       disconnectedAt: Date.now(),
     }));
-    r.board = snap.board || r.board;
+    // 旧存档的格子没有 landmark 字段（v1 之前），补 0 —— 不补的话 rentOf 里要到处兜底
+    r.board = (snap.board || r.board).map((c) => ({ ...c, landmark: c.landmark || 0 }));
     r.turnIndex = snap.turnIndex || 0;
     r.round = snap.round || 1;
     r.dice = snap.dice || [0, 0];
@@ -2002,6 +2006,54 @@ class Room {
     this.busy = false;
     this.sendState();
     this.finishTurnIfReady(false);
+  }
+
+  /**
+   * 🏛 使用地标凭证：给一块自己名下的地 +1 层，过路费 ×2（**可反复叠加，无上限**）。
+   *
+   * 口径（2026-10-18 用户拍板）：
+   * - **自己回合内任意时刻**都能用，不要做成「踩到那块地才能用」——
+   *   踩地触发会严重偏袒地主：18 块地的人每轮必然踩到自己地（7×18/40≈3.2 次），
+   *   只有 1 块地的人平均 5.7 轮才踩到一次，卡在穷人手里等于废纸；
+   * - **加盖会把层数清零**（视同拆掉地标重建），所以最优解自然会变成「先盖满旅馆、再立地标」；
+   * - 抵押中的地块不能立地标（抵押地本来就免租，叠层数毫无意义）；
+   * - 卡片**不折现**（2026-10-18 用户明确要求）：没地就留着 / 自己想办法。
+   */
+  useLandmarkCard(playerId, idx) {
+    this.releaseAuto(playerId);
+    if (this.phase !== 'playing' || this.busy) return;
+    const p = this.getPlayer(playerId);
+    if (!p || p.bankrupt || p.left) return;
+    if (!this.canManageAssets(p)) {
+      return this.io.to(this.id).emit('toast', '只能在自己回合使用地标凭证');
+    }
+    if (!(p.landmarkCards > 0)) {
+      return this.io.to(this.id).emit('toast', '你没有地标凭证');
+    }
+    const i = Math.round(Number(idx));
+    const tile = BOARD[i];
+    const cell = this.board[i];
+    if (!tile || !cell || !tile.rent) {
+      return this.io.to(this.id).emit('toast', '这块地不能设立地标');
+    }
+    if (cell.owner !== p.id) {
+      return this.io.to(this.id).emit('toast', '只能给自己的地块设立地标');
+    }
+    if (cell.mortgaged) {
+      return this.io.to(this.id).emit('toast', '抵押中的地块要先赎回，才能设立地标');
+    }
+
+    p.landmarkCards--;
+    cell.landmark = (cell.landmark || 0) + 1;
+    const full = ownsFullGroup(this, p.id, tile.group);
+    const rent = rentOf(tile, cell.houses, full, cell.landmark);
+    const mult = 2 ** cell.landmark;
+    this.log(
+      `🏛 ${p.name} 把「${tile.name}」认证为地标（第 ${cell.landmark} 层 · ×${mult}），过路费升至 ¥${rent}`,
+      'good'
+    );
+    this.notifyDeed('landmark', p, i, { level: cell.landmark, rent, mult, left: p.landmarkCards });
+    this.sendState();
   }
 
   /** 房主在大厅切对局模式（开局后锁定） */
@@ -3816,6 +3868,16 @@ class Room {
         }
         break;
       }
+      case 'landmark': {
+        // 🏛 发一张地标凭证（和车票一样存着，玩家自己挑时机 / 挑地块用）。
+        // **不设持有上限**：卡片只影响一块地，囤再多也要有地可挂，不构成"攒一堆一次性爆"。
+        p.landmarkCards = (p.landmarkCards || 0) + 1;
+        this.log(
+          `🏛 ${p.name} 获得一张「地标凭证」（共 ${p.landmarkCards} 张，可在自己回合对任意一块自有地块使用）`,
+          'good'
+        );
+        break;
+      }
       case 'jail': {
         await this.goToJail(p, 'card');
         break;
@@ -4099,6 +4161,7 @@ class Room {
     p.jail = false;
     p.jailCards = 0;
     p.parkTickets = 0;                   // 🎫 车票随破产作废
+    p.landmarkCards = 0;                 // 🏛 地标凭证同样作废（人出局了，认证也没意义）
     p.loan = null;                       // 贷款 / 高利贷随破产清算，不留负资产
     p.shark = null;
     this.clearListingsOf(p.id);          // 名下的挂牌跟着作废
@@ -4118,6 +4181,9 @@ class Room {
 
     this.board.forEach((cell, i) => {
       if (cell.owner !== p.id) return;
+      // 🏛 地标是「业主自己申请的认证」，随原业主出局一起失效 ——
+      // 跟着产权送给债主的话，一次破产继承就能白得 ×16 的杀器，等于把雪球直接锁死。
+      cell.landmark = 0;
       if (toPlayer) {
         cell.owner = toPlayer.id;
       } else {
@@ -4290,8 +4356,9 @@ class Room {
     // 集齐整组时所有档位都翻倍，面板上的「过路费 A → B」必须跟着翻，
     // 否则玩家会看到「建完只涨了表里的一半」，跟实际收租对不上。
     const full = ownsFullGroup(this, p.id, tile.group);
-    const rentNow = rentOf(tile, cell.houses, full);
-    const rentNext = rentOf(tile, cell.houses + 1, full);
+    // 「建完」那栏必须是不带地标的裸租金（加盖会把地标拆掉），所以两个数不能共用同一个 landmark 参数
+    const rentNow = rentOf(tile, cell.houses, full, cell.landmark);
+    const rentNext = rentOf(tile, cell.houses + 1, full, 0);
     const left = BUILD_PER_LANDING - used;
 
     if (reason === 'money') {
@@ -4360,8 +4427,12 @@ class Room {
 
     const tile = BOARD[idx];
     const cost = GROUPS[tile.group].houseCost;
+    // 🏛 加盖 = 拆掉地标重建：层数清零（2026-10-18 用户拍板）。
+    // 这条让「先盖满旅馆再立地标」自然成为最优解，不用额外加限制。
+    const lostLandmark = this.board[idx].landmark || 0;
     p.money -= cost;
     this.board[idx].houses++;
+    this.board[idx].landmark = 0;
     this.fx({ type: 'money', playerId: p.id, amount: -cost });
     const level = this.board[idx].houses;
     // 文案红线：这里必须写清「本次只盖了 1 栋」+「这块地现在一共几栋」。
@@ -4369,14 +4440,15 @@ class Room {
     // 会被读成「一次建了 N 栋却只收了一栋的钱」——玩家会以为扣款出了 bug。
     // 集齐整组时所有档位翻倍：战报与气泡里的「过路费升至」必须与实际收租同口径
     const full = ownsFullGroup(this, p.id, tile.group);
-    const rentBefore = rentOf(tile, level - 1, full);
-    const rentAfter = rentOf(tile, level, full);
+    const rentBefore = rentOf(tile, level - 1, full, lostLandmark);
+    const rentAfter = rentOf(tile, level, full, 0);
     const bonusTag = full ? '（已集齐整组 ×2）' : '';
     const nowLabel = level === 5 ? '旅馆' : `${level} 栋房`;
+    const landmarkTag = lostLandmark > 0 ? `，原有 ${lostLandmark} 层地标被拆除` : '';
     this.log(
       level === 5
-        ? `🏗 ${p.name} 在「${tile.name}」把第 4 栋房升级为旅馆（-¥${cost}），过路费升至 ¥${rentAfter}${bonusTag}`
-        : `🏗 ${p.name} 在「${tile.name}」加盖 1 栋房子（-¥${cost}），这块地现有 ${nowLabel}，过路费升至 ¥${rentAfter}${bonusTag}`,
+        ? `🏗 ${p.name} 在「${tile.name}」把第 4 栋房升级为旅馆（-¥${cost}）${landmarkTag}，过路费升至 ¥${rentAfter}${bonusTag}`
+        : `🏗 ${p.name} 在「${tile.name}」加盖 1 栋房子（-¥${cost}），这块地现有 ${nowLabel}${landmarkTag}，过路费升至 ¥${rentAfter}${bonusTag}`,
       'good'
     );
     this.notifyDeed('build', p, idx, {
@@ -4796,12 +4868,15 @@ class Room {
     seller.money += price;
     this.board[idx].owner = buyerId;
     this.board[idx].houses = 0;                   // 挂牌时已保证这块地没有建筑
+    // 🏛 地标随易主拆除：否则「×16 的地标地」可以直接被有钱人买走，等于把核弹卖给领跑者
+    const lostLmk = this.board[idx].landmark || 0;
+    this.board[idx].landmark = 0;
     this.clearListing(idx);
 
     this.fx({ type: 'money', playerId: buyer.id, amount: -price });
     this.fx({ type: 'money', playerId: seller.id, amount: price });
     this.fx({ type: 'bought', tile: idx, playerId: buyer.id });
-    this.log(`🤝 ${buyer.name} 花 ¥${price} 从 ${seller.name} 手上买下了「${tile.name}」`, 'good');
+    this.log(`🤝 ${buyer.name} 花 ¥${price} 从 ${seller.name} 手上买下了「${tile.name}」${lostLmk ? `，原有的 ${lostLmk} 层地标随易主拆除` : ''}`, 'good');
     this.notifyDeed('trade', buyer, idx, { amount: price, sellerName: seller.name, sellerEmoji: seller.emoji });
     if (tile.group && ownsFullGroup(this, buyer.id, tile.group)) {
       this.log(`🎉 ${buyer.name} 集齐了「${GROUPS[tile.group].label}」整个街区！`, 'good');

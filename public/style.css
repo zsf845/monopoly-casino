@@ -488,6 +488,18 @@ input { font-family: inherit; }
 }
 .houses i.hotel { width: 9px; height: 6px; border-radius: 2px; background: #f87171; box-shadow: 0 0 7px rgba(248,113,113,.9); }
 
+/* 🏛 地标角标：金色的「×N」小牌，和房子共用内侧那条角标带（房子在后、地标在前） */
+.houses .lmk {
+  order: -1;                              /* 排在房子圆点前面，一眼能看见倍数 */
+  font-size: 8px; line-height: 10px; font-weight: 900;
+  padding: 0 2.5px; border-radius: 3px;
+  color: #2a1b02; letter-spacing: .2px; white-space: nowrap;
+  background: linear-gradient(180deg, #ffe08a, #f59e0b);
+  box-shadow: 0 0 7px rgba(245,158,11,.95);
+  font-variant-numeric: tabular-nums;
+}
+.tile.hasLandmark { outline: 2px solid rgba(245,158,11,.8); outline-offset: -2px; }
+
 /* ------- 棋子 ------- */
 #tokenLayer { position: absolute; inset: 0; pointer-events: none; z-index: 6; }
 .token {

@@ -36,6 +36,10 @@ const CHANCE = [
   { text: '获得一张「免费出狱卡」',             type: 'freeJail' },
   { text: '获得一张「游乐场车票」，可在个人信息面板随手使用', type: 'parkTicket' },
   { text: '园区开业大酬宾，又送你一张「游乐场车票」', type: 'parkTicket' },
+  // 🏛 地标凭证：与车票**同为 2 张**，所以抽中率严格相等（各 2/21 ≈ 9.5%，合计 19%）。
+  //    存进 `p.landmarkCards`，自己回合对任意一块自有地块使用，该地过路费永久 ×2（可反复叠加）。
+  { text: '获得一张「地标凭证」，可让任意一块自己的地皮永久翻倍', type: 'landmark' },
+  { text: '城市规划局送来一张「地标凭证」',       type: 'landmark' },
   { text: '直接进监狱，不得经过起点',           type: 'jail' }
 ];
 
@@ -86,9 +90,9 @@ function pick(deck, name, weightOf) {
   return { ...deck[deck.length - 1], deck: name };   // 浮点兜底
 }
 
-/** 机会：**等概率**（2 张车票各自 1/19） */
-function drawChance() {
-  return pick(CHANCE, 'chance');
+/** 机会：默认**等概率**（车票 2 张 / 地标凭证 2 张，各 ≈ 9.5%）；也可传权重函数做动态加权 */
+function drawChance(weightOf) {
+  return pick(CHANCE, 'chance', weightOf);
 }
 
 /** 命运：可传权重函数（发财车按贫富浮动），不传则等概率 1/17 */

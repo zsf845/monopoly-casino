@@ -84,17 +84,26 @@ for (const t of BOARD) {
 const GROUP_BONUS = 2;
 
 /**
- * 单格过路费（含集齐整组翻倍）。
+ * 🏛 地标层数上限（仅用于防溢出）：每层 ×2，30 层已经是 10.7 亿倍，
+ * 实际对局 6~7 层就终结了。这里只是拦住 `2 ** 1e9 === Infinity` 那种脏数据。
+ */
+const LANDMARK_MAX_LEVEL = 30;
+
+/**
+ * 单格过路费（含集齐整组翻倍 + 🏛 地标层数）。
  * 引擎结算、战报文案、前端弹窗全部走这里，避免「显示一个数、实际扣另一个数」。
  * @param {object} tile   棋盘格子（需要 rent 表）
  * @param {number} houses 建筑等级 0~5
  * @param {boolean} full  持有人是否集齐整组
+ * @param {number} [landmark] 🏛 地标层数：每层 ×2（1 层 ×2、2 层 ×4、3 层 ×8…），无实际上限
  */
-function rentOf(tile, houses, full) {
+function rentOf(tile, houses, full, landmark = 0) {
   if (!tile || !tile.rent) return 0;
   const lv = Math.max(0, Math.min(houses || 0, tile.rent.length - 1));
   const base = tile.rent[lv] || 0;
-  return full ? base * GROUP_BONUS : base;
+  const lmk = Math.max(0, Math.min(Math.floor(Number(landmark) || 0), LANDMARK_MAX_LEVEL));
+  const withLandmark = lmk > 0 ? base * 2 ** lmk : base;
+  return full ? withLandmark * GROUP_BONUS : withLandmark;
 }
 
 /**
@@ -109,7 +118,7 @@ function calcRent(tileIndex, room, dice) {
   const owner = room.players.find((p) => p.id === cell.owner);
 
   if (tile.type === 'property') {
-    return rentOf(tile, cell.houses, ownsFullGroup(room, cell.owner, tile.group));
+    return rentOf(tile, cell.houses, ownsFullGroup(room, cell.owner, tile.group), cell.landmark);
   }
 
   if (tile.type === 'railroad') {
@@ -138,6 +147,6 @@ function groupMembers(group) {
 }
 
 module.exports = {
-  BOARD, GROUPS, RAILROAD_RENT, UTILITY_MULT, GROUP_BONUS,
+  BOARD, GROUPS, RAILROAD_RENT, UTILITY_MULT, GROUP_BONUS, LANDMARK_MAX_LEVEL,
   calcRent, rentOf, ownsFullGroup, groupMembers,
 };
