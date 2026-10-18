@@ -3935,29 +3935,6 @@ class Room {
     this.finishTurnIfReady(false);
   }
 
-  /** 直接开一张 21 点牌桌：跳过掷骰，把当前玩家摆到游乐场并开桌 */
-  gmOpenTable(playerId) {
-    if (this.phase !== 'playing') return;
-    const cur = this.currentPlayer();
-    const who = this.getPlayer(playerId);
-    const p = cur;
-    if (!p || !who) return;
-    if (this.pending) return this.io.to(this.id).emit('toast', '先把当前待办处理完');
-    if (this.busy) return this.io.to(this.id).emit('toast', '正在结算，稍等一下再开桌');
-    // 21 点牌桌只对「真人在线可操作」的玩家开（机器人 / 托管 / 掉线一律不玩）。
-    // 守卫必须放在挪棋子之前 —— 否则会出现「棋子已经过去、桌子没开、界面还一点提示都没有」。
-    if (!this.isManual(p)) {
-      return this.io.to(this.id).emit(
-        'toast',
-        `21 点牌桌开不了：「${p.name}」${this.whyNotPlayable(p) || '不可操作'}（GM 开桌只作用于当前回合玩家）`
-      );
-    }
-    p.pos = 20;
-    if (!this.dice[0]) this.dice = [1, 1];
-    this.log(`🎛 ${who.name} 给 ${p.name} 直接在游乐场开了张 21 点牌桌`, 'action');
-    this.openGamble(p);
-  }
-
   /** 指定 21 点的发牌序列：'A,K,10' 或 ['A','K','10']；留空 = 恢复随机 */
   gmSetDeck(playerId, ranks) {
     const p = this.getPlayer(playerId);

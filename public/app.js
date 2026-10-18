@@ -4152,7 +4152,7 @@ function maybeGamble() {
 /* =========================================================
    🎛 GM 调试台（GM 版专用）
    骰子点数 / 传送落点 / 21 点牌序。房间内任何人都能操作，
-   传送与开桌一律作用于「当前回合玩家」。
+   传送一律作用于「当前回合玩家」。
    ========================================================= */
 /** 读回当前输入框的值：面板跟着 state 重渲染时，别把玩家正在填的东西冲掉 */
 function gmVal(id, fallback) {
@@ -4203,7 +4203,7 @@ function gmHtml() {
         <button class="btn btn-ghost btn-sm gm-back" onclick="closeModal()">← 返回</button>
         <h3 class="gm-title">🎛 GM 调试台</h3>
       </div>
-      <div class="gm-note">传送 / 开桌对象：<b>${esc(cur ? cur.name : '—')}</b>（当前回合玩家）</div>
+      <div class="gm-note">传送对象：<b>${esc(cur ? cur.name : '—')}</b>（当前回合玩家）</div>
 
       <div class="gm-sec">
         <div class="gm-h">① 骰子点数</div>
@@ -4233,10 +4233,9 @@ function gmHtml() {
           <button class="gm-chip" onclick="gmTpTo(30)">入狱</button>
           <button class="gm-chip" onclick="gmTpTo(4)">所得税</button>
           <button class="gm-chip" onclick="gmTpTo(38)">奢侈税</button>
-          <button class="gm-chip" onclick="gmTpTo(2)">机会</button>
-          <button class="gm-chip" onclick="gmTpTo(7)">命运</button>
+          <button class="gm-chip" onclick="gmTpTo(7)">机会</button>
+          <button class="gm-chip" onclick="gmTpTo(2)">命运</button>
         </div>
-        <button class="btn btn-primary btn-sm" onclick="gmTable()">跳过骰子，直接开 21 点牌桌</button>
       </div>
 
       <div class="gm-sec">
@@ -4270,7 +4269,6 @@ function gmSetDice() {
 function gmClearDice() { socket.emit('gm:dice', { d1: null, d2: null, targetId: gmDiceTargetId() }); }
 function gmTp() { socket.emit('gm:tp', Number(document.getElementById('gmIdx').value)); }
 function gmTpTo(i) { socket.emit('gm:tp', i); }
-function gmTable() { socket.emit('gm:table'); }
 function gmSetDeck() { socket.emit('gm:deck', document.getElementById('gmDeck').value); }
 function gmClearDeck() { socket.emit('gm:deck', ''); }
 function gmDeckPreset(v) { const e = document.getElementById('gmDeck'); if (e) e.value = v; }
