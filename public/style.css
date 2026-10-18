@@ -424,6 +424,8 @@ input { font-family: inherit; }
 /* ------- 格子 ------- */
 #tiles { display: contents; }
 
+/* 字号统一走 --tscale：由 fitBoard() 按格子实际短边算好写到 #board 上，
+   手机/矮横屏 = 1（维持原样），大屏棋盘铺得开就等比放大。见 app.js scaleTiles()。 */
 .tile {
   position: relative; overflow: hidden;
   min-width: 0; min-height: 0;
@@ -431,7 +433,7 @@ input { font-family: inherit; }
   background: var(--tile);
   border: 1px solid rgba(255,255,255,.07);
   display: flex; flex-direction: column;
-  font-size: 9px; line-height: 1.15; text-align: center;
+  font-size: calc(9px * var(--tscale, 1)); line-height: 1.15; text-align: center;
   color: #cdd8ec;
   transition: box-shadow .22s, transform .22s, border-color .22s;
   cursor: pointer;
@@ -451,25 +453,28 @@ input { font-family: inherit; }
 
 .t-body {
   flex: 1 1 auto; min-width: 0; min-height: 0; overflow: hidden;
-  display: flex; flex-direction: column; align-items: center; justify-content: flex-start;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
   padding: 3px 3px 2px;
 }
 .tile[data-side="left"] .t-body, .tile[data-side="right"] .t-body { padding-left: 3px; padding-right: 3px; }
-.tile.corner .t-body, .tile.special .t-body, .tile[data-side="left"] .t-body, .tile[data-side="right"] .t-body { justify-content: center; }
+/* 四条边统一「名字 + 价格」整组居中：原来上下边用 flex-start + 价格 margin-top:auto，
+   名字被顶到色带旁边、下面留一大块空，格子越大偏得越多（实测偏上 15~50px）。
+   价格改成紧跟名字 2px，四边一个样。 */
 
-.tile .t-icon { font-size: 15px; line-height: 1.2; }
-.tile .t-name { font-weight: 700; letter-spacing: .2px; word-break: break-all; }
-.tile .t-price { color: var(--gold); font-weight: 700; margin-top: auto; font-size: 8.5px; }
-.tile[data-side="left"] .t-price, .tile[data-side="right"] .t-price { margin-top: 2px; }
-.tile.corner { background: linear-gradient(150deg, #1e2a45, #141d31); font-size: 10px; }
-.tile.corner .t-icon { font-size: 20px; }
+.tile .t-icon { font-size: calc(15px * var(--tscale, 1)); line-height: 1.2; }
+.tile .t-name { font-weight: 700; letter-spacing: .02em; word-break: break-all; }
+/* 4 字地名收一点字距：字号跟着棋盘放大后，四个字更占地方，不收就容易折成两行 */
+.tile .t-name.long { letter-spacing: -.03em; }
+.tile .t-price { color: var(--gold); font-weight: 700; margin-top: 2px; font-size: calc(8.5px * var(--tscale, 1)); }
+.tile.corner { background: linear-gradient(150deg, #1e2a45, #141d31); font-size: calc(10px * var(--tscale, 1)); }
+.tile.corner .t-icon { font-size: calc(20px * var(--tscale, 1)); }
 .tile.special { background: linear-gradient(150deg, #1d2740, #151d30); }
 
 .tile.owned { box-shadow: inset 0 0 0 2px var(--oc, transparent); }
 .tile.mortgaged { filter: grayscale(.7) brightness(.72); }
 .tile.mortgaged::before {
   content: '抵押'; position: absolute; inset: 0; display: grid; place-items: center;
-  font-size: 9px; font-weight: 800; color: #ffb3c0; letter-spacing: 1px;
+  font-size: calc(9px * var(--tscale, 1)); font-weight: 800; color: #ffb3c0; letter-spacing: 1px;
   background: rgba(0,0,0,.42); z-index: 3;
 }
 .tile.hl { animation: hlPulse 1.1s ease-in-out infinite; border-color: var(--gold); z-index: 4; }
@@ -520,8 +525,8 @@ input { font-family: inherit; }
    ⚠️ 它是 .tile 的直接子元素（房子已经搬到中央空地，这里不会再被挤） */
 .tile > .lmk {
   position: absolute; z-index: 3; pointer-events: none;
-  font-size: 8px; line-height: 10px; font-weight: 900;
-  padding: 0 2.5px; border-radius: 3px;
+  font-size: calc(8px * var(--tscale, 1)); line-height: calc(10px * var(--tscale, 1)); font-weight: 900;
+  padding: 0 calc(2.5px * var(--tscale, 1)); border-radius: 3px;
   color: #2a1b02; letter-spacing: .2px; white-space: nowrap;
   background: linear-gradient(180deg, #ffe08a, #f59e0b);
   box-shadow: 0 0 7px rgba(245,158,11,.95);
@@ -1280,29 +1285,30 @@ input { font-family: inherit; }
 
   /* ---------- 棋盘：贴边铺满，像素全让给格子 ---------- */
   #board { gap: 1px; padding: 4px; border-radius: 13px; }
-  .tile { font-size: 9px; line-height: 1.06; border-radius: 3px; }
+  .tile { font-size: calc(9px * var(--tscale, 1)); line-height: 1.06; border-radius: 3px; }
   .tile .t-body { padding: 1px; }
   .tile .t-price { display: none; }
-  .tile .t-icon { font-size: 12px; }
-  .tile.corner { font-size: 9px; }
-  .tile.corner .t-icon { font-size: 17px; }
+  .tile .t-icon { font-size: calc(12px * var(--tscale, 1)); }
+  .tile.corner { font-size: calc(9px * var(--tscale, 1)); }
+  .tile.corner .t-icon { font-size: calc(17px * var(--tscale, 1)); }
 
-  /* 上下两边文字竖排 —— 窄格子里一行也能放开好几个字 */
+  /* 上下两边文字竖排 —— 窄格子里一行也能放开好几个字。
+     字距一律用 em：跟着字号一起放大，比例恒定。 */
   .tile[data-side="bottom"] .t-name,
   .tile[data-side="top"] .t-name {
     writing-mode: vertical-rl; text-orientation: upright;
-    letter-spacing: -1px; word-break: keep-all; line-height: 1.02;
+    letter-spacing: -.11em; word-break: keep-all; line-height: 1.02;
   }
   /* 左右两边横排，长了就折两行 */
   .tile[data-side="left"] .t-name,
   .tile[data-side="right"] .t-name {
-    letter-spacing: -0.4px; line-height: 1.02; word-break: break-all;
+    letter-spacing: -.045em; line-height: 1.02; word-break: break-all;
   }
   /* 4 字地名只收紧字距、不缩字号，保证竖排一列能完整放下 */
   .tile[data-side="bottom"] .t-name.long,
-  .tile[data-side="top"] .t-name.long { letter-spacing: -1.6px; }
+  .tile[data-side="top"] .t-name.long { letter-spacing: -.18em; }
   .tile[data-side="left"] .t-name.long,
-  .tile[data-side="right"] .t-name.long { letter-spacing: -0.9px; }
+  .tile[data-side="right"] .t-name.long { letter-spacing: -.1em; }
 
   .token { width: 21px; height: 21px; margin: -10.5px 0 0 -10.5px; font-size: 12px; }
   .bld { gap: 1.5px; width: 16px; }
@@ -1311,7 +1317,7 @@ input { font-family: inherit; }
   .bld i.ht { width: 15px; height: 15px; }
   .bld.facility { width: auto; }
   .bld.facility i { font-size: 11px; }
-  .tile > .lmk { font-size: 7px; line-height: 9px; padding: 0 1.5px; border-radius: 2px; }
+  .tile > .lmk { font-size: calc(7px * var(--tscale, 1)); line-height: calc(9px * var(--tscale, 1)); padding: 0 calc(1.5px * var(--tscale, 1)); border-radius: 2px; }
 
   /* 棋盘中心收一收，别挤占格子 */
   .dice-area { margin: 8px 0 7px; gap: 9px; }
@@ -1396,7 +1402,7 @@ input { font-family: inherit; }
 @media (max-width: 420px) {
   #topbar { min-height: 42px; padding: 4px 8px; }
   .tb-chip { font-size: 10px; padding: 3px 8px; }
-  .tile { font-size: 8.4px; }
+  .tile { font-size: calc(8.4px * var(--tscale, 1)); }
   #actionBar { min-height: 50px; }
   .ab-msg { font-size: 12px; }
   .roll-btn { padding: 10px 18px; font-size: 14.5px; }

@@ -5147,7 +5147,24 @@ function fitBoard() {
   const size = Math.floor(Math.min(w, h));
   board.style.width = size + 'px';
   board.style.height = size + 'px';
-  requestAnimationFrame(() => { positionTokens(); positionBuildings(); });
+  requestAnimationFrame(() => { scaleTiles(); positionTokens(); positionBuildings(); });
+}
+
+/** 地块文字跟着棋盘等比放大。
+    原来 .tile 字号写死 9px：手机格子 39px、2K 屏格子 95px 都是 9px，大屏上名字细得看不见。
+    这里量一个格子（#board 是 fr 网格，宽高定下来之后短边就是「窄边」）算出倍数写到
+    #board 的 --tscale 上，CSS 里所有格子字号统一 calc(Npx * var(--tscale))。
+    ⚠️ 基准 42 ≈ 手机端格子短边，倍数只放大不缩小（clamp 1~2.2），
+    手机 / 矮横屏维持原样，只有棋盘铺得开的大屏才涨字号。 */
+const TILE_TEXT_BASE = 42;
+function scaleTiles() {
+  const board = $('#board');
+  const t = tileEls[1];                       // 底边地块：短边即格子窄边
+  if (!board || !t) return;
+  const side = Math.min(t.offsetWidth, t.offsetHeight);
+  if (side <= 0) return;
+  const k = Math.min(2.2, Math.max(1, side / TILE_TEXT_BASE));
+  board.style.setProperty('--tscale', k.toFixed(3));
 }
 
 /** 顶栏高度会随断点变（窄屏换成「信息一行 + 按钮一行」，从 46px 涨到 68px）。
