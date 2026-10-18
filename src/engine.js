@@ -181,7 +181,7 @@ const POKER_RESULT_MS = 20000;        // 摊牌结算后停留多久再开下一
 const POKER_BOT_STACK = 2000;         // AI 陪打座的初始筹码（银行出，不占棋盘经济）
 const POKER_BOT_MS = 1400;            // AI 思考时长（给玩家一点节奏感）
 const POKER_EXTEND_MS = 30000;        // 「延时」按钮一次把本次行动时间往后推多少（可反复点）
-const POKER_MAX_SEATS = 4;            // 一张桌最多 4 座
+const POKER_MAX_SEATS = 5;            // 一张桌最多 5 座 = 4 位真人 + 1 位庄家 AI（AI 常驻，见 openPoker）
 // 桌上凑不够 2 个有筹码的人时，牌桌**不散场**，停下来等筹钱（和 21 点下注期同一个窗口长度）。
 // 到了还没筹到才兜底散场 —— 否则「all in 输光」会直接把没打完的手数和桌上的奖池一起吞掉。
 const POKER_WAIT_MS = 90000;
@@ -3015,18 +3015,20 @@ class Room {
     // 德州至少要两家才能发牌，不像 21 点有银行当庄家，所以不能只坐桌主一个人干等。
     // 被拉上桌的人随时可以「离席」（没投筹码时不受限制）。
     const humans = this.players.filter((x) => this.isManual(x));
-    const roster = [p, ...humans.filter((x) => x.id !== p.id)].slice(0, POKER_MAX_SEATS);
+    // 真人最多 4 位，最后一座永远留给庄家 AI（见下）
+    const roster = [p, ...humans.filter((x) => x.id !== p.id)].slice(0, POKER_MAX_SEATS - 1);
     const mkSeat = (pl) => ({
       playerId: pl.id, isBot: false, hole: [],
       folded: false, allIn: false, bet: 0, total: 0, acted: false, lastAction: null,
     });
     const seats = roster.map(mkSeat);
-    if (seats.length < 2) {
-      seats.push({
-        playerId: 'ai:poker', isBot: true, botName: '🤖 阿飞', stack: POKER_BOT_STACK,
-        hole: [], folded: false, allIn: false, bet: 0, total: 0, acted: false, lastAction: null,
-      });
-    }
+    // 🤖 庄家座**常驻**（哪怕满桌真人）：德扑的钱本来只在玩家之间转手，
+    //    没有一路流进「游乐场奖池」的通道 —— 玩家输多少，奖池都永远是 0。
+    //    AI 赢的净部分由 pokerSettle 直接记进 this.pot，相当于 21 点里的庄家。
+    seats.push({
+      playerId: 'ai:poker', isBot: true, house: true, botName: '🤖 阿飞', stack: POKER_BOT_STACK,
+      hole: [], folded: false, allIn: false, bet: 0, total: 0, acted: false, lastAction: null,
+    });
     this.pending = {
       type: 'poker',
       tid,
@@ -3057,9 +3059,13 @@ class Room {
       `每桌 ${POKER_HANDS} 手，赢 ${POKER_NEED_WINS} 手领奖池（底池 ¥${this.pot}）`,
       'action'
     );
-    if (seats.some((s) => s.isBot)) {
-      this.log('🤖 场上只有你一个能玩的真人 —— AI「阿飞」上桌陪你单挑', 'info');
-    }
+    const humanCount = seats.filter((s) => !s.isBot).length;
+    this.log(
+      humanCount > 1
+        ? `🤖 庄家「阿飞」入座（${humanCount} 位真人 + 1 位庄家）—— 它赢走的筹码进游乐场奖池`
+        : '🤖 场上只有你一个能玩的真人 —— 庄家「阿飞」上桌陪你单挑，它赢走的筹码进游乐场奖池',
+      'info'
+    );
     this.pokerStartHand(this.pending);
   }
 
@@ -3078,13 +3084,10 @@ class Room {
     if (g.phase !== 'result' && g.phase !== 'broke') {
       return this.io.to(this.id).emit('toast', '这一手正在进行，等这手打完再入座');
     }
-    if (g.seats.length >= POKER_MAX_SEATS) return this.io.to(this.id).emit('toast', `这桌坐满了（${POKER_MAX_SEATS} 座）`);
-    // 有真人上来 → 先把 AI 位让出来（口径：有真人时就是纯真人桌）
-    const botIdx = g.seats.findIndex((s) => s.isBot);
-    if (botIdx >= 0) {
-      const bot = g.seats[botIdx];
-      this.log(`🤖 ${this.pokerName(bot)} 把座位让给了 ${p.name}`, 'info');
-      g.seats.splice(botIdx, 1);
+    // ⚠️ 庄家座**不让位**：它一让位，桌上就再没有一路能把钱送进游乐场奖池了。
+    //    （旧逻辑是「有真人上来 AI 就让位」，那是单挑陪玩时代的口径，2026-10-18 改掉）
+    if (g.seats.length >= POKER_MAX_SEATS) {
+      return this.io.to(this.id).emit('toast', `这桌坐满了（最多 ${POKER_MAX_SEATS - 1} 位真人 + 1 位庄家）`);
     }
     g.seats.push({
       playerId, isBot: false, hole: [],
@@ -3505,18 +3508,37 @@ class Room {
     }
 
     const results = [];
+    let toJackpot = 0;
     for (const e of entries) {
       const won = wins.get(e.id) || 0;
       e.seat.profit = won - (e.seat.total || 0);
       e.seat.result = won > 0 ? 'win' : (e.folded ? 'fold' : 'lose');
       e.seat.handName = e.best ? PK.describeHand(e.best) : null;
       if (!e.folded) e.seat.reveal = true;
-      if (won > 0) this.pokerPayout(e.seat, won);
+      let potIn = 0;
+      if (won > 0) {
+        if (e.seat.isBot) {
+          // 🏦 庄家赢池子：**自己投进去的那份退回筹码堆**（本来就是银行垫的），
+          //    只有从真人手上赢来的净部分才进「游乐场奖池」—— 和 21 点庄家赢注金入池同一口径。
+          //    这样 AI 的筹码堆长期稳定在买入额附近，钱只会从玩家单向流进奖池。
+          const back = Math.min(won, e.seat.total || 0);
+          e.seat.stack = (e.seat.stack || 0) + back;
+          potIn = won - back;
+          if (potIn > 0) {
+            toJackpot += potIn;
+            this.pot += potIn;
+            this.fx({ type: 'pot', value: this.pot });
+          }
+        } else {
+          this.pokerPayout(e.seat, won);
+        }
+      }
       results.push({
         playerId: e.id,
         name: this.pokerName(e.seat),
         isBot: !!e.seat.isBot,
         won,
+        potIn,
         profit: e.seat.profit,
         folded: !!e.folded,
         handName: e.seat.handName,
@@ -3532,6 +3554,9 @@ class Room {
     } else if (winners.length) {
       const tip = winners.map((w) => `${w.name} ${w.handName || ''} 赢 ¥${w.won}`).join('；');
       this.log(`🃏 摊牌（${this.cardsLabel(g.board)}）：${tip}`, 'good');
+    }
+    if (toJackpot > 0) {
+      this.log(`🏦 庄家赢走的 ¥${toJackpot} 进了游乐场奖池（现 ¥${this.pot}）`, 'good');
     }
 
     g.results = results;
