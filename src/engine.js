@@ -258,11 +258,13 @@ const TRADE_CASH_MAX = LISTING_MAX;                                      // 现�
 const POKER_SB = 10;                  // 小盲
 const POKER_BB = 20;                  // 大盲（也是最小加注增量）
 // 🧊 买入封顶：按住「翻后膨胀」而不是「主动 all-in」—— 后者押的就是买入额本身，与盲注无关。
-//    分档依据是游戏轮次（this.round，过起点时 +1）：1~5 轮 ¥500 / 6~10 轮 ¥1,000 / 11 轮起无限制。
+//    分档依据是游戏轮次（this.round，过起点时 +1）：1~10 轮 ¥500 / 11~20 轮 ¥1,000 / 21 轮起无限制。
 //    桌主只能在这个上限内定本桌买入，全桌玩家不得超过桌主定的数。
+// ⚠️ 2026-10-20 放宽（原 1~5 / 6~10 / 11+）：实测中位局长 ~61 轮，原口径下「无限制」占了整局 85%，
+//    等于前 10 轮限制、之后形同虚设；改成 10 / 20 两段后，前中期都有明确的封顶台阶。
 const POKER_CAP_TIERS = [
-  { until: 5, cap: 500 },
-  { until: 10, cap: 1000 },
+  { until: 10, cap: 500 },
+  { until: 20, cap: 1000 },
   { until: Infinity, cap: Infinity },
 ];
 // 参战门槛：至少 5BB（¥100）才让上桌。
@@ -3296,7 +3298,7 @@ class Room {
     return Math.max(0, seat.stack || 0);
   }
 
-  /** 系统买入上限：按游戏轮次分档（1~5 轮 ¥500 / 6~10 轮 ¥1,000 / 11 轮起无限制） */
+  /** 系统买入上限：按游戏轮次分档（1~10 轮 ¥500 / 11~20 轮 ¥1,000 / 21 轮起无限制） */
   pokerSysCap() {
     const r = Math.max(1, this.round || 1);
     for (const t of POKER_CAP_TIERS) if (r <= t.until) return t.cap;
@@ -3305,7 +3307,7 @@ class Room {
 
   /**
    * 桌主定的买入上限必须落在系统上限内：不填 / 超了 → 回落到系统上限。
-   * 第 11 轮起系统上限是 Infinity，所以桌主不填就是「无限制」桌（用户 2026-10-19 选定：默认无限制）。
+   * 第 21 轮起系统上限是 Infinity，所以桌主不填就是「无限制」桌（用户 2026-10-19 选定：默认无限制）。
    */
   pokerClampCap(cap, sysCap) {
     const upper = Number.isFinite(sysCap) ? sysCap : Infinity;
@@ -3487,7 +3489,7 @@ class Room {
     }
     const tid = ++this.gambleSeq;
     this.bumpCasinoVisit(p, tid);
-    // 德扑买入上限按轮次分档（1~5 轮 ¥500 / 6~10 轮 ¥1,000 / 11 轮起无限制），
+    // 德扑买入上限按轮次分档（1~10 轮 ¥500 / 11~20 轮 ¥1,000 / 21 轮起无限制），
     // 开桌前就下发给前端，好让输入框按它限制。
     // ⚠️ Infinity 经 JSON 会变成 null —— 前端按「null = 无上限」处理，别在服务端判 0。
     const sysCap = this.pokerSysCap();
@@ -3544,7 +3546,7 @@ class Room {
   openPoker(p, presetTid, cap) {
     const tid = presetTid != null ? presetTid : ++this.gambleSeq;
     if (presetTid == null) this.bumpCasinoVisit(p, tid);
-    // 🧊 本桌买入上限：桌主在系统上限（按轮次分档：1~5 轮 ¥500 / 6~10 轮 ¥1,000 / 11 轮起无限制）内自由定
+    // 🧊 本桌买入上限：桌主在系统上限（按轮次分档：1~10 轮 ¥500 / 11~20 轮 ¥1,000 / 21 轮起无限制）内自由定
     // 🪙 但自己也得买得起 5BB —— 别人的买入上限 = 你的实付额，你只买 ¥30 全桌就都只能 ¥30。
     const sysCap = this.pokerSysCap();
     const buyInCap = Math.max(POKER_MIN_BUYIN, this.pokerClampCap(cap, sysCap));

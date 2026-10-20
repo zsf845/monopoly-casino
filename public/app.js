@@ -4941,7 +4941,7 @@ function openPokerBuyIn() {
   casinoKind = 'pick';        // 让 maybePick 知道「pick 弹窗已经在屏幕上」，别拿选择面板把它顶掉
   const me = (S.players || []).find((x) => x.id === myId) || {};
   const money = Math.max(0, me.money || 0);
-  const sysCap = g.pokerSysCap;                       // null = 第 11 轮起，无上限
+  const sysCap = g.pokerSysCap;                       // null = 第 21 轮起，无上限
   const maxCap = sysCap == null ? money : Math.min(sysCap, money);
   const prefill = Math.min(maxCap, sysCap == null ? 1000 : sysCap);
   const chips = [100, 300, 500, 1000, 2000, 3000].filter((v) => v <= maxCap);
@@ -4957,7 +4957,7 @@ function openPokerBuyIn() {
         <button class="bj-extend" onclick="pkExtend()" title="选项目窗口 +30 秒（可反复点）—— 不延时的话倒计时走完会自动开成 21 点">延时</button>
       </div>
       <div class="bj-quick">${sysCap == null
-        ? '⚠️ 第 11 轮起系统不设上限 —— <b>留空即无上限</b>，全押可能一手归零'
+        ? '⚠️ 第 21 轮起系统不设上限 —— <b>留空即无上限</b>，全押可能一手归零'
         : `本轮系统上限 <b>${fmt(sysCap)}</b> —— 你定的买入不得超过它`}</div>
       <div class="bj-betrow">
         <input id="pkBuyIn" class="bj-input" type="number" inputmode="numeric" min="${minHostBuy}" max="${maxCap}"
