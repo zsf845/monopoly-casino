@@ -66,9 +66,26 @@ input { font-family: inherit; }
   color: var(--text);
   transition: transform 0.14s ease, box-shadow 0.2s ease, background 0.2s ease, opacity 0.2s;
 }
-.btn:hover:not(:disabled) { transform: translateY(-1px); background: rgba(255, 255, 255, 0.12); }
+/* 📱 触屏没有「移开鼠标」：点按后 :hover 会一直粘住，把彩色按钮洗成灰白
+   （交易锁定按钮「解锁后还是灰的」就是它 —— 类名已换回 btn-good，背景却被粘住的 hover 盖掉）。
+   hover 效果只给真正带指针的设备；彩色变体在下面补各自的 hover 背景，避免被通用规则洗灰。 */
+@media (hover: hover) and (pointer: fine) {
+  .btn:hover:not(:disabled) { transform: translateY(-1px); background: rgba(255, 255, 255, 0.12); }
+  .btn-good:hover:not(:disabled) { background: linear-gradient(135deg, #4ae8a6, #1cb87f); }
+  .btn-danger:hover:not(:disabled) { background: linear-gradient(135deg, #f4748b, #d34a65); }
+  .btn-blue:hover:not(:disabled) { background: linear-gradient(135deg, #7e95ff, #5763e2); }
+  .btn-tomato:hover:not(:disabled) { background: linear-gradient(180deg, #ffe4dc, #ffd0c4); filter: brightness(1.04); }
+  .btn-rose:hover:not(:disabled) { background: linear-gradient(180deg, #ffe6f2, #ffd0e6); filter: brightness(1.04); }
+}
 .btn:active:not(:disabled) { transform: translateY(0) scale(0.985); }
 .btn:disabled { opacity: 0.42; cursor: not-allowed; }
+/* ⏳ 带倒计时的灰按钮（21 点入座 / 德扑开局等待）：整体仍显得「不能点」，
+   但数字要读得清 —— 42% 太淡，而且秒数必须等宽，否则 10→9 按钮会左右抖。 */
+.btn.btn-wait:disabled { opacity: 0.8; color: rgba(255, 255, 255, 0.88); }
+/* ⏳ 倒计时按钮：.btn 默认 column 排版会把「⏳ 入座倒计时 / 7 / 秒（不可提前）」折成三行 ——
+   这类按钮文字本来就是一句连贯的话，改横排（数字仍金色 tabular-nums） */
+.btn.btn-wait { flex-direction: row; flex-wrap: nowrap; gap: 3px; }
+.btn.btn-wait b { color: #f7cd63; font-size: 15px; font-variant-numeric: tabular-nums; }
 .btn-lg { padding: 15px 22px; font-size: 15px; }
 .btn-sub { font-size: 11px; font-weight: 500; color: rgba(255, 255, 255, 0.62); letter-spacing: 0; }
 
@@ -79,7 +96,6 @@ input { font-family: inherit; }
   box-shadow: 0 10px 26px rgba(224, 154, 36, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.6);
 }
 .btn-primary .btn-sub { color: rgba(35, 26, 2, 0.7); }
-.btn-primary:hover:not(:disabled) { background: linear-gradient(135deg, #ffd977, #eda930); }
 
 .btn-ghost { background: var(--panel-2); }
 .btn-bot {
@@ -93,11 +109,15 @@ input { font-family: inherit; }
   color: #dfe6ff;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
-.btn-bot:hover:not(:disabled) {
-  background: linear-gradient(135deg, rgba(108, 124, 255, 0.34), rgba(139, 92, 246, 0.26));
-  border-color: rgba(160, 180, 255, 0.7);
-}
 .btn-bot .btn-sub { color: rgba(215, 224, 255, 0.66); }
+
+@media (hover: hover) and (pointer: fine) {
+  .btn-primary:hover:not(:disabled) { background: linear-gradient(135deg, #ffd977, #eda930); }
+  .btn-bot:hover:not(:disabled) {
+    background: linear-gradient(135deg, rgba(108, 124, 255, 0.34), rgba(139, 92, 246, 0.26));
+    border-color: rgba(160, 180, 255, 0.7);
+  }
+}
 
 /* 人机难度（大厅二选一）：所有人可见，只有房主能点 */
 .diff-pick {
@@ -483,6 +503,14 @@ input { font-family: inherit; }
   50% { box-shadow: 0 0 0 6px rgba(245,196,81,0), inset 0 0 20px rgba(245,196,81,.45); }
 }
 
+/* 🎡 左上角游乐场格：牌桌开着时给个紫色呼吸光 —— 点它能回牌桌 / 进桌。
+   用 inset 为主，格子是 overflow:hidden 的方角，外发光容易被相邻格子盖掉。 */
+.tile.casino-live { animation: casinoPulse 1.4s ease-in-out infinite; border-color: rgba(196,181,253,.85); z-index: 3; }
+@keyframes casinoPulse {
+  0%, 100% { box-shadow: inset 0 0 7px rgba(167,139,250,.28); }
+  50% { box-shadow: inset 0 0 18px rgba(167,139,250,.62), 0 0 0 2px rgba(167,139,250,.3); }
+}
+
 /* ------- 建筑（房子 / 旅馆）：画在地皮的色带（色块）里 -------
    色带 = 格子朝内那侧 20% 的窄条：底/顶边是横条、左/右边是竖条，
    房子就跟着色带的方向排（横的横排、竖的竖排），4 栋房刚好铺满一格，旅馆一栋大的。
@@ -844,6 +872,46 @@ input { font-family: inherit; }
   font-size: 12px; font-weight: 800; color: var(--muted); letter-spacing: .5px;
 }
 
+/* ------- 🔨 拍卖场（交易市场顶部置顶区） ------- */
+.auc-box {
+  margin-top: 10px; padding: 12px 13px; border-radius: 13px;
+  background: linear-gradient(180deg, rgba(247, 205, 99, .10), rgba(247, 205, 99, .03));
+  border: 1px solid rgba(247, 205, 99, .32);
+  display: flex; flex-direction: column; gap: 9px;
+}
+.auc-box .mk-row { background: rgba(0, 0, 0, .18); border-color: rgba(255, 255, 255, .08); }
+.auc-now { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+.auc-lab { color: var(--muted); font-weight: 700; flex: 0 0 auto; }
+.auc-lead { color: var(--gold); font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.auc-lead.dim { color: var(--muted); font-weight: 500; }
+.auc-timer { display: flex; align-items: center; gap: 9px; }
+.auc-bar {
+  flex: 1 1 auto; height: 7px; border-radius: 4px;
+  background: rgba(255, 255, 255, .10); overflow: hidden;
+}
+.auc-bar i {
+  display: block; height: 100%; width: 100%; border-radius: 4px;
+  background: linear-gradient(90deg, #f7cd63, #e09a24); transition: width .25s linear;
+}
+.auc-bar i.low { background: linear-gradient(90deg, #fb7185, #e11d48); }
+.auc-sec {
+  flex: 0 0 auto; min-width: 46px; text-align: right;
+  font-size: 12px; font-weight: 800; color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.auc-acts { display: flex; gap: 8px; flex-wrap: wrap; }
+.auc-acts .btn { padding: 8px 14px; font-size: 13px; }
+
+/* ------- 💰 出售：一口价 / 拍卖 模式二选一 ------- */
+.sl-mode { display: flex; gap: 8px; margin-top: 12px; }
+.sl-tab {
+  flex: 1 1 0; display: flex; flex-direction: column; gap: 2px; align-items: flex-start;
+  padding: 9px 11px; border-radius: 11px; cursor: pointer; text-align: left;
+  background: var(--panel); border: 1px solid var(--line); color: var(--text);
+  font-size: 13px; font-weight: 700;
+}
+.sl-tab span { font-size: 10.5px; font-weight: 500; color: var(--muted); }
+.sl-tab.on { border-color: var(--gold); background: rgba(247, 205, 99, .12); }
+
 /* ------- 🎒 道具栏（车票 / 地标凭证：使用 + 挂牌） ------- */
 .it-wrap { display: flex; flex-direction: column; gap: 11px; margin-top: 14px; }
 .it-sec {
@@ -1004,6 +1072,8 @@ input { font-family: inherit; }
 .an-demolish .ln-band { background: #fb7185; }
 .an-buy { border-color: rgba(52,211,153,.34); }
 .an-trade { border-color: rgba(45,212,191,.34); }
+.an-auction .ln-band { background: #fbbf24; }
+.an-auction { border-color: rgba(251,191,36,.42); }
 .an-mortgage { border-color: rgba(96,165,250,.34); }
 .an-redeem { border-color: rgba(56,189,248,.34); }
 .an-build { border-color: rgba(245,196,81,.38); }
@@ -1126,7 +1196,7 @@ input { font-family: inherit; }
   border-color: rgba(244, 114, 182, .5);
   color: #8d1b52;
 }
-.btn-tomato:hover:not(:disabled), .btn-rose:hover:not(:disabled) { filter: brightness(1.04); }
+/* hover 背景统一收进文件头部的 @media (hover:hover) 块（含提亮），触屏不再粘住 */
 .btn-tomato:disabled, .btn-rose:disabled { filter: grayscale(.4); opacity: .6; cursor: not-allowed; }
 /* 面板右上角的礼物按钮组（🍅 / 🌹 / 各自的 ×10）：两行两列，窄而高，不挤走玩家名 */
 .pi-gifts {
@@ -1592,6 +1662,9 @@ input { font-family: inherit; }
   box-shadow: none;
   opacity: 1;
 }
+/* ⏳ 两张牌桌的「灰着等倒计时」按钮：底色仍然是灰的（一眼看出点不了），
+   但文字提到 .82、秒数走金色 —— 上面那层 .42 是给「真的禁用」的按钮用的。 */
+.modal-card.gamble .btn.btn-wait:disabled { color: rgba(255, 255, 255, .82); }
 
 /* ---- 「结束回合 = 离开游乐场」的二次确认卡（牌桌还开着时点结束回合才弹） ---- */
 .modal-card.confirm { width: min(400px, 92vw); }
@@ -1736,6 +1809,7 @@ html.gm-off #btnGM { display: none !important; }
 .pk-tag.allin { background: #ef4444; color: #fff; }
 .pk-act { color: #cbd5e1; }
 .pk-hand { color: var(--gold); font-weight: 700; margin-left: 4px; }
+/* ♠ 下把参战：本手**仍观战**（卡片不变亮、不发牌），只是已经排到下一手归队 */
 .pk-profit { margin-left: 6px; font-size: 13px; font-weight: 800; }
 .pk-profit.pos { color: #7ff0c0; }
 .pk-profit.neg { color: #f3a8a8; }
@@ -1803,12 +1877,168 @@ html.gm-off #btnGM { display: none !important; }
 .pk-tag.sitout { background: #64748b; color: #f8fafc; }
 .pk-seat.sitout { opacity: .62; }
 .pk-seat.sitout .bj-row { opacity: .5; }
+/* 👀 观战 / 未买入的座位不发牌 → 牌行空着一大块：把状态文字放大居中填进去。
+   ⛔ 上一条的 opacity:.5 是给「观战席残留的牌」用的，文字不能再跟着一起淡 */
+.pk-seats .bj-row.pk-empty { opacity: 1; align-items: center; }
+.pk-sitout-txt {
+  font-size: 15px; font-weight: 800; letter-spacing: .6px; text-align: center;
+  color: rgba(255, 255, 255, .72); line-height: 1.35;
+}
+/* 🎬 确认窗脚注徽标（2026-10-20）：每张座位卡的实时表态状态（旧「下把参战」绿字已删） */
+.pk-cbadge {
+  font-size: 12px; font-weight: 800; letter-spacing: .4px;
+  padding: 2px 8px; border-radius: 999px; margin-right: 4px;
+}
+.pk-cbadge.in   { color: #7ff0c0; background: rgba(84, 214, 144, .14); }
+.pk-cbadge.out  { color: rgba(255, 255, 255, .72); background: rgba(255, 255, 255, .10); }
+.pk-cbadge.wait { color: #f7cd63; background: rgba(247, 205, 99, .14); animation: pkcbPulse 1.2s ease-in-out infinite; }
+.pk-cbadge.lock { color: rgba(255, 255, 255, .62); background: rgba(255, 255, 255, .08); }
+@keyframes pkcbPulse { 0%, 100% { opacity: 1; } 50% { opacity: .55; } }
 /* 底部次要按钮（观战 / 回棋盘筹钱 / 散场）：2026-10-18 起直接用 21 点那套
    `.mc-actions + .btn`，尺寸与牌桌上其他按钮一致；原来 12.5px 的小胶囊已废弃 */
 .mc-actions.pk-bar { margin-top: 10px; }
 /* 等筹钱 / 观战的座位：标牌用灰蓝，和金色「筹钱中」区分开 */
 /* 座位不设上限（最多 8 真人 + 庄家）：人一多就横向铺开，别把弹窗拉成一条长蛇 */
 .pk-seats { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 8px; }
-.pk-seats .pk-seat { min-width: 0; }
+/* 🃏 牌位对齐（2026-10-20 修）：各座位的内容行数不一样（标签 / 牌型名 / 盈亏），
+   以前「我」那张卡多一行说明，牌就被顶下去一截，跟对手的牌不在一条线上；
+   现在统一成 flex 列 + 牌行固定最小高度，牌顶与脚注都对齐。 */
+.pk-seats .pk-seat { min-width: 0; display: flex; flex-direction: column; }
+.pk-seats .bj-row { margin-top: 6px; min-height: 62px; align-items: center; }
+.pk-seats .bj-seat-foot { margin-top: auto; }
 .pk-seats .bj-seat-head { gap: 4px; }
 .pk-seats .bj-who { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* =========================================================
+   🤝 私下交易（2026-10-20）
+   入口只有一处：玩家详情弹窗底部的「🤝 私下交易 / 返回交易窗」（卡片上不放按钮，会把卡片挤宽）。
+   15 秒邀请卡复用顶部公告层（不打断对方正在看的面板）；交易窗是双栏 + 双锁定。
+   交易窗本身不设倒计时，进度条画的是「当前回合还剩多久」—— 回合结束才作废。
+   ========================================================= */
+
+/* ---- 15 秒邀请卡（沿用 .ln-card 骨架，只补倒计时与副标题） ---- */
+/* ⛔ 必须 align-self:center：公告层是 flex column，默认 stretch 在子元素有明确 width 时
+      会退化成 flex-start —— 卡片会贴在容器左边（手机上右边空出一大块）。 */
+.tr-invite { align-self: center; width: min(340px, 100%); }
+.tr-sec { margin-left: auto; font-size: 11px; color: var(--gold); font-variant-numeric: tabular-nums; }
+.tr-sec b { font-size: 13px; font-weight: 800; }
+
+/* ---- 交易窗 ---- */
+/* ⛔ 用 100% 而不是 vw：.modal 自带 12px 内边距，96vw 会比可用宽度宽 7px，手机上会切掉右边缘 */
+.trade-modal { width: min(760px, 100%); }
+.tr-head { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 10px; }
+.tr-head .mc-title { flex: 1; }
+.tr-x {
+  flex: 0 0 auto; width: 26px; height: 26px; border-radius: 8px; font-size: 13px;
+  color: var(--muted); background: rgba(255, 255, 255, .06);
+}
+.tr-x:hover { color: #fff; background: rgba(255, 255, 255, .12); }
+.tr-turn { color: var(--gold); }
+.tr-turn b { font-variant-numeric: tabular-nums; }
+
+/* 回合倒计时条 + 延时（交易窗唯一的时间感都在这一行） */
+.tr-timer { display: flex; align-items: center; gap: 8px; }
+.tr-timer-txt {
+  flex: 0 0 auto; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+  min-width: 84px;                                    /* 「你的回合 12s」↔「无倒计时」切换时不抖 */
+}
+.tr-timer-bar {
+  flex: 1; min-width: 0; height: 7px; border-radius: 4px; overflow: hidden;
+  background: rgba(255, 255, 255, .1); box-shadow: inset 0 1px 2px rgba(0, 0, 0, .35);
+}
+.tr-timer-bar > i {
+  display: block; height: 100%; width: 100%; border-radius: 4px;
+  background: linear-gradient(90deg, #f5c451, #f0a33c);
+  transition: width .25s linear;
+}
+.tr-timer-bar > i.low { background: linear-gradient(90deg, #f87171, #ef4444); }
+.tr-ext {
+  flex: 0 0 auto; padding: 4px 10px; border-radius: 8px; font-size: 12px; font-weight: 700;
+  color: #cfe0ff; background: rgba(96, 165, 250, .18); border: 1px solid rgba(96, 165, 250, .42);
+}
+.tr-ext:hover:not(:disabled) { background: rgba(96, 165, 250, .3); color: #fff; }
+.tr-ext:disabled { opacity: .4; cursor: not-allowed; }
+
+/* 进度条下面那行说明：与「回合结束即作废」的口径放在一起讲 */
+.trade-modal .mc-sub { margin: 8px 0 0; line-height: 1.6; }
+
+.tr-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 14px 0 0; }
+@media (max-width: 560px) { .tr-cols { grid-template-columns: 1fr; } }
+
+.tr-col {
+  min-width: 0; padding: 11px 11px 12px; border-radius: 14px;
+  background: rgba(255, 255, 255, .04); border: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.tr-col.theirs { background: rgba(108, 124, 255, .06); border-color: rgba(140, 160, 255, .22); }
+/* 🔒 锁定态：整栏灰化定死感 + 金色高亮边框（谁锁了谁亮，一眼分清两边各自的状态） */
+.tr-col.locked {
+  border-color: rgba(245, 196, 81, .62);
+  box-shadow: 0 0 0 1px rgba(245, 196, 81, .28), 0 0 16px rgba(245, 196, 81, .14);
+}
+.tr-col.locked > *:not(.tr-col-head) { opacity: .5; filter: grayscale(.65); pointer-events: none; }
+.tr-col.locked .tr-col-head b { color: var(--gold); }
+.tr-col-head { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: #dbe4f8; }
+.tr-col-head b { font-size: 13px; }
+.tr-lock { margin-left: auto; font-size: 10.5px; color: var(--muted); }
+.tr-lock.on { color: var(--gold); font-weight: 700; }
+
+.tr-cash-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.tr-cash-row.static b { color: var(--gold); font-size: 14px; font-variant-numeric: tabular-nums; }
+.tr-cash {
+  flex: 1; min-width: 0; padding: 7px 10px; border-radius: 9px;
+  background: rgba(0, 0, 0, .32); border: 1px solid var(--line-strong);
+  color: #fff; font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums;
+}
+.tr-cash:focus { outline: none; border-color: rgba(245, 196, 81, .6); box-shadow: 0 0 0 3px rgba(245, 196, 81, .12); }
+.tr-cash:disabled { opacity: .55; }
+
+.tr-sec-label {
+  display: flex; align-items: center; gap: 6px; margin-top: 2px;
+  font-size: 10.5px; letter-spacing: .4px; color: var(--muted); text-transform: uppercase;
+}
+.tr-sec-label span { color: var(--gold); letter-spacing: 0; text-transform: none; }
+
+.tr-chips { display: flex; flex-wrap: wrap; gap: 5px; max-height: 148px; overflow-y: auto; }
+.tr-chip {
+  font-size: 11px; padding: 4px 7px; border-radius: 7px; text-align: left;
+  background: rgba(0, 0, 0, .3); border: 1px solid transparent; border-left: 3px solid #64748b;
+  color: #cbd6ec; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  transition: background .16s ease, box-shadow .16s ease;
+}
+button.tr-chip:hover { background: rgba(255, 255, 255, .09); }
+.tr-chip.on {
+  background: rgba(245, 196, 81, .18); color: #ffe6ab;
+  box-shadow: inset 0 0 0 1px rgba(245, 196, 81, .5);
+}
+.tr-chip.ro { opacity: .9; }
+.tr-empty { font-size: 11px; color: var(--muted); margin: 0; }
+
+.tr-items { display: flex; flex-direction: column; gap: 5px; }
+.tr-item {
+  display: flex; align-items: center; gap: 8px; font-size: 12px;
+  padding: 5px 8px; border-radius: 8px; background: rgba(0, 0, 0, .24);
+}
+.tr-item-label { flex: 1; min-width: 0; }
+.tr-item-n { color: var(--gold); font-size: 13px; }
+.tr-step { display: flex; align-items: center; gap: 6px; }
+.tr-step button {
+  width: 24px; height: 24px; border-radius: 7px; font-size: 14px; line-height: 1;
+  background: rgba(255, 255, 255, .1); color: #fff;
+}
+.tr-step button:hover:not(:disabled) { background: rgba(255, 255, 255, .2); }
+.tr-step button:disabled { opacity: .3; cursor: not-allowed; }
+.tr-step b { min-width: 16px; text-align: center; font-variant-numeric: tabular-nums; }
+
+.tr-foot { margin-top: 12px; }
+.tr-vs {
+  display: flex; align-items: center; gap: 10px;
+  padding: 9px 12px; border-radius: 12px; background: rgba(255, 255, 255, .05);
+}
+.tr-vs-side { display: flex; flex-direction: column; gap: 1px; font-size: 10.5px; color: var(--muted); }
+.tr-vs-side b { font-size: 15px; color: var(--gold); font-variant-numeric: tabular-nums; }
+.tr-vs-mid { flex: 1; text-align: center; font-size: 12.5px; font-weight: 800; color: var(--muted); }
+.tr-vs-mid.up { color: #7ff0c0; }
+.tr-vs-mid.bad { color: #f3a8a8; }
+.tr-hint { font-size: 11px; color: var(--muted); margin: 8px 0 0; line-height: 1.6; }
+.tr-acts { margin-top: 14px; }

@@ -13,6 +13,23 @@ const HOP_MS = Number(process.env.MP_HOP_MS || 165);     // 棋子每格移动�
 const CARD_MS = Number(process.env.MP_CARD_MS || 1500);  // 抽到机会/命运后停留时长（让玩家看清卡面）
 const MAX_PLAYERS = 8;
 const START_MONEY = 1500;
+
+/* ---------------- ⚖️ 座次补偿：首次掷骰的双数概率按出发顺序递增 ----------------
+ * 问题：轮到最后一个出发时，前面的人已经把 1~12 格能买的地扫过一遍了。
+ *   8 人局实测（真实引擎 + 真实机器人，2 万局）：1 号位胜率 16.3%、8 号位 9.7%；
+ *   首圈「一块地都没买到」的概率 50.1% vs 64.8%，前 3 圈仍有 23.6% 空手。
+ * 做法：只给**本局第一次掷骰**加权 —— 概率 p(i) 从先手的 0% 递增到末位的 CAP(n)。
+ *   补偿的本质是「多一次掷骰」：首回合平均位移 7.0 格（p=0）→ 14.3 格（p=90%），
+ *   正好跨过已被扫掉的 1~12 格便宜地，落到还没人认领的红/黄区。
+ * 数值：p(i) = CAP(n) × i / (n-1)，i 是开局洗牌后的座位下标（0 = 先手）。
+ *   一档一个数，全部按 2 万局标定（每档胜率极差 ≤1.5pp，原为 3.8~7.8pp）。
+ * ⚠️ 先手必须压到 0%：只要留自然 1/6，就算末位给到 100%，仍差 2.5pp。
+ * ⚠️ 上界必须随人数缩放：2 人局本来就只差 4.6pp，给满 100% 会整个反向翻转（末位 51.7%）。
+ * 🧪 MP_SEAT_BOOST=0 可整套关掉（对照测试 / 老版本行为）。
+ */
+const SEAT_BOOST_CAP = [0, 0, 30, 45, 50, 65, 70, 85, 90];   // 下标 = 人数（2~8）
+const SEAT_BOOST_ON = process.env.MP_SEAT_BOOST !== '0';
+
 const JAIL_BAIL = 50;
 const AUTO_PLAY_DELAY = Number(process.env.MP_AUTO_MS || 20000); // 掉线兜底托管的等待时间
 const MANAGED_DELAY = Number(process.env.MP_MANAGED_MS || 900);   // 主动开启托管后，AI 每步出手的间隔
@@ -162,6 +179,12 @@ const GAMBLE_OPEN_CARDS = 1;
 //    开桌 / 下一把各挂一次，此后改注、回棋盘筹钱一律不往后刷 —— 否则显示会跳回满格，
 //    玩家只会以为倒计时坏了（前端是照 deadline 画的，服务端不推，显示就不会动）。
 const GAMBLE_BET_MS = 90000;          // 下注阶段：统一 90 秒，90 秒内随便改注 / 筹钱
+// 🪑 入座倒计时（2026-10-20 用户要求，对齐德扑的「开局等待窗口」）：
+//    21 点没有「买入」这一步 —— 别人是靠**下注入座**的，牌桌一摆好就开牌等于把人排除在外。
+//    所以每次进入下注阶段先给 10 秒「入座窗口」：这 10 秒里**桌主也不能开牌**，
+//    大家先看到桌子、跟注坐进来；10 秒后照旧（全员表态可提前开，90 秒到点自动开）。
+//    ⛔ 不可提前、不可延时：入座窗口是一条固定的线。
+const GAMBLE_SEAT_MS = 10000;
 const GAMBLE_PLAY_MS = 25000;         // 要牌阶段：有人操作就往后刷新（25 秒活跃制）
 const GAMBLE_RESULT_MS = 20000;       // 结算阶段：看完结果再来一把 / 散场
 const GAMBLE_EXTEND_MS = 30000;       // 下注阶段点一次「延时」往后推多久（可反复点、不限次数）
@@ -169,6 +192,55 @@ const GAMBLE_EXTEND_MS = 30000;       // 下注阶段点一次「延时」往后
 const PARK_TICKET_MAX = 3;            // 持有上限：抽到第 4 张就折算成现金
 const PARK_TICKET_CASH = 100;         // 满仓时那张折算多少现金
 const LANDMARK_CASH = 800;            // 🏛 地标凭证的「参考价」：只给挂牌定价做提示，**不折现**（2026-10-18 用户明确要求）
+
+/* ---------------- 🔨 拍卖场 ----------------
+ * 与 🏷 挂牌（一口价、先到先得、无时限）并列第二条出手通道：
+ *   · 拍卖 = **限时竞价、价高者得**；挂牌 = 定价立刻卖。两通道对同一物品**互斥**；
+ *   · **异步不阻塞**（2026-10-19 用户拍板）：拍卖挂着的时候各人照常掷骰，谁都能随时出价；
+ *   · 全场同时最多 1 场 —— 注意力有限，多场倒计时一起跑只会互相淹没；
+ *   · 不设「一口价 / Buy Now」：那是一口价挂牌的活儿，重复了；
+ *   · 起拍价即保留价：**无人出价 = 流拍**，东西原样退回、不扣任何费用；
+ *   · 不冻结现金（出价时只校验余额），成交那一刻才扣；不抽水，钱全额归卖家。
+ */
+// ⏳ 拍卖计时（2026-10-19 定稿：**60s 内没人出价自动撤拍；有人出价才起落槌倒计时**）
+//    · 挂出去只挂一个「等待竞拍」窗口（60s），冷场不会拖住「全场只能 1 场」的名额；
+//    · **每次出价（含第一口）都把落槌倒计时重置回 20s** —— 谁加价谁把落槌往后推，不递减；
+//    · 首口价起 180s 硬上限必落槌，无限拉锯被兜死（endAt 取 min，倒计时永远显示真实剩余）。
+const AUCTION_BID_MS = 20000;         // 出价后的落槌倒计时（每一次出价都重置回这个数）
+const AUCTION_HARD_MS = 180000;       // 首口价起硬上限，到点必落槌
+const AUCTION_NOBID_MS = 60000;       // 无人出价：到点自动撤拍（防僵尸拍卖占着「全场 1 场」的名额）
+const AUCTION_MAX_LIVE = 1;           // 全场同时最多几场
+const AUCTION_PREFILL = 0.4;          // 地皮起拍价的默认预填 = 原价 × 这个系数
+// 加价阶梯：按「当前价」分档，档位跟着价格走，不跟着物品走
+const AUCTION_STEPS = [
+  { under: 100, step: 10 },
+  { under: 500, step: 20 },
+  { under: 1500, step: 50 },
+  { under: Infinity, step: 100 },
+];
+// 人机出价上限：地皮原价 × 系数，**封顶原价**（沿用「人机只按不高于原价收购」的口径）
+const BOT_BID_CAP = { casual: 0.65, standard: 0.9 };
+const BOT_BID_GROUP = 1.3;            // 能凑成整条街区时的加成（仍封顶原价）
+/** 当前价对应的最小加价 */
+function auctionStepOf(price) {
+  const p = Math.max(0, Number(price) || 0);
+  for (const s of AUCTION_STEPS) if (p < s.under) return s.step;
+  return 100;
+}
+
+/* ---------------- 🤝 私下交易（2026-10-20 用户拍板） ----------------
+ * 与 🏷 挂牌（定价先到先得）、🔨 拍卖（限时竞价）并列的第三条通道，也是唯一**议价**通道：
+ *   · 入口 = 玩家卡片上的 🤝：点 → 对方弹 **15 秒**邀请窗（接受 / 拒绝）→ 接受后开双栏交易窗；
+ *   · 交易窗**不设倒计时**，时间压力来自回合：参与者自己的回合结束时整单作废（unlock 一切）；
+ *   · 双方各自「上架」（现金 / 地产 / 道具）→ 点 🔒 锁定 → **两边都锁**才结算，且是原子的；
+ *   · 任一栏位有变更 → 双方一起解锁（否则会出现「我先锁、你偷偷加东西、然后成交」）；
+ *   · 锁定 = 冻结：栏位里的地块与道具不能再抵押 / 挂牌 / 拍卖 / 拆房 / 立地标 / 使用；
+ *   · 单人空栏合法（纯赠予），但**双方全空**不许锁定（误点保护）；
+ *   · 人机不参与；交易内容只定向推给当事人（`state` 是全房间广播，放清单等于公开）。
+ */
+const TRADE_INVITE_MS = Number(process.env.MP_TRADE_INVITE_MS || 15000);  // 邀请窗 15 秒
+const TRADE_HARD_MS = Number(process.env.MP_TRADE_HARD_MS || 600000);     // 静默兜底 10 分钟（界面不显示）
+const TRADE_CASH_MAX = LISTING_MAX;                                      // 现金上架上限（防手滑多打几个 0）
 
 /* ---------------- 游乐场 · 德州扑克 ----------------
  * 规则口径（2026-10-18 用户拍板）：
@@ -179,12 +251,30 @@ const LANDMARK_CASH = 800;            // 🏛 地标凭证的「参考价」：�
  *   · 每桌 3 手，单手净赚 > 0 记 1 把胜局，赢 2 把领走奖池（对齐 21 点节奏）；
  *   · 庄家 AI「陈刀仔」**常驻**（哪怕满桌真人）：真人输掉的筹码要有去处，否则奖池永远是 0。
  */
-const POKER_SB = 25;                  // 小盲
-const POKER_BB = 50;                  // 大盲（也是最小加注增量）
+// ⚠️ 盲注口径（2026-10-19 下调：原 25/50）：见 .workbuddy/memory/2026-10-19.md「翻后加注膨胀」。
+//    根因不是盲注本身，而是 betSize() 的下注额 = 底池的 45%~75% —— 底池起于盲注，
+//    盲注越大整条街的绝对注额膨胀越快。实测 ¥1,000 买入配 25/50（20BB）时，
+//    玩家只要激进逐街跟注就有 **69.2%** 一手把买入打光；降到 10/20（50BB）后仅 8.2%。
+const POKER_SB = 10;                  // 小盲
+const POKER_BB = 20;                  // 大盲（也是最小加注增量）
+// 🧊 买入封顶：按住「翻后膨胀」而不是「主动 all-in」—— 后者押的就是买入额本身，与盲注无关。
+//    分档依据是游戏轮次（this.round，过起点时 +1）：1~5 轮 ¥500 / 6~10 轮 ¥1,000 / 11 轮起无限制。
+//    桌主只能在这个上限内定本桌买入，全桌玩家不得超过桌主定的数。
+const POKER_CAP_TIERS = [
+  { until: 5, cap: 500 },
+  { until: 10, cap: 1000 },
+  { until: Infinity, cap: Infinity },
+];
+// 参战门槛：至少 5BB（¥100）才让上桌。
+// ⚠️ 不能拿 POKER_SB 当门槛（旧逻辑）—— 盲注降到 10 后，现金 ¥20 的人也会挤上来打 1BB 短码。
+//    5BB 是「还能做一次标准开局加注」的地板（open raise 2.5BB + 留 2.5BB），再低就只能 push/fold 了。
+const POKER_MIN_BUYIN = 5 * POKER_BB;
 const POKER_HANDS = 3;                // 每桌几手
 const POKER_NEED_WINS = 2;            // 赢几把领奖池
 const POKER_ACTION_MS = 25000;        // 每次决策 25 秒（到点自动过牌 / 弃牌）
-const POKER_RESULT_MS = 20000;        // 摊牌结算后停留多久再开下一手
+// ⏱ 结算停留（2026-10-19 用户要求 20s → 30s）：这 30 秒是**唯一**能散场 / 离席的窗口，
+//    太短会让人来不及看清牌型和输赢就被自动开下一手。前端 ticker 读 g.ms，改这里即生效。
+const POKER_RESULT_MS = 30000;        // 摊牌结算后停留多久再开下一手
 const POKER_BOT_STACK = 2000;         // 🏦 庄家筹码的**下限**：实际每手开牌前补到「盖得住最富真人」（pokerBankroll）
 const POKER_BOT_MS = 1400;            // AI 思考时长（给玩家一点节奏感）
 // 庄家 AI 的名字：**只用于德扑庄家座**（house bot）。棋盘上那个普通机器人「阿飞」是另一个角色，
@@ -194,13 +284,38 @@ const POKER_EXTEND_MS = 30000;        // 「延时」按钮一次把本次行动
 // 🤖 座位不设「桌位上限」：房间能进多少人就能上多少人（MAX_PLAYERS），
 //    再**额外**留一座给庄家 AI —— 所以常量 = 真人数上限 + 1，而不是一个固定小桌。
 const POKER_MAX_SEATS = MAX_PLAYERS + 1;
-// 桌上凑不够 2 个有筹码的人时，牌桌**不散场**，停下来等筹钱（和 21 点下注期同一个窗口长度）。
-// 到了还没筹到才兜底散场 —— 否则「all in 输光」会直接把没打完的手数和桌上的奖池一起吞掉。
-const POKER_WAIT_MS = 90000;
-// 摆好桌之后的「准备窗口」：桌主在座的这一刻**不投盲注、不发牌**，等他点「开始第 1 手」；
-// 其他人趁这 30 秒入座（以前一点德扑就开手，房间里的人根本来不及坐进来）。
-// 到点不管点没点都自动开手 —— 这期间回合计时是挂起的，不兜底会把整局卡死。
-const POKER_READY_MS = 30000;
+// ⛔ 已删除：旧的「凑不够两家 → 等筹钱 POKER_WAIT_MS」窗口（2026-10-19）。
+//    冻结买入 + 不许补码后，回棋盘挣的钱补不进桌上，中途等筹钱没有意义；
+//    且该分支实际不可达（庄家常驻且每手补到 ≥20BB）。现在凑不够真人有筹码就直接散场。
+// 🪑 **入座窗口**（2026-10-20 用户要求：与 21 点统一 10 秒，且**独立于买入窗**）：
+//    牌桌摆好后这 10 秒里谁都能点「入座」赶上第一手，桌主**不能提前开手** ——
+//    桌主要是能点「开始第 1 手」，就等于用「马上开局」把还没来得及入座的人排除在外。
+//    ⛔ 这条线本身不可延时（能续时就能拖到自己想开的时机，「别人入座的时间」就不再是保证）。
+//    ✅ 但它**不是**「买入截止」：入座之后还有独立的买入窗（POKER_BUYIN_MS），
+//       正在定买入的人可以点延时去筹钱，发牌时刻会跟着顺延（pokerOpenAt）。
+//    ✅ 2026-10-20 二次改版（用户口径）：这 10 秒**只锁「桌主开始按钮」**，走完按钮就解锁，
+//       什么时候开由桌主决定；**别人的入座不受它限制** —— 桌主按「开始」之前随时能坐进来。
+//    前端 ticker 读 g.ms / g.deadline。
+const POKER_SEAT_MS = 10000;
+// ⏳ 入座窗口走完后，桌主最多还能拖多久（挂机兜底）：
+//    ready 阶段回合计时是**挂起**的，桌主一键不开就没人能动 —— 必须有一条自动开手的线。
+//    30 秒 = 足够看清谁还没坐、喊一声，又不至于把整桌晾着（总时长 10 + 30 = 40 秒）。
+//    ⛔ 它与「买入窗」取 max：有人在定买入时，兜底也得等 TA（pokerOpenAt）。
+const POKER_START_WAIT_MS = 30000;
+// 🎬 **确认窗**（2026-10-20 用户拍板：对齐 21 点「桌主开牌 + 等全员表态」）：
+//    第 2 手起，每一手开始 = 桌主点「开始下一手」**或**结算 30s 到点 → 进 10s 确认窗：
+//    每个座位显式选「♠ 参战 / 👀 观战」（预选 = 上一手状态，可反复改），
+//    ⛔ **不因全员表态而提前发牌**（三改：点错要留反悔余地）—— 窗口走满 10s，
+//    到点按各人**当时**的状态定参战 / 观战（没选的按预选算）。
+//    ⛔ 旧「♠ 下把参战」排队（nextIn）被它取代删除：发牌瞬间全员状态都以窗内终态为准，
+//       开手与切换的竞态从根上消失；桌主在窗里能看到下一手名单。
+//    🔒 监狱 / 桌上筹码 < 大盲 → 自动锁定观战（不可改）。确认只是意愿，盲注仍发牌时划扣。
+const POKER_CONFIRM_MS = 10000;
+// 🪙 入座买入窗口：别人点「入座」后要**自己**定买入额（上限 = 桌主实付额）。
+//    ✅ 2026-10-20：**不再被入座窗口压死**（旧实现把截止 clamp 到开局那条线，等于只给 10 秒）。
+//       现在从点「入座」那刻起独立 20 秒，还能再点「延时」+30 秒去棋盘筹钱。
+//    ⛔ 超时 = **自动放弃入座、一分钱不扣**（扣钱必须本人同意；旧行为是开桌瞬间替所有人划账）。
+const POKER_BUYIN_MS = 20000;
 
 /**
  * 🚌 命运「发财车」的动态概率 —— **浴缸形：两端高、中间低**。
@@ -237,6 +352,24 @@ const PARK_BUS_RICH  = 0.40;          // 富端概率
 const PARK_BUS_T_LO  = -1.5;          // 穷端门槛：t ≤ 此值 → 穷端（人均的 1/2.83 ≈ 0.354 倍）
 const PARK_BUS_T_MID = 0.5;           // 谷底半宽：|t| ≤ 此值 → 谷底（人均的 0.71 ~ 1.41 倍）
 const PARK_BUS_T_HI  = 1.0;           // 富端门槛：t ≥ 此值 → 富端（人均的 2 倍）
+
+/* 🎴 机会格「票券概率随轮次浮动」（2026-10-20 定型，5 档）
+ *
+ * 动机：票券（车票 2 张 + 地标凭证 2 张）在 21 张牌里只占 19%，而机会格每轮仅落 0.435 次
+ *      → 0.083 张/轮 = 平均 12 轮才 1 张。后期现金类卡又完全跟不上租金规模，
+ *      于是机会格在后期变成「空过」。做法是**不改卡面金额**，只把牌池重心往票券挪：
+ *      票券权重随轮次上升，±50 以内的小额钱卡同步下沉（腾份额，不额外抬绝对权重）。
+ *
+ * 档位：每 10 轮进一档，41 轮起封顶第 5 档。实测 4 人机器人局中位 61 轮
+ *      （真人更短，25~45 轮），这套边界在短局里只是「少发一点」，不会失控。
+ * ⚠️ 份额要重算：`份额 = 4m / (14 + 3×tiny + 4m)`，别沿用「权重和恒为 1」的旧假设。
+ * ⚠️ 机器人不玩游乐场（`useParkTicket` / `useLandmarkCard` 只有真人入口），票券权重必须归 0，
+ *    否则等于把新供给喂进黑洞（囤满 3 张再折 ¥100）。
+ * 想调手感只改下面三组常量。
+ */
+const CHANCE_TIER_STEP = 10;                                   // 每多少「全桌轮次」进一档
+const CHANCE_TIER_M    = [1, 1.6, 2.2, 2.8, 3.2];              // 票券卡权重（4 张一起乘）
+const CHANCE_TIER_TINY = [1, 0.80, 0.65, 0.50, 0.40];          // ±50 以内小额钱卡权重
 
 /* 互动：丢番茄（纯消费 —— 钱进银行，谁都不收，只为好玩） */
 const TOMATO_COST = 1;                // 单颗番茄的价格
@@ -309,6 +442,14 @@ class Room {
     this.ticketListings = [];
     // 🏛 地标凭证挂牌：结构同上，也是每个卖家最多一条（挂出即冻结 1 张）
     this.landmarkListings = [];
+    // 🔨 拍卖场：全场同时最多 1 场（AUCTION_MAX_LIVE）。结构见 startAuction()。
+    this.auction = null;
+    this.auctionTimer = null;         // 落槌定时器（补时会重建）
+    this.botBidTimers = [];           // 人机「考虑一下再跟价」的延时器（每次改价重排）
+    // 🤝 私下交易：全场同时最多 1 笔（邀请中 + 交易中都算），结构见 tradeInvite() / tradeSet()
+    this.tradeAsk = null;          // { fromId, toId, endAt, timer }
+    this.trade = null;                // { id, aId, bId, sides:{pid:{...}}, endAt, timer }
+    this.tradeSeq = 0;
     this.difficulty = DEFAULT_DIFFICULTY;   // 人机难度：'casual' | 'standard'，房主在大厅切换
     this.settlingLoan = false;  // 贷款到期强制结清进行中：挡住重复的 endTurn
     this.mode = DEFAULT_MODE;   // 对局模式：'classic' 免费停车 | 'casino' 游乐场 21 点
@@ -316,10 +457,14 @@ class Room {
     this.deck = [];             // 游乐场 21 点的当前牌堆（不入 serialize，避免向客户端泄露剩余牌）
     this.deckTop = 0;           // 牌堆已抽到第几张
     this.gambleTimer = null;    // 游乐场牌桌倒计时（独立于回合倒计时，牌桌期间回合倒计时挂起）
+    this.gambleSeatTimer = null;// 🪑 入座倒计时到点的那一次界面刷新（不参与决策）
     // 🎛 GM 调试台：dice = 全员指定点数 [d1,d2]（null = 随机）；lock = 是否每次都用它；
     // byPlayer = 按玩家指定 { [pid]: { d:[d1,d2], lock } }，对该玩家优先于全员设置；
     // deck = 指定的 21 点发牌序列 [{s,r}...]，发一张少一张（用完恢复随机）
     this.gm = { dice: null, lock: false, byPlayer: {}, deck: null };
+    // ⚖️ 座次补偿：seatBoost=false 关掉；seatBoostCap 允许仿真脚本临时改曲线（见 .workbuddy/sim）
+    this.seatBoost = SEAT_BOOST_ON;
+    this.seatBoostCap = SEAT_BOOST_CAP;
     this.createdAt = Date.now();
   }
 
@@ -396,6 +541,9 @@ class Room {
    * ⚠️ 只靠前端藏牌是没用的 —— `pending` 原本整块广播，抓个包就全看见了。
    */
   sendState() {
+    // 🔨 自责检查：拍卖挂着的时候定时器绝不能缺 —— 缺了就「倒计时到点也不落槌、卖家还不能撤拍」，
+    //    整个房间的拍卖会永久锁死。任何路径（换回合 / 托管 / 重连 / 发牌…）顺手清掉都会在这里被兜回来。
+    if (this.auction && this.phase === 'playing' && !this.auctionTimer) this.armAuctionTimeout();
     const g = this.pending;
     if (!g || (g.type !== 'gamble' && g.type !== 'poker')) { this.io.to(this.id).emit('state', this.serialize()); return; }
     const room = this.io.sockets.adapter.rooms.get(this.id);
@@ -469,6 +617,9 @@ class Room {
       poker: {
         sb: POKER_SB, bb: POKER_BB, hands: POKER_HANDS, needWins: POKER_NEED_WINS,
         actionMs: POKER_ACTION_MS, maxSeats: POKER_MAX_SEATS,
+        minBuyIn: POKER_MIN_BUYIN,          // 🧊 参战门槛（5BB）—— 低于这个数只能观战，不划账
+        buyInMs: POKER_BUYIN_MS,            // 🪙 入座定买入窗口时长（超时 = 放弃入座，不扣钱；可点延时 +30 秒筹钱）
+        extendMs: POKER_EXTEND_MS,          // 🪙 买入窗 / 行动倒计时点一次「延时」加多少
       },
       pending: this.pending && this.pending.type === 'poker'
         ? this.pokerView(viewerId)
@@ -492,12 +643,21 @@ class Room {
       turnMs: this.turnMs,
       turnExtendMs: TURN_EXTEND_MS,
       gambleExtendMs: GAMBLE_EXTEND_MS,     // 牌桌「延时」按钮一次加多少（前端文案用）
+      gambleSeatMs: GAMBLE_SEAT_MS,         // 🪑 21 点入座倒计时时长（前端文案用）
       parkTicketMax: PARK_TICKET_MAX,       // 🎫 车票持有上限（前端文案用）
       parkTicketCash: PARK_TICKET_CASH,     // 🎫 车票满仓折算价（前端定价参考用）
       landmarkCash: LANDMARK_CASH,          // 🏛 地标凭证参考价（前端定价参考用，不做折现）
       listings: this.listings,
       ticketListings: this.ticketListings,  // 🎫 车票挂牌：{ sellerId, price, at }
       landmarkListings: this.landmarkListings,  // 🏛 地标凭证挂牌：{ sellerId, price, at }
+      auction: this.auction,                    // 🔨 当前拍卖（null = 没有）；endAt 为 null = 还没人出价（此时看 noBidEndAt）
+      auctionBidMs: AUCTION_BID_MS,              // 🔨 每次出价后的落槌倒计时（前端画进度条的总量）
+      auctionNoBidMs: AUCTION_NOBID_MS,          // 🔨 无人出价自动撤拍的窗口
+      auctionHardMs: AUCTION_HARD_MS,            // 🔨 首口价起硬上限（前端提示「最多 X 分钟必落槌」用）
+      // 🤝 私下交易：这里只放「谁在和谁谈」这一层 —— 清单内容**绝不进公共 state**（私下就是私下），
+      //    具体上架了什么只走 trade:open / trade:update 定向推给当事人。
+      trade: this.trade ? { aId: this.trade.aId, bId: this.trade.bId } : null,
+      tradeInviteMs: TRADE_INVITE_MS,            // 前端邀请卡倒计时的满格时长
       board: this.board,
       logs: this.logs.slice(-60),
       chats: this.chats.slice(-60),
@@ -532,7 +692,13 @@ class Room {
         loanLimit: this.borrowLimit(p),
         // 🦈 高利贷：amount 从借出那一刻就已经是「本金 + 40%」，不随回合变化，只数还剩几回合
         shark: p.shark ? { principal: p.shark.principal, amount: p.shark.amount, terms: p.shark.terms } : null,
-        sharkLimit: this.sharkLimit(p)
+        sharkLimit: this.sharkLimit(p),
+        // ⚖️ 座次补偿：本局首掷出双数的概率（%，null = 已掷过或未启用）。
+        //    前端只在「自己回合、还没掷骰」时显示，用来解释为什么这局的骰子「有点不一样」。
+        firstRollBoost: (() => {
+          const b = this.firstRollBoost(p);
+          return b === null ? null : Math.round(b * 100);
+        })()
       }))
     };
   }
@@ -612,6 +778,34 @@ class Room {
     const prob = this.parkBusChance(p);
     const each = (1 - prob) / Math.max(1, CHEST.length - 1);
     return (card) => (isBusCard(card) ? prob : each);
+  }
+
+  /**
+   * 🎴 机会格档位：每 CHANCE_TIER_STEP 轮进一档（`this.round` = 全桌每人走一次算一轮，
+   * 与 UI 的「第 N 轮」同一口径），41 轮起封顶最后一档。
+   */
+  chanceTierOf(round = this.round) {
+    const r = Math.max(1, Number(round) || 1);
+    return Math.min(CHANCE_TIER_M.length - 1, Math.floor((r - 1) / CHANCE_TIER_STEP));
+  }
+
+  /**
+   * 给 drawChance 用的权重函数：票券上浮、小额钱卡下沉，其余卡恒为 1。
+   *
+   * 只认**显式标记**（`card.item` / `card.small`，见 cards.js），不按 type/amount 猜 ——
+   * 以后改卡面文案不会误伤。机器人票券权重归 0（见 CHANCE_TIER_* 注释）。
+   */
+  chanceWeightOf(p) {
+    const tier = this.chanceTierOf();
+    const m = CHANCE_TIER_M[tier];
+    const tiny = CHANCE_TIER_TINY[tier];
+    const itemOk = !(p && p.isBot);   // 机器人不吃票券，别把供给发给不玩的人
+    return (card) => {
+      if (!card) return 1;
+      if (card.item === true) return itemOk ? m : 0;
+      if (card.small === true) return tiny;
+      return 1;
+    };
   }
 
   /* ---------------- 玩家进出 ---------------- */
@@ -726,6 +920,9 @@ class Room {
       this.scheduleAutoPlay();
     }
     this.maybeEndRestoreGrace();   // 真人都连齐了 → 立刻解除「重启后不代打」的窗口
+    // 🤝 交易内容不进公共 state，重连回来必须补推一次 —— 否则他会看到「交易还在（卡片上有角标）」
+    //    却永远等不到窗口：既锁不住、也取消不了。
+    if (this.trade && (this.trade.aId === p.id || this.trade.bId === p.id)) this.pushTrade(p.id, 'trade:open');
     return p;
   }
 
@@ -756,6 +953,8 @@ class Room {
     if (!p) return;
     p.connected = false;
     p.disconnectedAt = Date.now();
+    // 🤝 交易是双人同步的事：一方掉线，另一方的资产不能被永远锁着 → 立刻作废
+    this.clearTradeOf(playerId, `${p.name} 掉线了，交易取消`);
 
     if (force) {
       p.left = true;
@@ -794,6 +993,8 @@ class Room {
     p.connected = false;
     this.clearListingsOf(targetId);
     this.clearTicketListingsOf(targetId);     // 🎫 车票挂牌一并下架
+    this.clearAuctionOf(targetId, true);      // 🔨 他开的拍也作废（东西还给他，人不在了没法交接）
+    this.clearTradeOf(targetId, '对方已被请出房间，交易取消');
     if (this.phase === 'lobby') this.players = this.players.filter((x) => x.id !== targetId);
     this.log(`${p.name} 被房主请出了房间`, 'leave');
     // 被踢的人自己也别再留在这个房间：真人会自动退回首页，
@@ -833,6 +1034,8 @@ class Room {
     this.listings = [];
     this.ticketListings = [];     // 🎫 车票挂牌不带进新一局
     this.landmarkListings = [];   // 🏛 地标凭证挂牌同样清空
+    this.clearAuction();          // 🔨 拍卖不带进新一局（定时器一并拆掉）
+    this.clearTrade();            // 🤝 私下交易同样不带进新一局
     this.players.forEach((p) => {
       p.money = START_MONEY;
       p.pos = 0;
@@ -845,9 +1048,19 @@ class Room {
       p.ready = !!p.isBot;
       p.loan = null;
       p.shark = null;         // 🦈 高利贷也不带进新一局
+      p.firstRollDone = false; // ⚖️ 座次补偿：首掷加权每人只吃一次
     });
     this.log('🎲 游戏开始！祝各位好运', 'good');
     this.log(`🎲 座次已随机抽取：${this.currentPlayer() ? this.currentPlayer().name : '-'} 先手`, 'info');
+    // ⚖️ 把补偿表贴在战报里：不写清楚，先手会以为自己骰子被做了手脚
+    if (this.seatBoost && this.players.length >= 2) {
+      this.log(
+        '⚖️ 出发位补偿（本局第一次掷骰的双数概率）：' +
+        this.players.map((p, i) => `${i + 1}号 ${Math.round((this.firstRollBoost(p) || 0) * 100)}%`).join(' · ') +
+        ' —— 越晚出发越容易掷出双数、多走一段',
+        'info'
+      );
+    }
     this.io.to(this.id).emit('game:start', { first: this.currentPlayer().id });
     this.sendState();
     this.startTurn();
@@ -862,26 +1075,47 @@ class Room {
     this.listings = [];
     this.ticketListings = [];     // 🎫 车票挂牌一并清空
     this.landmarkListings = [];   // 🏛 地标凭证挂牌一并清空
+    this.clearAuction();          // 🔨 拍卖一并清空
+    this.clearTrade();            // 🤝 私下交易一并清空
     this.board = BOARD.map(() => ({ owner: null, houses: 0, mortgaged: false, landmark: 0 }));
     this.players = this.players.filter((p) => !p.left);
     this.players.forEach((p) => {
       p.money = START_MONEY; p.pos = 0; p.jail = false; p.jailTurns = 0;
       p.jailCards = 0; p.parkTickets = 0; p.landmarkCards = 0; p.bankrupt = false; p.ready = !!p.isBot; p.auto = false;
       p.loan = null; p.shark = null;
+      p.firstRollDone = false;   // ⚖️ 下一局重新开始算首掷
     });
     this.clearTimers();
     this.log('房间已重置，等待房主开始新的一局', 'info');
     this.sendState();
   }
 
-  clearTimers() {
+  /**
+   * 清掉本回合的一次性定时器。
+   * ⚠️ `keepAuction`：🔨 拍卖是**异步**的 —— 挂出去之后回合照常推进，所以 `startTurn()` 换人时
+   *    绝不能把落槌定时器 / 人机跟价定时器一起清掉（清掉后没有任何地方重挂 → 倒计时走到 0 也不结算，
+   *    卖家又因「已有人出价」不能撤拍，全场又只允许 1 场 → 整个房间的拍卖功能直接锁死，只能等进程重启）。
+   *    resetRoom / 终局这类**真的要连带作废拍卖**的路径，会先 clearAuction() 再调本函数，不受影响。
+   * ⚠️ `keepTrade`（虚拟）：🤝 私下交易的两个定时器（邀请 15s / 静默兜底）**刻意不在这里清** ——
+   *    它们有自己的生命周期，只能由 clearTrade() 拆。原因和拍卖同源：交易跨回合存活，
+   *    换人时若被顺手清掉，窗口就再也关不掉（两边一直锁着资产、谁也取消不了）。
+   *    要作废交易请调 clearTrade()，别指望本函数。
+   */
+  clearTimers(opts = {}) {
     if (this.timer) clearTimeout(this.timer);
     if (this.autoTimer) clearTimeout(this.autoTimer);
     if (this.buildTimer) clearTimeout(this.buildTimer);
     if (this.turnTimer) clearTimeout(this.turnTimer);
     if (this.gambleTimer) clearTimeout(this.gambleTimer);
+    if (this.gambleSeatTimer) clearTimeout(this.gambleSeatTimer);
+    if (!opts.keepAuction) {
+      if (this.auctionTimer) clearTimeout(this.auctionTimer);
+      this.clearBotBidTimers();
+    }
     this.timer = null; this.autoTimer = null; this.buildTimer = null; this.turnTimer = null;
     this.gambleTimer = null;
+    this.gambleSeatTimer = null;
+    if (!opts.keepAuction) this.auctionTimer = null;
     this.turnDeadline = null;
   }
 
@@ -927,6 +1161,7 @@ class Room {
       listings: this.listings,
       ticketListings: this.ticketListings,
       landmarkListings: this.landmarkListings,
+      auction: this.auction,          // 🔨 拍卖也入档：重启后要能照 deadline 继续落槌
       difficulty: this.difficulty,
       settlingLoan: this.settlingLoan,
       mode: this.mode,
@@ -972,6 +1207,7 @@ class Room {
     r.listings = snap.listings || [];
     r.ticketListings = snap.ticketListings || [];
     r.landmarkListings = snap.landmarkListings || [];
+    r.auction = snap.auction || null;   // 🔨 拍卖（带绝对 deadline，重排见 armAfterRestore）
     r.difficulty = snap.difficulty || DEFAULT_DIFFICULTY;
     r.settlingLoan = !!snap.settlingLoan;
     r.mode = snap.mode || DEFAULT_MODE;
@@ -1012,6 +1248,18 @@ class Room {
     if (this.turnDeadline) this.armTurnTimeout();
     if (this.pending && this.pending.type === 'build') this.armBuildTimeout();
     if (this.pending && this.isCasinoPending(this.pending)) this.armGambleTimeout();
+    // 🔨 拍卖：重启期间已经过掉的时间不补（一次性停服不该变成无限延时），只保证不会「已过期却永不落槌」
+    if (this.auction) {
+      const a = this.auction;
+      if (a.endAt == null && a.noBidEndAt == null) a.noBidEndAt = now + AUCTION_NOBID_MS;  // 老快照兜底
+      const dl = a.endAt == null ? a.noBidEndAt : a.endAt;
+      if (dl - now < graceMs) {
+        if (a.endAt == null) a.noBidEndAt = now + graceMs;
+        else a.endAt = now + graceMs;
+      }
+      this.armAuctionTimeout();
+      this.scheduleBotBids();
+    }
     this.scheduleAutoPlay();    // 机器人 / 托管 / 掉线的兜底：窗口内它只会把自己再排一次
   }
 
@@ -1031,7 +1279,7 @@ class Room {
   /* ---------------- 回合流程 ---------------- */
 
   startTurn() {
-    this.clearTimers();
+    this.clearTimers({ keepAuction: true });   // 🔨 拍卖跨回合存活：别把落槌 / 人机跟价定时器清掉
     if (this.phase !== 'playing') return;
     const p = this.currentPlayer();
     if (!p || p.bankrupt) { this.endTurn(); return; }
@@ -1178,6 +1426,34 @@ class Room {
     this.armGambleTimeout();
   }
 
+  /**
+   * 🪑 开一段「入座倒计时」（**只有第 1 把开桌时调用**，2026-10-20 用户拍板）：
+   * 这 10 秒里桌主也不能开牌 —— 桌刚摆好，别人可能还在棋盘上没看到这张桌，
+   * 能提前开就等于把人排除在外。第 2 把起不再开窗：座位是连续的（上把参战的人自动在座），
+   * 旁观/离席者整个 90 秒下注窗都能 `gambleJoin`（它不看 seatUntil），
+   * 提前开牌另有「等在座者全部表态」的闸（gambleIdleSeats）—— 10 秒窗只剩让桌主干等。
+   * 只管「能不能开牌」这一件事，下注 / 跟注 / 加价照常。
+   */
+  openSeatWindow() {
+    const g = this.pending;
+    if (!g || !this.isCasinoPending(g)) return;
+    g.seatUntil = Date.now() + GAMBLE_SEAT_MS;
+    this.armSeatEnd();
+  }
+
+  /** 入座倒计时到点 → 推一次 state，让「开牌」按钮从灰变亮（纯界面刷新，不做决策） */
+  armSeatEnd() {
+    if (this.gambleSeatTimer) { clearTimeout(this.gambleSeatTimer); this.gambleSeatTimer = null; }
+    const g = this.pending;
+    if (!g || !this.isCasinoPending(g) || !g.seatUntil) return;
+    const left = Math.max(0, g.seatUntil - Date.now());
+    this.gambleSeatTimer = setTimeout(() => {
+      this.gambleSeatTimer = null;
+      if (this.pending !== g) return;      // 桌子已经换/散了
+      this.sendState();
+    }, left + 80);
+  }
+
   /** 按当前 g.deadline 重排到点兜底（延时之后也要重排一次，跟回合倒计时一个套路） */
   armGambleTimeout() {
     if (this.gambleTimer) { clearTimeout(this.gambleTimer); this.gambleTimer = null; }
@@ -1234,7 +1510,9 @@ class Room {
       if (!cur.isBot && cur.connected && !cur.auto) return;
       if (this.busy) { this.scheduleAutoPlay(); return; }   // 动画中，稍后再试
       if (!cur.isBot && !cur.auto) this.log(`⏱ ${cur.name} 掉线托管中，自动行动`, 'info');
-      this.autoAct(cur);
+      // ⚠️ 必须兜住：autoAct 是 async，在 setTimeout 里裸调 → 任何异常都会变成
+      //    进程级 unhandledRejection（Node 默认直接退出），一个房间的边角情况能把整服打挂。
+      this.autoAct(cur).catch((err) => console.error('[autoAct] 自动行动失败', err));
     }, delay);
   }
 
@@ -1308,7 +1586,11 @@ class Room {
     // 2.5) 落点加盖决策：只在落到的这块地上盖，最多连盖 buildsPerLandingOf 次
     //（地产 2 次，铁路/公用 1 次 —— 它们每级收益 ×2，连盖跳跃太大）
     if (this.pending && this.pending.type === 'build' && this.pending.playerId === p.id) {
-      for (let i = 0; i < buildsPerLandingOf(BOARD[this.pending.tile]); i++) {
+      // ⚠️ 轮数必须在进循环前算好：build() 把这一落点的次数用完后会直接把 pending 置空，
+      //    而 for 的「条件」是在下一轮开头求值的（体首那句 break 检查排在它后面），
+      //    再读 this.pending.tile 就是 TypeError —— 2026-10-19 实测能把整个进程打挂。
+      const rounds = buildsPerLandingOf(BOARD[this.pending.tile]);
+      for (let i = 0; i < rounds; i++) {
         if (!this.pending || this.pending.type !== 'build') break;    // build() 已收尾
         if (this.buildTimer) { clearTimeout(this.buildTimer); this.buildTimer = null; }
         const idx = this.pending.tile;
@@ -1447,6 +1729,15 @@ class Room {
     // 🦈 高利贷：同样在回合末走一格倒计时（它不计息，只数还剩几个回合）
     // 两档互斥，所以这里最多只会命中一个分支。
     const ending = this.currentPlayer();
+    // 🤝 交易窗不设倒计时，唯一的硬边界就是「参与者的回合」：他说结束回合 = 生意谈完了。
+    //    只针对参与者 —— 别人的回合切换不该打断两个人正在谈的事（否则机器人 1~3 秒一局，
+    //    在它回合里点开的交易窗会瞬间被掐断，这个功能基本没法用）。
+    if (ending && this.trade && (this.trade.aId === ending.id || this.trade.bId === ending.id)) {
+      this.clearTrade('回合结束了，交易取消');
+    }
+    if (ending && this.tradeAsk && this.tradeAsk.fromId === ending.id) {
+      this.clearTradeInvite('回合结束了，邀请已撤回');
+    }
     if (ending && !ending.bankrupt) {
       if (ending.shark) {
         if (this.accrueShark(ending)) { this.settleLoanDue(ending, 'shark'); return; }
@@ -1562,6 +1853,8 @@ class Room {
       this.listings = [];
       this.ticketListings = [];     // 🎫 终局：车票挂牌一并下架
       this.landmarkListings = [];   // 🏛 终局：地标凭证挂牌一并下架
+      this.clearAuction();          // 🔨 终局：没落槌的拍卖直接作废，东西退回卖家
+      this.clearTrade('对局结束，交易取消');   // 🤝 终局：还没成交的交易直接作废（双方解锁）
       this.clearTimers();
       const winner = alive[0];
       this.log(winner ? `🏆 ${winner.emoji} ${winner.name} 成为最后的地产大亨！` : '游戏结束', 'good');
@@ -1575,11 +1868,38 @@ class Room {
   /* ---------------- 掷骰 ---------------- */
 
   /**
+   * ⚖️ 座次补偿：本局**第一次掷骰**出双数的概率；null = 不干预（已掷过 / 补偿关闭）。
+   *
+   * 返回 0 和返回 null 是两件不同的事：
+   *   · null → 走正常随机（1/6）
+   *   · 0    → 强制不变双数 —— 先手位的补偿就是「这 6.6pp 的座次红利从这里扣掉」
+   * 概率按 `players` 数组下标算，而那个数组在 start() 里已经洗过牌，
+   * 所以「几号位」= 开局随机抽到的出发顺序，不是进房顺序。
+   */
+  firstRollBoost(p) {
+    if (!this.seatBoost || !p || p.firstRollDone) return null;
+    const n = this.players.length;
+    if (n < 2) return null;
+    const caps = this.seatBoostCap || SEAT_BOOST_CAP;
+    const cap = caps[Math.min(n, caps.length - 1)] || 0;
+    if (cap <= 0) return null;
+    const i = this.players.indexOf(p);
+    if (i < 0) return null;
+    return (cap / 100) * (i / (n - 1));
+  }
+
+  /**
    * 取一对骰子点数。🎛 GM 台设过点数就用它，优先级：
    *   1. 针对该玩家的指定（gm.byPlayer[p.id]）
    *   2. 全员指定（gm.dice，任何人掷都吃）
    * - lock=true  → 每次都掷这个（方便反复测同一落点）
    * - lock=false → 只生效一次，用完清空回到随机
+   *
+   * ⚖️ 没有 GM 指定时，若这是该玩家本局第一次掷骰，按座次补偿掷（见 firstRollBoost）。
+   * 实现用的是「条件分布」而不是简单加权：命中 → 6 种同点组合均匀取一个；
+   * 未命中 → 重掷到非同点。这样**点数和的条件分布与正常骰子一致**，
+   * 唯一的区别就是「出不出双数」，玩家看不出骰子被做了手脚。
+   * GM 指定不消耗首掷标记（调试时不想因为摆拍把补偿吃掉）。
    */
   rollPair(p) {
     const g = this.gm;
@@ -1595,6 +1915,17 @@ class Room {
       if (!g.lock) g.dice = null;
       return [one(a), one(b)];
     }
+    const boost = this.firstRollBoost(p);
+    if (boost !== null) {
+      p.firstRollDone = true;
+      if (boost > 0 && Math.random() < boost) {
+        const k = rnd(6);
+        return [k, k];
+      }
+      let a, b;
+      do { a = rnd(6); b = rnd(6); } while (a === b);
+      return [a, b];
+    }
     return [rnd(6), rnd(6)];
   }
 
@@ -1604,6 +1935,13 @@ class Room {
     const p = this.getPlayer(playerId);
     if (!p || p.id !== this.currentPlayer()?.id) return;
     if (this.pending || p.jail) return;
+    // 🤝 交易窗开着就不许**手动**掷骰：掷完必然弹买地 / 加盖 / 筹钱面板，两个弹窗互相覆盖，
+    //    锁定态跟着界面一起丢掉（钱已经锁了、地却没锁住的那种丢法）。让他先关交易，一格点击而已。
+    //    ⛔ 只拦真人（isManual）—— AI 代打 / 机器人必须放行，否则「替掷 → 被拦 → 超时 → 再替掷」
+    //    死循环，回合永远走不完，交易也跟着永远作废不了。
+    if (this.trade && (this.trade.aId === p.id || this.trade.bId === p.id) && this.isManual(p)) {
+      return this.io.to(this.id).emit('toast', '交易还没结束 —— 先关掉交易窗口再掷骰');
+    }
     // 一回合只能掷一次，除非掷出双数拿到「再掷一次」
     if (this.dice[0] && !this.canRollAgain) return;
     await this.doRoll(p, false);
@@ -1735,6 +2073,15 @@ class Room {
       this.closeGambleTable();
     }
     else if (this.pending && this.pending.type === 'poker') {
+      // ⏱ 本手进行中不许用「结束回合」收摊（2026-10-19 用户要求）：
+      //    否则它就是「散场」的后门 —— 桌主在 play 阶段点一下照样把整桌带走，
+      //    前端 pokerClose 拦得再严也白拦。要收摊只能等结算窗口（本手已结算）。
+      if (!this.pokerCanBreak(this.pending)) {
+        return this.io.to(this.id).emit(
+          'toast',
+          `这一手还在进行 —— 打完这手、结算的 ${Math.round(POKER_RESULT_MS / 1000)} 秒内才能散场`
+        );
+      }
       // 德州玩到一半点「结束回合」= 直接收摊（没打完的池子按当前输赢不结算，
       // 因为已经投进池子的筹码是真实扣掉的 —— 这里只关桌，不再派彩）
       this.log(`${p.name} 收摊离开了德州牌桌，结束了回合`, 'info');
@@ -1957,9 +2304,10 @@ class Room {
 
       case 'chance':
       case 'chest': {
-        // 🚌 命运的发财车按玩家贫富动态加权（越穷越容易抽到）；机会始终等权。
+        // 🚌 命运的发财车按玩家贫富动态加权（越穷越容易抽到）；
+        // 🎴 机会按轮次给票券加权（档 1 等权，之后票券上浮、小额钱卡下沉，见 CHANCE_TIER_*）。
         const isChest = tile.type === 'chest';
-        const card = isChest ? drawChest(this.parkBusWeightOf(p)) : drawChance();
+        const card = isChest ? drawChest(this.parkBusWeightOf(p)) : drawChance(this.chanceWeightOf(p));
         // 「最近铁路 / 最近公用事业」是动态目标牌：先按当前位置算出真实落点，
         // 再把地名拼进卡面，玩家才会在弹窗一眼看到被送去哪一条。
         this.fillNearestCard(p, card);
@@ -2022,6 +2370,7 @@ class Room {
       return this.io.to(this.id).emit('toast', '只能在自己回合使用游乐场车票');
     }
     if (!(p.parkTickets > 0)) return this.io.to(this.id).emit('toast', '你没有游乐场车票');
+    if (this.tradeFrozenItem(playerId, 'ticket')) return this.io.to(this.id).emit('toast', '你的车票正在交易中（已锁定），先结束交易');
     if (p.jail) return this.io.to(this.id).emit('toast', '在监狱里用不了车票');
     if (this.pending) return this.io.to(this.id).emit('toast', '先把当前待办处理完，再用游乐场车票');
     if (this.dice[0]) return this.io.to(this.id).emit('toast', '本回合已经掷过骰子了 —— 车票要在掷骰前用');
@@ -2029,6 +2378,9 @@ class Room {
     p.parkTickets--;
     this.busy = true;
     this.pending = null;
+    // ⚖️ 车票直接跳过掷骰：这次「第一次行动」没用上补偿，标记照记 —— 否则
+    //    用票的人等于把首掷加权存到下一圈，而那时地早被买光，只是白留个状态。
+    p.firstRollDone = true;
     this.dice = [1, 1];                     // 车票代替了这次掷骰 → 本回合不能再掷骰
     this.log(`🎫 ${p.name} 使用游乐场车票，直奔游乐场！`, 'action');
     this.sendState();
@@ -2060,6 +2412,9 @@ class Room {
     }
     if (!(p.landmarkCards > 0)) {
       return this.io.to(this.id).emit('toast', '你没有地标凭证');
+    }
+    if (this.tradeFrozenItem(playerId, 'landmark')) {
+      return this.io.to(this.id).emit('toast', '你的地标凭证正在交易中（已锁定），先结束交易');
     }
     const i = Math.round(Number(idx));
     const tile = BOARD[i];
@@ -2163,13 +2518,16 @@ class Room {
       // sitOut：本把没确认注额 → 留座旁观（下一把可重新下注）；away：临时回棋盘筹钱
       seats: [{ playerId: p.id, stake: null, hand: [], stood: false, bust: false, result: null, profit: 0, away: false, sitOut: false }],
       deadline: 0, ms: 0,             // 牌桌倒计时（与回合倒计时同一套机制）
+      seatUntil: 0,                   // 🪑 入座倒计时终点（这之前谁都不能开牌）
     };
     this.suspendTurnTimer();
     this.refreshGambleTimer(GAMBLE_BET_MS);
+    this.openSeatWindow();
     this.log(
       `🎡 ${p.name} 在游乐场开了张 21 点牌桌：庄家陪打（同样注额）、全场比点数，最大者通吃（同点平分）。` +
       `🂠 半暗牌：自己看自己的整手，对手只亮首张 + 牌数，结算才全翻。` +
-      `注额 ¥${GAMBLE_MIN_BET} ~ 全部现金，其他人也能入座`,
+      `注额 ¥${GAMBLE_MIN_BET} ~ 全部现金，其他人也能入座；` +
+      `🪑 开局 ${Math.round(GAMBLE_SEAT_MS / 1000)} 秒入座倒计时（这 ${Math.round(GAMBLE_SEAT_MS / 1000)} 秒谁都不能开牌）`,
       'action'
     );
     this.sendState();
@@ -2369,14 +2727,23 @@ class Room {
     if (limit < GAMBLE_MIN_BET) {
       return this.io.to(this.id).emit('toast', `现金只剩 ¥${limit}，凑够 ¥${GAMBLE_MIN_BET} 才能下注`);
     }
+    const cur = g.stake;
+    // 💸 跟不起当前水位就**直接拒绝**，绝不能把「跟注」记成已跟：
+    // 以前这里不查现金就 `seat.stake = cur`，玩家只剩 ¥100、桌上注额 ¥500，
+    // 前端预填 500 一按就成了「已跟注 ¥500」，要等开牌才被摘成观战 —— 2026-10-19 用户反馈。
+    if (cur != null && cur > limit) {
+      return this.io.to(this.id).emit(
+        'toast',
+        `${p.name} 跟不起 ¥${cur}（现金只剩 ¥${limit}）—— 点「回棋盘筹钱」，或「本把旁观」`
+      );
+    }
     let want = Math.floor(Number(amount));
     if (!Number.isFinite(want)) return this.io.to(this.id).emit('toast', '请输入注额');
+    // 超出当前现金：同样拒绝，不再悄悄削成「现金数」—— 悄悄改额会让人以为押了 500、其实只押了 100
     if (want > limit) {
-      want = limit;
-      this.io.to(this.id).emit('toast', `${p.name} 最多只能押 ¥${limit}（当前现金）`);
+      return this.io.to(this.id).emit('toast', `${p.name} 押不了 ¥${want} —— 现金只剩 ¥${limit}`);
     }
     const bet = Math.max(GAMBLE_MIN_BET, Math.min(want, limit));
-    const cur = g.stake;
     if (cur == null) {
       // 定注权只归「踩中游乐场的那个人」（桌主）：别人先押也不作数 —— 他没有定注权，
       // 只能等桌主把注额定下来之后「跟注」或「加价」。桌主自己凑不出下限就全桌等
@@ -2441,6 +2808,15 @@ class Room {
     const g = this.pending;
     if (!g || g.type !== 'gamble' || g.phase !== 'bet') return;
     if (playerId !== g.ownerId) return this.io.to(this.id).emit('toast', '只有开桌的人能提前开牌');
+    // 🪑 入座倒计时还没走完 → 谁都不能开牌。桌主要是能「马上开」，就等于把还没看到牌桌、
+    //    还没来得及入座的人排除在外（这正是拿入座窗口换胜率的口子）。
+    const seatLeft = Math.max(0, (g.seatUntil || 0) - Date.now());
+    if (seatLeft > 0) {
+      return this.io.to(this.id).emit(
+        'toast',
+        `⏳ 入座倒计时还剩 ${Math.ceil(seatLeft / 1000)} 秒 —— 走完才能开牌（不可提前、不可延时）`
+      );
+    }
     const idle = this.gambleIdleSeats();
     if (idle.length) {
       const names = idle.map((s) => (this.getPlayer(s.playerId) || {}).name).filter(Boolean).join('、');
@@ -2747,6 +3123,10 @@ class Room {
     g.stake = null;
     g.phase = 'bet';
     this.refreshGambleTimer(GAMBLE_BET_MS);
+    // 🪑 第 2 把起**不开入座窗**（2026-10-20 用户拍板）：座位连续、入座本来就贯穿整个 90s 下注窗，
+    //    提前开牌被「在座者全部表态」挡死 —— 这 10 秒只剩让桌主干等。清掉上一把残留，
+    //    免得前端 ticker / armSeatEnd 读到旧值（=0 时「开牌」按钮直接亮起）。
+    g.seatUntil = 0;
     const host = this.getPlayer(g.ownerId);
     const hostName = host ? host.name : '桌主';
     this.log(
@@ -2904,11 +3284,62 @@ class Room {
   }
 
   /** 座位可用筹码：真人 = 当前现金（实时），AI = 自己的 stack */
+  /**
+   * 🧊 桌上筹码：**真人和庄家走同一口径** —— 就是 seat.stack（入座时冻结的买入）。
+   *
+   * ⚠️ 旧口径真人返回 `p.money`（筹码 = 全部现金），于是「全下」= 押上全部身家，
+   *    这就是「上头一手归零」的根因。冻结买入后，全下只推得掉桌上那笔，
+   *    身上的钱照常收租 / 盖房 / 抵押（2026-10-19 改，见 .workbuddy/memory/2026-10-19.md）。
+   */
   pokerStack(seat) {
     if (!seat) return 0;
-    if (seat.isBot) return Math.max(0, seat.stack || 0);
+    return Math.max(0, seat.stack || 0);
+  }
+
+  /** 系统买入上限：按游戏轮次分档（1~5 轮 ¥500 / 6~10 轮 ¥1,000 / 11 轮起无限制） */
+  pokerSysCap() {
+    const r = Math.max(1, this.round || 1);
+    for (const t of POKER_CAP_TIERS) if (r <= t.until) return t.cap;
+    return Infinity;
+  }
+
+  /**
+   * 桌主定的买入上限必须落在系统上限内：不填 / 超了 → 回落到系统上限。
+   * 第 11 轮起系统上限是 Infinity，所以桌主不填就是「无限制」桌（用户 2026-10-19 选定：默认无限制）。
+   */
+  pokerClampCap(cap, sysCap) {
+    const upper = Number.isFinite(sysCap) ? sysCap : Infinity;
+    if (cap == null) return sysCap;
+    const want = Math.floor(Number(cap));
+    if (!Number.isFinite(want)) return sysCap;         // 传 Infinity / 非数字 = 沿用系统上限
+    return Math.max(POKER_BB, Math.min(want, upper));  // 至少 1BB，别开出一张打不了的桌
+  }
+
+  /**
+   * 🧊 冻结买入：把买入额从现金划到「桌上」，返回买入额。
+   * 剩下的钱留在身上，照常在棋盘上收租 / 盖房 / 抵押 —— 输光也只输桌上那笔。
+   */
+  pokerBuyInFor(p, cap) {
+    const money = Math.max(0, p.money || 0);
+    const limit = Number.isFinite(cap) ? Math.max(0, Math.floor(cap)) : money;
+    const buyIn = Math.min(money, limit);
+    if (buyIn > 0) {
+      p.money -= buyIn;
+      this.fx({ type: 'money', playerId: p.id, amount: -buyIn });
+    }
+    return buyIn;
+  }
+
+  /** 🧊 散场 / 离席：把桌上剩余的筹码原路退回现金 */
+  pokerRefundStack(seat) {
+    if (!seat || seat.isBot) return 0;
     const p = this.getPlayer(seat.playerId);
-    return p ? Math.max(0, p.money) : 0;
+    const back = Math.max(0, seat.stack || 0);
+    seat.stack = 0;
+    if (!p || !back) return 0;
+    p.money += back;
+    this.fx({ type: 'money', playerId: p.id, amount: back });
+    return back;
   }
 
   /**
@@ -2920,12 +3351,14 @@ class Room {
    */
   pokerBankroll(g) {
     if (!g) return POKER_BOT_STACK;
-    let maxHuman = 0;
+    let maxStack = 0;
     for (const s of [...(g.seats || []), ...(g.observers || [])]) {
       if (s.isBot) continue;
-      maxHuman = Math.max(maxHuman, this.pokerStack(s));
+      maxStack = Math.max(maxStack, this.pokerStack(s));
     }
-    return Math.max(POKER_BOT_STACK, maxHuman);
+    // 🧊 买入封顶之后，桌上没人推得出超过自己买入的钱 —— 庄家只需盖住「最大买入 ×2」。
+    //    旧口径「盖住最富真人的全部现金」在封顶后严重过剩（筹码堆虚高到几万，数字很难看）。
+    return Math.max(20 * POKER_BB, maxStack * 2);
   }
 
   /**
@@ -2947,36 +3380,26 @@ class Room {
   pokerPayIn(seat, amount) {
     const want = Math.max(0, Math.floor(amount || 0));
     if (!want) return 0;
-    let pay;
-    if (seat.isBot) {
-      pay = Math.min(want, Math.max(0, seat.stack || 0));
-      seat.stack = Math.max(0, (seat.stack || 0) - pay);
-    } else {
-      const p = this.getPlayer(seat.playerId);
-      if (!p) return 0;
-      pay = Math.min(want, Math.max(0, p.money));
-      p.money -= pay;
-      if (pay > 0) this.fx({ type: 'money', playerId: p.id, amount: -pay });
-    }
+    // 🧊 冻结买入：钱在入座时已经划到桌上，这里只动桌上筹码（真人、庄家同一条路径）。
+    //    ⚠️ 不再发 money 特效 —— 现金此刻并没有变化，要等散场退回时才动。
+    const pay = Math.min(want, Math.max(0, seat.stack || 0));
+    seat.stack = Math.max(0, (seat.stack || 0) - pay);
     seat.bet = (seat.bet || 0) + pay;
     seat.total = (seat.total || 0) + pay;
     return pay;
   }
 
-  /** 派彩：赢到的钱回到座位（AI 回自己的 stack，不进棋盘经济） */
+  /** 派彩：赢到的筹码回到座位（真人和庄家都只动 seat.stack，散场时才兑换回现金） */
   pokerPayout(seat, amount) {
     const amt = Math.max(0, Math.floor(amount || 0));
     if (!amt || !seat) return;
-    if (seat.isBot) { seat.stack = (seat.stack || 0) + amt; return; }
-    const p = this.getPlayer(seat.playerId);
-    if (!p) return;
-    p.money += amt;
-    this.fx({ type: 'money', playerId: p.id, amount: amt });
+    seat.stack = (seat.stack || 0) + amt;
   }
 
   clearPokerTimers() {
     this.clearGambleTimer();
     if (this.pokerBotTimer) { clearTimeout(this.pokerBotTimer); this.pokerBotTimer = null; }
+    if (this.pokerBuyinTimer) { clearTimeout(this.pokerBuyinTimer); this.pokerBuyinTimer = null; }
   }
 
   /** 行动阶段倒计时：到点自动「能过牌就过牌，否则弃牌」 */
@@ -2999,28 +3422,39 @@ class Room {
     const stack = this.pokerStack(seat);
     const toCall = Math.max(0, g.currentBet - seat.bet);
     const live = g.seats.filter((s) => !s.folded && s !== seat).length;
+    // 📍 位置：单挑时按钮兼小盲；翻后按钮最后行动 = 有位置。
+    //    poker.js 的翻前范围表按它定宽窄（单挑按钮位要开 85%，盲注位要收）。
+    const pos = g.actor === g.button ? 'btn'
+      : g.actor === g.sbIdx ? 'sb'
+      : g.actor === g.bbIdx ? 'bb' : 'mid';
     const d = PK.aiDecide({
       hole: seat.hole,
       board: g.board,
       toCall,
       pot: g.pot + g.seats.reduce((n, s) => n + (s.bet || 0), 0),
       stack,
+      // seatBet / currentBet 决定「本轮最多能投到」和「有没有人加注过」，
+      // 缺了这两个，翻前会把「面对 3BB 加注」误判成「没人加注」而乱开牌。
+      seatBet: seat.bet || 0,
+      currentBet: g.currentBet || 0,
       minRaise: g.minRaise,
+      bb: g.bb || POKER_BB,          // ⚠️ 必须显式传：poker.js 靠它把下注取整到 BB 倍数
       opponents: Math.max(1, live),
-      // ⚠️ 房间难度是 casual / standard，poker.js 只认 easy / normal / hard ——
+      nPlayers: Math.max(2, g.seats.length),
+      pos,
+      // ⚠️ 房间难度是 casual / standard，poker.js 认 easy / normal / hard ——
       // 必须显式映射，否则两档都掉进默认分支，难度设置等于没生效（2026-10-18 修正）
       difficulty: this.difficulty === 'casual' ? 'easy' : 'normal',
     });
     // ⚠️ 加注参数必须自己算到「必然合法」，否则 pokerAction 会静默 return，
-    //    牌桌就卡在 AI 的回合不动，一直到 25 秒倒计时到点被兜底弃牌
-    //    （2026-10-18 用户线上实测：玩家加注后 AI 一直"思考"到超时）。
-    //    之前写的是 `seat.bet + d.amount` —— d.amount 是「这次加多少」的尺度，
-    //    当它恰好等于最小加注时会算出「加注到 = 当前注额」，被判非法。
+    //    牌桌就卡在 AI 的回合不动，一直到 25 秒倒计时到点被兜底弃牌。
+    //    d.amount 的语义已统一为「本轮要投到的**总额**」（与 pokerAction 的 raise 同义），
+    //    这里只做「不低于最小加注、不超过筹码上限」的钳制。
     let ok = false;
     if (d.action === 'raise') {
-      const cap = seat.bet + stack;                                   // 本轮最多能投到
-      const want = g.currentBet + Math.max(d.amount, g.minRaise);     // 在对手注额之上再加一手
-      const target = Math.min(want, cap);
+      const cap = seat.bet + stack;                                  // 本轮最多能投到
+      const floor = g.currentBet + g.minRaise;                       // 合法的最低加注目标
+      const target = Math.min(Math.max(Math.floor(d.amount || 0), floor), cap);
       ok = target > g.currentBet
         ? this.pokerAction(seat.playerId, 'raise', target)
         // 筹码连一个最小加注都凑不出来 → 退化成跟注（跟不起就是全下）
@@ -3053,7 +3487,15 @@ class Room {
     }
     const tid = ++this.gambleSeq;
     this.bumpCasinoVisit(p, tid);
-    this.pending = { type: 'pick', tid, ownerId: p.id, deadline: 0, ms: 0 };
+    // 德扑买入上限按轮次分档（1~5 轮 ¥500 / 6~10 轮 ¥1,000 / 11 轮起无限制），
+    // 开桌前就下发给前端，好让输入框按它限制。
+    // ⚠️ Infinity 经 JSON 会变成 null —— 前端按「null = 无上限」处理，别在服务端判 0。
+    const sysCap = this.pokerSysCap();
+    this.pending = {
+      type: 'pick', tid, ownerId: p.id, deadline: 0, ms: 0,
+      sb: POKER_SB, bb: POKER_BB,
+      pokerSysCap: Number.isFinite(sysCap) ? sysCap : null,
+    };
     this.suspendTurnTimer();
     this.refreshGambleTimer(GAMBLE_BET_MS);
     this.log(`🎡 ${p.name} 踩中游乐场 —— 挑一个项目：21 点 / 德州扑克`, 'action');
@@ -3061,17 +3503,36 @@ class Room {
   }
 
   /** 选定项目：只有踩中的人能选（别人进来只能入座他开的桌） */
-  pickCasino(playerId, game) {
+  pickCasino(playerId, game, cap) {
     this.releaseAutoIfCurrent(playerId);
     const g = this.pending;
     if (!g || g.type !== 'pick') return;
     if (playerId !== g.ownerId) return this.io.to(this.id).emit('toast', '只有踩中游乐场的人能选项目');
     const p = this.getPlayer(playerId);
     if (!p) return;
+    // 🔒 监狱里不能开德扑桌（2026-10-19 用户要求：不带你玩）——
+    //    正常流程踩不到第 20 格，这里防 GM 传送 / 状态残留：让他开了桌，
+    //    开手时他自己会被挂成观战席，桌上连一个能打的真人都没有，白白耗掉倒计时。
+    if (game === 'poker' && p.jail) {
+      return this.io.to(this.id).emit(
+        'toast',
+        '🔒 你在监狱里 —— 不能开德州扑克桌（出狱后再来；倒计时到点会开成 21 点）'
+      );
+    }
+    // 💰 桌主的买入下限 = 5BB：现金不够就不许开德扑桌 ——
+    //    因为「其他人的买入上限 = 桌主实付额」，桌主只买 ¥30 的话全桌上限就是 ¥30，
+    //    别人连 5BB 门槛都够不上，桌子直接废掉。没筹到钱就让倒计时自己开成 21 点。
+    if (game === 'poker' && (p.money || 0) < POKER_MIN_BUYIN) {
+      return this.io.to(this.id).emit(
+        'toast',
+        `💰 现金 ¥${Math.max(0, Math.floor(p.money || 0))} 不足 ¥${POKER_MIN_BUYIN}（5BB）—— 开不了德扑桌；` +
+        `点「💰 回棋盘筹钱」抵押 / 拆房 / 挂牌都行，不筹的话倒计时到点会自动开 21 点`
+      );
+    }
     const tid = g.tid;
     this.pending = null;
     this.clearGambleTimer();
-    if (game === 'poker') this.openPoker(p, tid);
+    if (game === 'poker') this.openPoker(p, tid, cap);   // cap = 桌主定的买入上限（可空）
     else this.openGamble(p, tid);
   }
 
@@ -3080,15 +3541,19 @@ class Room {
    * 座位：踩中的人先坐；**全场只有他一个可玩真人**时补 1 个 AI（单挑，AI 坐大盲位）。
    * 其他真人随时能入座，入座时若有 AI 位就被顶掉（有真人就纯真人桌）。
    */
-  openPoker(p, presetTid) {
+  openPoker(p, presetTid, cap) {
     const tid = presetTid != null ? presetTid : ++this.gambleSeq;
     if (presetTid == null) this.bumpCasinoVisit(p, tid);
-    // 座位：桌主排第一，然后**把房间里其他能操作的真人一起拉上桌**（最多 4 座）。
-    // 德州至少要两家才能发牌，不像 21 点有银行当庄家，所以不能只坐桌主一个人干等。
-    // 被拉上桌的人随时可以「离席」（没投筹码时不受限制）。
-    const humans = this.players.filter((x) => this.isManual(x));
-    // 真人**一个都不落**（房间上限 MAX_PLAYERS 人全上桌），庄家再额外占一座
-    const roster = [p, ...humans.filter((x) => x.id !== p.id)];
+    // 🧊 本桌买入上限：桌主在系统上限（按轮次分档：1~5 轮 ¥500 / 6~10 轮 ¥1,000 / 11 轮起无限制）内自由定
+    // 🪙 但自己也得买得起 5BB —— 别人的买入上限 = 你的实付额，你只买 ¥30 全桌就都只能 ¥30。
+    const sysCap = this.pokerSysCap();
+    const buyInCap = Math.max(POKER_MIN_BUYIN, this.pokerClampCap(cap, sysCap));
+    const capTxt = Number.isFinite(buyInCap) ? `买入上限 ¥${buyInCap}` : '买入无上限';
+    // 座位：开桌只坐**桌主自己**，其他人（房间里已有的真人 / 后来进房的）都要自己点「入座」
+    // 并当场定买入额 —— 旧行为是把房间所有真人一起拉上桌、并按 min(现金, 上限) 直接划账，
+    // 等于系统替别人做决定还扣了钱（2026-10-19 用户拍板改成显式入座）。
+    // 庄家「陈刀仔」常驻，所以桌上只有桌主一个人也能发牌（不会开出一张空桌干等）。
+    const roster = [p];
     // sitOut：**本手观战**（不投盲注、不发牌、不行动），座位保留、下一手可随时参战。
     // seatNo：固定座位序号 —— 观战座位每手会被摘到 g.observers 里，结算后再按它排回原顺序，
     //         否则按钮/盲注的轮转顺序会因为「谁在观战」而漂移。
@@ -3096,6 +3561,8 @@ class Room {
       playerId: pl.id, isBot: false, hole: [],
       folded: false, allIn: false, bet: 0, total: 0, acted: false, lastAction: null,
       sitOut: false, seatNo: i,
+      // 🧊 冻结买入：钱划到桌上（不超过本桌上限），身上剩下的照常收租 / 盖房 / 抵押
+      stack: this.pokerBuyInFor(pl, buyInCap),
     });
     const seats = roster.map((pl, i) => mkSeat(pl, i));
     // 🤖 庄家座**常驻**（哪怕满桌真人）：德扑的钱本来只在玩家之间转手，
@@ -3125,52 +3592,127 @@ class Room {
       ownerWins: 0,
       sb: POKER_SB,
       bb: POKER_BB,
-      phase: 'ready',         // ready = 桌摆好了、还没投盲注（等桌主点开始 / 30 秒兜底）
+      buyInCap,                   // 🧊 桌主定的买入上限（全桌都不得超过它）
+      hostBuyIn: seats[0].stack,  // 🧊 桌主**实付**买入额 = 其他玩家的买入上限（对等筹码）
+      buyInPending: {},           // 🪙 正在定买入的人：{ playerId: 截止时间戳 } —— 有人在这里，桌主就不能开手
+      sysCap,                     // 本轮系统上限（前端提示「本轮最多 ¥X」用）
+      phase: 'ready',         // ready = 桌摆好了、还没投盲注（等桌主点「开始」/ 兜底自动开手）
+      seatUntil: 0,           // 🪑 入座窗口终点：之前桌主「开始」按钮是灰的（别人的入座不锁）
       results: null,
       observers: [],          // 本手观战的座位（sitOut=true，不参与这一手）
       deadline: 0,
       ms: 0,
     };
     this.suspendTurnTimer();
+    const hostPaid = seats[0].stack;
     this.log(
       `🃏 ${p.name} 在游乐场开了张德州扑克桌：小盲 ¥${POKER_SB} / 大盲 ¥${POKER_BB}，` +
-      `每桌 ${POKER_HANDS} 手，赢 ${POKER_NEED_WINS} 手领奖池（底池 ¥${this.pot}）`,
+      `${capTxt}（实付 ¥${hostPaid}），每桌 ${POKER_HANDS} 手，赢 ${POKER_NEED_WINS} 手领奖池（底池 ¥${this.pot}）`,
       'action'
     );
-    const humanCount = seats.filter((s) => !s.isBot).length;
     this.log(
-      humanCount > 1
-        ? `🤖 庄家「陈刀仔」入座（${humanCount} 位真人 + 1 位庄家）—— 它赢走的筹码进游乐场奖池`
-        : '🤖 场上只有你一个能玩的真人 —— 庄家「陈刀仔」上桌陪你单挑，它赢走的筹码进游乐场奖池',
+      `🤖 庄家「陈刀仔」入座 —— 它赢走的筹码进游乐场奖池；` +
+      `其他玩家点「♠ 入座」自己定买入额（上限 = 桌主买入 ¥${hostPaid}）`,
       'info'
     );
-    // 🎬 不立刻发牌：先摆 30 秒「准备窗口」—— 一来玩家能看清盲注和座位再决定，二来房间里
+    // 🪑 不立刻发牌：先摆 10 秒「入座窗口」—— 一来玩家能看清盲注和座位再决定，二来房间里
     //    其他真人有机会坐下来（旧行为是一点德扑就开手，别人永远赶不上第一手）。
-    this.refreshGambleTimer(POKER_READY_MS);
+    //    ✅ 2026-10-20 二次改版：这 10 秒只锁桌主的「开始第 1 手」按钮；走完后（或桌主点开始、
+    //       或 POKER_START_WAIT_MS 挂机兜底）才发牌。**别人在这之前随时能入座**。
+    this.pending.seatUntil = Date.now() + POKER_SEAT_MS;
+    this.pokerSyncDeadline(this.pending);
     this.log(
-      `🎬 牌桌摆好了 —— 点「开始第 1 手」就发牌，${Math.round(POKER_READY_MS / 1000)} 秒后自动开始；` +
-      `其他人趁现在入座还能赶上第一手`,
+      `🎬 牌桌摆好了 —— 这 ${Math.round(POKER_SEAT_MS / 1000)} 秒里桌主不能提前开，别人随时能入座；` +
+      `走完后由桌主点「开始第 1 手」（${Math.round(POKER_START_WAIT_MS / 1000)} 秒不点就自动开）`,
       'info'
     );
     this.sendState();
   }
 
   /**
-   * 桌主点「开始第 1 手」：准备窗口提前结束，立刻投盲注发牌。
-   * 时间到也会走同一条路（见 timeoutPoker）—— 所以桌主掉线/走神不会把牌桌卡死。
+   * 🎬 桌主点「开始第 1 手」（2026-10-20 用户口径改版）：
+   *   · 入座倒计时（10 秒）**没走完** → 不许开始 —— 否则桌主「马上开」就把还没坐下的人排除在外；
+   *   · 走完之后 → 按钮解锁，**由桌主决定什么时候开**。这段时间别人照样能入座（入座不锁）；
+   *   · 有人正在定买入 → 先等 TA（可延时筹钱），不要把人家晾在半路；
+   *   · 桌主一直不点 → pokerOpenAt 的兜底时刻自动开（回合计时是挂起的，没兜底整局会卡死）。
    */
   pokerBegin(playerId) {
     this.releaseAutoIfCurrent(playerId);
     const g = this.pending;
     if (!g || g.type !== 'poker' || g.phase !== 'ready') return;
+    const p = this.getPlayer(playerId);
     if (playerId !== g.ownerId) {
-      return this.io.to(this.id).emit('toast', '等桌主开局 —— 你也可以先坐下，时间到会自动开始');
+      return this.io.to((p && p.socketId) || this.id).emit(
+        'toast',
+        '等桌主开始第一手 —— 你可以趁现在入座（入座倒计时只拦桌主开手）'
+      );
     }
-    this.pokerStartHand(g);
+    if (this.pokerSeatLocked(g)) {
+      const seatLeft = Math.max(0, (g.seatUntil || 0) - Date.now());
+      return this.io.to((p && p.socketId) || this.id).emit(
+        'toast',
+        `⏳ 入座倒计时还剩 ${Math.ceil(seatLeft / 1000)} 秒 —— 走完才能开始（先让别人坐下）`
+      );
+    }
+    const waiting = this.pokerBuyInWaiters(g);
+    if (waiting.length) {
+      const names = waiting.map((id) => {
+        const pl = this.getPlayer(id);
+        return pl ? pl.name : '玩家';
+      }).join('、');
+      this.pokerSyncDeadline(g);
+      return this.io.to((p && p.socketId) || this.id).emit(
+        'toast',
+        `⏳ ${names} 正在定买入 —— 等 TA 确认（可延时筹钱）再开`
+      );
+    }
+    // 🎬 不直接发牌：开 10 秒确认窗 —— 桌主的状态随这一下定死，其他人 10s 内自由切换参战 / 观战，
+    //    到点按各人状态发牌。和第 2 手起完全同一套流程。
+    return this.pokerOpenConfirm(g);
+  }
+
+  /** 🪙 正在定买入、而且还没超时的人（buyInPending 里的过期项顺手清掉） */
+  pokerBuyInWaiters(g) {
+    if (!g || !g.buyInPending) return [];
+    const now = Date.now();
+    return Object.keys(g.buyInPending).filter((pid) => (g.buyInPending[pid] || 0) > now);
+  }
+
+  /**
+   * 🎬 兜底自动开手时刻（**只在桌主自己不动手时生效**）。
+   * 2026-10-20 用户口径：
+   *   · 入座倒计时 10 秒 = 只锁「桌主的开始按钮」，走完就解锁；**别人的入座不受它限制**；
+   *   · 解锁后桌主想等人就等 —— 所以再用 POKER_START_WAIT_MS 兜个底，防止挂机把整局卡死
+   *     （ready 期间回合计时是挂起的）；
+   *   · 有人在定买入 → 自动开手也要等 TA 的买入窗（可延时筹钱）。
+   */
+  pokerOpenAt(g) {
+    const seat = (g && g.seatUntil) || 0;
+    const autoAt = seat ? seat + POKER_START_WAIT_MS : 0;
+    const buys = Object.values((g && g.buyInPending) || {});
+    return Math.max(autoAt, ...buys, 0);
+  }
+
+  /** 🪑 入座倒计时还没走完 → 桌主不能开始（别人的入座不受影响） */
+  pokerSeatLocked(g) {
+    return !!(g && g.seatUntil) && Date.now() < g.seatUntil;
+  }
+
+  /** 🎬 把「开手时刻」同步到牌桌倒计时（买入窗被顺延 / 有人放弃 → 顶栏时间跟着变） */
+  pokerSyncDeadline(g) {
+    if (!g || g.type !== 'poker') return;
+    this.refreshGambleTimer(Math.max(0, this.pokerOpenAt(g) - Date.now()));
+  }
+
+  /** 🪙 清掉所有「正在定买入」标记（开局 / 散场 / 超时兜底时用）—— 一分钱都不会扣 */
+  clearBuyInPending(g) {
+    if (!g) return;
+    g.buyInPending = {};
+    if (this.pokerBuyinTimer) { clearTimeout(this.pokerBuyinTimer); this.pokerBuyinTimer = null; }
   }
 
   /** 入座（只有两手之间能坐进来，发牌中途不插人） */
-  pokerJoin(playerId) {
+  pokerJoin(playerId, amount) {
     this.releaseAutoIfCurrent(playerId);
     const g = this.pending;
     if (!g || g.type !== 'poker') return;
@@ -3180,12 +3722,17 @@ class Room {
       return this.io.to(p.socketId || this.id).emit('toast', `⛔ 你现在不能入座：${this.whyNotPlayable(p) || '当前状态不允许'}`);
     }
     if (this.pokerSeatOf(playerId)) return;
-    // 「等筹钱」/ 准备开局阶段桌上没在发牌，随时可以坐进来
-    if (g.phase !== 'result' && g.phase !== 'broke' && g.phase !== 'ready') {
+    // 准备开局 / 两手之间 / 确认窗（还没发牌）都能坐进来；只有本手正在打才拒绝
+    if (g.phase !== 'result' && g.phase !== 'ready' && g.phase !== 'confirm') {
       return this.io.to(this.id).emit('toast', '这一手正在进行，等这手打完再入座');
     }
-    // 一元钱都没有的人先别给座位：坐下也开不了手，只会占着位子等倒计时。
-    // （现金在 ¥1 ~ ¥49 之间的人可以坐下等筹钱 —— 系统会把他挂成观战席，钱一到自动参战）
+    // 🪑 入座窗口（10 秒）**不锁别人的入座**（2026-10-20 用户口径）：
+    //    它只拦「桌主的开始按钮」—— 桌主按下「开始第 1 手」之前，谁都能坐下来。
+    //    ⛔ 旧实现在这里拒绝「到点后挤进来」，等于把桌主锁死后又把别人一起关在门外。
+    //    真正的截止是 `handNo >= 1`（第 1 手已经开始 → late，见下面的 buying 判定）。
+
+    // 一元钱都没有的人先别给座位：坐下也买不了，只会占着位子。
+    // （现金不足 5BB 门槛的人照样给座位观战 —— 不划账，钱留在身上继续在棋盘上赚）
     if ((p.money || 0) < 1) {
       return this.io.to(this.id).emit('toast', '💰 手上没有现金 —— 先回棋盘筹钱（抵押 / 拆房 / 贷款），再回来入座');
     }
@@ -3196,41 +3743,244 @@ class Room {
     if (total >= POKER_MAX_SEATS) {
       return this.io.to(this.id).emit('toast', `这桌坐满了（${MAX_PLAYERS} 位真人 + 1 位庄家）`);
     }
-    // 现金不够小盲的人：照样给座位，但先挂成「等筹钱」观战席（不投盲、不发牌），
-    // 筹到钱下一手自动坐回牌局 —— 否则点了入座又被打回，看着像没反应。
-    const poor = (p.money || 0) < POKER_SB;
-    g.seats.push({
+    // 筹码不够 5BB 的人：照样给座位，但先挂成「买不起」观战席（不投盲、不发牌），
+    // 桌上一分钱都不划 —— 他只是来旁边看的，钱留在身上继续在棋盘上赚。
+    // ⚠️ 门槛是 POKER_MIN_BUYIN（5BB = ¥100）**不是** POKER_SB —— 盲注降到 10 之后，
+    //    拿小盲当门槛会让现金 ¥20 的人也挤上来打 1BB 短码，那种深度根本不是德扑。
+    // ⛔ 本桌输光过的人不能再买入（堵「离席再入座 = 补码」的漏洞）
+    if ((g.bustedIds || []).includes(playerId)) {
+      if (g.buyInPending) delete g.buyInPending[playerId];
+      g.seats.push({
+        playerId, isBot: false, hole: [],
+        folded: false, allIn: false, bet: 0, total: 0, acted: false, lastAction: null,
+        sitOut: true, autoSitOut: true, seatNo: total, stack: 0,
+        ...(g.phase === 'confirm' ? { confirmIn: false, confirmed: true, confirmLock: true } : {}),
+      });
+      this.log(`🃏 ${p.name} 本桌已经输光过 —— 这桌不能再买入，只能观战（下桌再来）`, 'warn');
+      return this.sendState();
+    }
+    // 🔒 监狱里不能带玩（2026-10-19 用户要求）：可以坐进来**观战**，但一分钱不划、不参战。
+    //    21 点那边有 gambleWatchOnly 拦下注；德扑没有「只能看不能投」的下注限制，
+    //    所以只能在入座这一层就把 buying 关掉，否则他会正常投盲注、拿底牌、参与摊牌。
+    const jailed = !!p.jail;
+    const poor = (p.money || 0) < POKER_MIN_BUYIN;
+    // ⏳ 迟到的入场截止（对标锦标赛 late registration）：一桌只有 3 手，**第 1 手打完就不再接受新买入** ——
+    //    否则第 3 手才坐下的人花全额买入只打 1 手，性价比极差。迟到的照样给座位看牌，但不划账、不参战。
+    // 🔁 例外（2026-10-20 四改，用户口径）：**离席的人可以回来接着打** —— 带着离席时退回的筹码
+    //    重新买入（默认额度 = 当时带走的那份，上限仍是桌主买入）。
+    const canRejoin = !!(g.rejoin && g.rejoin[playerId] > 0);
+    const late = (g.handNo || 0) >= 1 && !canRejoin;
+    // 🧊 不买的人一分钱都不划 —— 买了又不能打，等于把钱冻在桌上看别人玩。
+    const buying = !poor && !late && !jailed;
+    // 🪙 买入上限 = **桌主实付额**（不是桌主填的 cap）：全桌筹码对等，深码玩家压不死人。
+    //    不传额度的老客户端 / 直接点入座 → 按上限买（= 原来那套自动买入的行为）。
+    const hostBuyIn = g.hostBuyIn == null
+      ? (g.buyInCap == null ? Infinity : g.buyInCap)
+      : g.hostBuyIn;
+    const maxBuy = Math.min(Math.max(0, p.money || 0), hostBuyIn);
+    // ♠ 离席回来的人：默认沿用离席时带走的筹码；填多了照样自动压到桌主买入（maxBuy）
+    const defaultBuy = canRejoin ? Math.min(g.rejoin[playerId], maxBuy) : maxBuy;
+    let want = amount == null ? defaultBuy : Math.floor(Number(amount) || 0);
+    want = Math.max(0, Math.min(want, maxBuy));
+    if (buying && want < Math.min(POKER_MIN_BUYIN, maxBuy)) {
+      return this.io.to(this.id).emit('toast', `买入至少 ¥${Math.min(POKER_MIN_BUYIN, maxBuy)}（5BB）`);
+    }
+    const buyIn = buying ? this.pokerBuyInFor(p, want) : 0;
+    if (g.buyInPending) delete g.buyInPending[playerId];
+    if (g.rejoin) delete g.rejoin[playerId];       // 回来一次用完即销
+    const seat = {
       playerId, isBot: false, hole: [],
       folded: false, allIn: false, bet: 0, total: 0, acted: false, lastAction: null,
-      sitOut: poor, autoSitOut: poor, seatNo: total,
-    });
+      sitOut: !buying, autoSitOut: !buying, seatNo: total,
+      stack: buyIn,                 // 🧊 冻结买入
+    };
+    g.seats.push(seat);
+    // 🎬 确认窗期间坐进来的人：本人已表态（坐下就算是选好了），买得起就是参战、否则锁定观战
+    if (g.phase === 'confirm') {
+      seat.confirmIn = buying;
+      seat.confirmed = true;
+      seat.confirmLock = !buying;
+    }
+    // 他一个人定完买入 → 标记清掉（桌主那边只是提示文案变化，发牌仍按倒计时走）
+    if (g.buyInPending && !Object.keys(g.buyInPending).length && this.pokerBuyinTimer) {
+      clearTimeout(this.pokerBuyinTimer);
+      this.pokerBuyinTimer = null;
+    }
+    // 🎬 最后一个等待的人确认完了 → 开手时刻回落到入座窗口那条线（到点就立刻发牌）
+    if (g.phase === 'ready') this.pokerSyncDeadline(g);
     this.log(
-      poor
-        ? `🃏 ${p.name} 坐上了德州牌桌 —— 现金不足 ¥${POKER_SB}（小盲），先观战等筹钱，钱一到自动参战`
-        : `🃏 ${p.name} 坐上了德州牌桌（下一手开始参与）`,
+      jailed
+        ? `🔒 ${p.name} 坐上了德州牌桌 —— 在监狱里只能观战（不买入、不投盲注），出狱后才能参战`
+        : poor
+          ? `🃏 ${p.name} 坐上了德州牌桌 —— 现金不足 ¥${POKER_MIN_BUYIN}（5BB），先在旁边看，凑够了才能买入`
+          : late
+            ? `🃏 ${p.name} 来晚了 —— 第 ${g.handNo} 手已经打完，本桌不再接受新买入，只能观战（下桌再来）`
+            : `🃏 ${p.name} 坐上了德州牌桌（自己定的买入 ¥${buyIn}，上限 ¥${maxBuy}，用完不补码）`,
       'info'
     );
-    // 卡在「等筹钱」时坐回来 → 立刻试着续上（钱还不够会再停回这个阶段，不会散场）
-    if (g.phase === 'broke') return this.pokerStartHand(g);
+    if (jailed) {
+      this.io.to(this.id).emit('toast', '🔒 你在监狱里 —— 只能观战，不能买入参战（出狱后再点「♠ 参战」）');
+    } else if (late) {
+      this.io.to(this.id).emit('toast', `这桌第 ${g.handNo} 手已经打完了 —— 买入已截止，只能观战`);
+    }
     this.sendState();
   }
 
-  /** 离席：牌局进行中、且已经往池里投过钱 → 这一手必须打完 */
+  /**
+   * 🪙 点「入座」→ 先挂一个「正在定买入」标记再弹窗：
+   * 桌主面板据此显示「谁在定买入」，但**开局倒计时不为它让路**（窗口不可延时）。
+   * ⛔ 这期间**一分钱都不扣** —— 只有确认买入（pokerJoin 带额度）才划账。
+   */
+  pokerBuyInOpen(playerId) {
+    this.releaseAutoIfCurrent(playerId);
+    const g = this.pending;
+    if (!g || g.type !== 'poker') return;
+    const p = this.getPlayer(playerId);
+    if (!p) return;
+    if (!this.isManual(p)) {
+      return this.io.to(p.socketId || this.id).emit('toast', `⛔ 你现在不能入座：${this.whyNotPlayable(p) || '当前状态不允许'}`);
+    }
+    if (this.pokerSeatOf(playerId)) return;
+    if (g.phase !== 'result' && g.phase !== 'ready' && g.phase !== 'confirm') {
+      return this.io.to(this.id).emit('toast', '这一手正在进行，等这手打完再入座');
+    }
+    // 🔒 监狱里不给定买入（2026-10-19 用户要求）：连买入窗都不该弹，直接在这儿拦掉。
+    if (p.jail) {
+      return this.io.to(this.id).emit('toast', '🔒 你在监狱里 —— 只能观战，不能买入参战（出狱后再来）');
+    }
+    // 🔁 离席回来的人不受「第 1 手后买入截止」限制（2026-10-20 四改）：带自己的筹码接着打
+    const canRejoin = !!(g.rejoin && g.rejoin[playerId] > 0);
+    if ((g.handNo || 0) >= 1 && !canRejoin) {
+      return this.io.to(this.id).emit('toast', `这桌第 ${g.handNo} 手已经打完了 —— 买入已截止，只能观战`);
+    }
+    if ((p.money || 0) < POKER_MIN_BUYIN) {
+      return this.io.to(this.id).emit(
+        'toast',
+        `💰 现金 ¥${Math.max(0, Math.floor(p.money || 0))} 不够门槛 ¥${POKER_MIN_BUYIN}（5BB）—— 先回棋盘筹钱再来买`
+      );
+    }
+    if ((g.bustedIds || []).includes(playerId)) {
+      return this.io.to(this.id).emit('toast', '本桌你输光过了 —— 这桌不能再买入，只能观战');
+    }
+    const total = g.seats.length + (g.observers || []).length;
+    if (total >= POKER_MAX_SEATS) {
+      return this.io.to(this.id).emit('toast', `这桌坐满了（${MAX_PLAYERS} 位真人 + 1 位庄家）`);
+    }
+    if (!g.buyInPending) g.buyInPending = {};
+    const nowBuy = Date.now();
+    const mine = g.buyInPending[playerId] || 0;
+    // 💰 已经在买入流程里的人（「回棋盘筹钱」后回来重开弹窗）→ 保留原截止，**不重置 20 秒**，
+    //    否则反复点「继续入座」就等于无限续命，牌桌会一直被一个人拖着。
+    if (mine > nowBuy) {
+      this.sendState();
+      return;
+    }
+    // 🪑 入座窗口走完也照样能开买入窗（2026-10-20 用户口径：入座不锁）——
+    //    只要桌主还没按「开始第 1 手」（phase==='ready'），坐下就还赶得上第一手。
+    //    开买入窗会把自动开手时刻往后顺延（pokerOpenAt 取 max），桌主手动开始也会等 TA，
+    //    所以不存在「用开窗把牌桌无限拖住」的问题：buyInPending 有 20 秒硬截止 + 每人只算一次。
+    // 🪙 买入窗**独立计时**（2026-10-20 用户要求）：从点「入座」这刻起整 20 秒，
+    //    钱不够还能点「延时」+30 秒回棋盘筹钱 —— 发牌时刻跟着顺延（pokerOpenAt）。
+    //    ⛔ 旧实现把这条截止 clamp 到入座窗口那条线，等于坐下后只剩几秒（10 秒窗口的第 3 秒点入座只剩 7 秒）。
+    g.buyInPending[playerId] = nowBuy + POKER_BUYIN_MS;
+    if (g.phase === 'ready') this.pokerSyncDeadline(g);   // 他还在买 → 开局等他，但绝不为他提前
+    this.armBuyInSweep();
+    this.sendState();
+  }
+
+  /** 关掉定买入窗（「先看看」/ 点空白）→ 撤掉等待标记，开局时刻回落到入座窗口那条线 */
+  pokerBuyInCancel(playerId) {
+    const g = this.pending;
+    if (!g || g.type !== 'poker' || !g.buyInPending || !g.buyInPending[playerId]) return;
+    delete g.buyInPending[playerId];
+    if (g.phase === 'ready') this.pokerSyncDeadline(g);
+    this.sendState();
+  }
+
+  /** 🪙 定买入超时清扫：到点还没定的人 → 放弃入座、一分钱不扣（桌主的等待按钮随之恢复） */
+  armBuyInSweep() {
+    const g = this.pending;
+    if (!g || g.type !== 'poker' || !g.buyInPending) return;
+    const left = Math.min(...Object.values(g.buyInPending).map((t) => (t || 0) - Date.now()));
+    if (!Number.isFinite(left)) return;
+    if (this.pokerBuyinTimer) clearTimeout(this.pokerBuyinTimer);
+    this.pokerBuyinTimer = setTimeout(() => {
+      this.pokerBuyinTimer = null;
+      const gg = this.pending;
+      if (!gg || gg.type !== 'poker' || !gg.buyInPending) return;
+      const now = Date.now();
+      let changed = false;
+      for (const [pid, until] of Object.entries(gg.buyInPending)) {
+        if ((until || 0) > now) continue;
+        delete gg.buyInPending[pid];
+        changed = true;
+        const pl = this.getPlayer(pid);
+        this.io.to(this.id).emit(
+          'toast',
+          `⏳ ${pl ? pl.name : '玩家'} 没定买入 —— 这次不入座（一分钱没扣）`
+        );
+      }
+      if (changed) {
+        // 有人放弃买入 → 开局时刻回落到「入座窗口」那条线；若这条线也已经过了，马上发牌
+        if (gg.phase === 'ready') {
+          this.pokerSyncDeadline(gg);
+          if (this.pokerOpenAt(gg) <= Date.now()) return this.timeoutPoker();
+        }
+        this.sendState();
+      }
+      this.armBuyInSweep();
+    }, Math.max(80, left));
+  }
+
+  /** 离席：只有两手之间（结算窗口 / 还没发牌）能走，本手进行中一律打完 */
   pokerLeave(playerId) {
     this.releaseAutoIfCurrent(playerId);
     const g = this.pending;
     const seat = this.pokerSeatOf(playerId);
     if (!g || g.type !== 'poker' || !seat) return;
     const p = this.getPlayer(playerId);
-    if (g.phase === 'play' && (seat.total || 0) > 0 && !seat.folded) {
-      return this.io.to(this.id).emit('toast', '这一手你已经投了筹码，打完才能离席');
+    // ⏱ 与 pokerClose 同一口径：play 阶段谁都不能走（否则「离席」就是散场的后门）。
+    if (!this.pokerCanBreak(g)) {
+      return this.io.to(this.id).emit(
+        'toast',
+        (seat.total || 0) > 0 && !seat.folded
+          ? '这一手你已经投了筹码，打完才能离席'
+          : `这一手还在进行 —— 打完这手、结算的 ${Math.round(POKER_RESULT_MS / 1000)} 秒内才能离席`
+      );
     }
     if (playerId === g.ownerId) return this.finishPoker();   // 桌主走人 = 整桌收摊
+    // 🧊 冻结买入：离席要把桌上筹码退回口袋，否则钱就锁死在牌桌里了
+    const back = this.pokerRefundStack(seat);
+    // 🔁 还有筹码就走的人：记下这份筹码 —— 之后再点游乐场格就能**按这份额度回来接着打**
+    //    （2026-10-20 四改，用户口径：「按照之前剩余的买入加入牌桌继续游戏」）。
+    if (!seat.isBot && back > 0) {
+      if (!g.rejoin) g.rejoin = {};
+      g.rejoin[playerId] = back;
+    }
+    // ⛔ 输光才走的人记一笔：本桌不许再买入（否则「离席再入座」就成了变相补码，
+    //    而用户定的规则是「桌上筹码用完不补码」）。还有筹码就走的可以重新买一次。
+    if (!seat.isBot && back <= 0) {
+      if (!g.bustedIds) g.bustedIds = [];
+      if (!g.bustedIds.includes(playerId)) g.bustedIds.push(playerId);
+    }
     g.seats = g.seats.filter((s) => s !== seat);
     g.observers = (g.observers || []).filter((s) => s !== seat);   // 观战席也要能走
-    if (p) this.log(`🃏 ${p.name} 离开了德州牌桌`, 'info');
+    if (p) this.log(`🃏 ${p.name} 离开了德州牌桌${back > 0 ? `（桌上 ¥${back} 退回口袋）` : '（本桌已输光，不能再买入）'}`, 'info');
     if (g.seats.length < 2) return this.finishPoker();
     this.sendState();
+  }
+
+  /**
+   * ⏱ 能不能散场 / 离席 / 用「结束回合」收摊。
+   * 规则（2026-10-19 用户拍板）：
+   *   · `ready`  = 牌桌刚摆好、**一分钱盲注都没投**，反悔散场没有损失 → 放行；
+   *   · `result` = 本手已经结算完（筹码结清、牌面摊开）→ 放行，这就是「每局结束期间才能散场」；
+   *   · `play`   = 本手还在打（无论有没有下注）→ **一律不放行**，必须等这手打完。
+   * ⚠️ 三处入口必须都用它：pokerClose（桌主散场）、pokerLeave（离席）、manualEndTurn（结束回合收摊）。
+   *    只拦 pokerClose 的话，「结束回合」和「未下注的人离席」都能绕过。
+   */
+  pokerCanBreak(g) {
+    return !!g && (g.phase === 'ready' || g.phase === 'result');
   }
 
   /** 桌主散场 */
@@ -3239,13 +3989,20 @@ class Room {
     const g = this.pending;
     if (!g || g.type !== 'poker') return;
     if (playerId !== g.ownerId) return this.io.to(this.id).emit('toast', '只有开桌的人能散场');
+    if (!this.pokerCanBreak(g)) {
+      return this.io.to(this.id).emit(
+        'toast',
+        `这一手还在进行 —— 打完这手、结算的 ${Math.round(POKER_RESULT_MS / 1000)} 秒内才能散场`
+      );
+    }
     this.finishPoker();
   }
 
   /**
    * 暂离牌桌回棋盘筹钱 —— 和 21 点的 `gambleAway` 完全同构：
    * 座位保留、牌桌不倒、倒计时照跑（显示即真实），只是把面板收起来让玩家去抵押 / 拆房 / 挂牌 / 贷款。
-   * 筹到钱点右下角「♠ 回牌桌」→ 这里收到 away=false → 若正卡在「等筹钱」阶段就立刻重试开手。
+   * 🧊 冻结买入后**不再有「筹钱续命」**：桌上的钱输光就是输光，回棋盘挣的钱补不进这桌。
+   *    这颗按钮现在的用途是「回棋盘处理资产」（抵押 / 拆房 / 挂牌 / 贷款），回来接着看 / 接着打。
    */
   pokerAway(playerId, away) {
     if (this.phase !== 'playing') return;
@@ -3261,12 +4018,12 @@ class Room {
       `💰 ${p ? p.name : '玩家'} ${want ? '回棋盘筹钱（座位留着，回来接着打）' : '回到了德州牌桌'}`,
       'info'
     );
-    // 人回来了：卡在「等筹钱」就直接再试一次开手（钱还不够会再回到这个阶段，不会散场）
-    if (!want && g.phase === 'broke') return this.pokerStartHand(g);
+    // 人回来了 → 刷新一下（🧊 冻结买入后没有「等筹钱」阶段：桌上的钱输光就是输光，
+    //    回棋盘挣的钱补不进这桌，所以不存在「筹够钱就续上」的逻辑）
     this.sendState();
   }
 
-  /** 把观战座位排回座位表（结算 / 等筹钱 / 下一手开始前都要做一次，保证顺序稳定） */
+  /** 把观战座位排回座位表（结算 / 下一手开始前都要做一次，保证顺序稳定） */
   pokerMergeSeats(g) {
     if (!g || !g.observers || !g.observers.length) return;
     for (const s of g.observers) {
@@ -3277,9 +4034,11 @@ class Room {
   }
 
   /**
-   * 本手观战 / 参战 —— 对标 21 点的「本把旁观」。
-   * · 观战 = 座位留着，但**不投盲注、不发牌、不行动**；想打就点回来。
-   * · 只有**两手之间**（结算 / 等筹钱）能切：本手已经在打的人得把这手打完（想走点「离席」）。
+   * 👀 退到本把观战席（**单向**）—— 对标 21 点的「本把旁观」。
+   * · 观战 = 座位留着，但**不投盲注、不发牌、不行动**。
+   * · 想**回到牌局不走这里**：等确认窗（每手发牌前 10s）点「♠ 参战」——
+   *    全员表态统一发生在确认窗里，这里只负责「往回退」。
+   * · 本把已经投过筹码的人不给退（那等于把注从池子里抽走；真要走点「离席」）。
    * · 桌上至少留一位真人参战 —— 庄家一个人打不了牌。
    */
   pokerSitOut(playerId, on) {
@@ -3291,48 +4050,44 @@ class Room {
     if (seat.isBot) return;
     const want = on === undefined ? true : !!on;
     if (!!seat.sitOut === want) return;
-
-    // 本手正在进行、而且他正在这手里：
-    // · 想**参战** → 不给（不能把一个人插进正在发牌的一手，等结算）
-    // · 想**观战** → 只要还没投过筹码就放行（等于免费弃掉这手），投过钱的必须打完
-    const inHand = g.phase === 'play' && (g.seats || []).includes(seat);
-    if (inHand) {
-      if (!want) {
-        return this.io.to(this.id).emit('toast', '这一手你正在打 —— 等结算后再点「参战」');
-      }
-      if ((seat.total || 0) > 0) {
-        return this.io.to(this.id).emit(
-          'toast',
-          '这一手你已经投了筹码，打完再观战（想现在退出就点「离席」）'
-        );
-      }
-    }
     const p = this.getPlayer(playerId);
-    seat.sitOut = want;
+    // ♠ **参战只在确认窗里表态**（2026-10-20 改版，用户口径）：这里只收「退到观战」，
+    //    想打的一律引导去确认窗（每手发牌前 10 秒）。
+    if (!want) {
+      return this.io.to(this.id).emit(
+        'toast',
+        (p && p.jail)
+          ? '🔒 你在监狱里 —— 确认窗里也只能选观战，出狱后再参战'
+          : '想回到牌局就在确认窗里点「♠ 确认参战」—— 每一手发牌前都会问一遍'
+      );
+    }
+    // 本手正在进行、而他在这手里想**观战**：只要还没投过筹码就放行（等于免费弃掉这手），
+    // 投过钱的必须打完 —— 不能中途把一个人的注从池子里抽走。
+    const inHand = g.phase === 'play' && (g.seats || []).includes(seat);
+    if (inHand && (seat.total || 0) > 0) {
+      return this.io.to(this.id).emit(
+        'toast',
+        '这一手你已经投了筹码，打完再观战（想现在退出就点「离席」）'
+      );
+    }
+    // ⚠️ 走到这里 want 必然是 true（想参战的一律在上面被引导去确认窗）。
+    // ⛔ 桌上至少留一位真人参战 —— 庄家一个人打不了牌。
+    //    必须先把自己置成观战**再数**：数的人里已经不含自己，否则这条判定恒真、形同虚设。
+    seat.sitOut = true;
+    seat.confirmIn = false;       // 同步确认窗预选（窗口开着的话）
     seat.autoSitOut = false;      // 玩家自己按的，就不算「系统让他等筹钱」
-    if (want) {
-      // 观战席不该还挂着上一手的牌和注
-      seat.hole = []; seat.bet = 0; seat.total = 0;
-      seat.folded = false; seat.allIn = false; seat.acted = false;
-      seat.lastAction = null; seat.result = null; seat.profit = 0;
+    const stillIn = (g.seats || []).concat(g.observers || []).filter((s) => !s.sitOut && !s.isBot);
+    if (!stillIn.length) {
+      seat.sitOut = false;
+      seat.confirmIn = true;
+      return this.io.to(this.id).emit('toast', '桌上至少得留一位真人参战 —— 庄家一个人打不了牌');
     }
-    // 参战要坐得起（连小盲都掏不出就别给一个点了没反应的按钮）
-    if (!want && this.pokerStack(seat) < POKER_SB) {
-      seat.sitOut = true;
-      seat.autoSitOut = true;     // 钱一到位，下一手自动坐回牌局
-      return this.io.to(this.id).emit('toast', `手上不足 ¥${POKER_SB}（小盲），先回棋盘筹钱再参战`);
-    }
-    if (want) {
-      const stillIn = (g.seats || []).concat(g.observers || []).filter((s) => !s.sitOut && !s.isBot);
-      if (!stillIn.length) {
-        seat.sitOut = false;
-        return this.io.to(this.id).emit('toast', '桌上至少得留一位真人参战 —— 庄家一个人打不了牌');
-      }
-    }
+    // 观战席不该还挂着这一把的牌和注
+    seat.hole = []; seat.bet = 0; seat.total = 0;
+    seat.folded = false; seat.allIn = false; seat.acted = false;
+    seat.lastAction = null; seat.result = null; seat.profit = 0;
     this.log(
-      `🃏 ${p ? p.name : '玩家'} ${want
-        ? '本手观战（不下注，座位留着 —— 想打点「参战」）'
-        : '点了参战，下一手开始下注'}`,
+      `🃏 ${p ? p.name : '玩家'} 本把观战（不下注、不发牌，座位留着 —— 确认窗里点「♠ 确认参战」回来）`,
       'info'
     );
     // 本手还没投钱的人点观战 → 直接把这一手弃掉（不损失筹码），并把牌局推进下去
@@ -3346,8 +4101,10 @@ class Room {
       if (this.pokerStreetDone(g)) return this.pokerEndStreet(g);
       return this.sendState();
     }
-    // 卡在「等筹钱」时有人点参战 → 立刻试着续上（钱还不够会再停回来，不会散场）
-    if (!want && g.phase === 'broke') return this.pokerStartHand(g);
+    // 🎬 确认窗开着时点「本把观战」= 同时完成表态（老页面缓存的兜底路径）
+    if (g.phase === 'confirm') {
+      seat.confirmed = true;
+    }
     this.sendState();
   }
 
@@ -3355,8 +4112,28 @@ class Room {
   pokerStartHand(g) {
     if (!g || g.type !== 'poker') return;
     this.clearPokerTimers();
+    // 🪙 发牌了 → 还在定买入的人一律按「放弃入座」处理（不扣钱），别让窗口留到下一手
+    this.clearBuyInPending(g);
+    g.seatUntil = 0;            // 🪑 入座窗口只在第一手之前有效，开手即作废
+    g.voided = false;           // 🌀 真的发牌了 → 上一次「本手流局」标记作废
     // 上一手观战的人先排回座位表（顺序按 seatNo），下面统一做「掉线 / 破产」清理
     this.pokerMergeSeats(g);
+    // 🎬 「确认窗」的表态在这里落座（2026-10-20）：confirmIn=true → 参战，false → 观战。
+    //    第 1 手（ready 直发）没有确认窗，confirmIn 是 undefined → 整段跳过，走原有守卫。
+    for (const s of g.seats) {
+      if (s.confirmIn === undefined) continue;
+      s.sitOut = !s.confirmIn;
+      s.autoSitOut = false;         // 确认窗是显式表态，不算「系统让他等筹钱」
+      s.confirmed = false;
+      s.confirmLock = false;
+      s.confirmIn = undefined;
+      if (s.sitOut) {
+        // 落观战的人不该还挂着上一手的牌和注（渲染只看 sitOut，但数据要干净）
+        s.hole = []; s.bet = 0; s.total = 0;
+        s.folded = false; s.allIn = false; s.acted = false;
+        s.lastAction = null; s.result = null; s.profit = 0;
+      }
+    }
     // 掉线 / 破产 / 托管 / 已离开 的真人直接离席；
     // ⚠️ **只是没钱**的人不能在这里踢掉 —— 那样 all in 输光就会变成「能上桌的人不够 → 整桌散场」，
     //    剩下的手数打不完、桌上的奖池也一起没了（2026-10-18 用户实测）。没钱的人交给下面「等筹钱」分支。
@@ -3371,18 +4148,31 @@ class Room {
     //    座位留着、能看能延时，钱一到位下一手自动坐回牌局（不用再手点「参战」）。
     for (const s of g.seats) {
       if (s.isBot) continue;
-      if (this.pokerStack(s) >= POKER_SB) {
-        if (s.autoSitOut) {
-          s.autoSitOut = false;
-          s.sitOut = false;
-          this.log(`🃏 ${this.pokerName(s)} 筹到钱了，本手坐回牌局`, 'good');
+      // 🔒 监狱里不参战（2026-10-19 用户要求）：入座 / 参战两处已经拦过，
+      //    这里兜底防「入座后被 GM 传送进监狱」之类的状态残留 —— 本手直接挂观战席。
+      const jailedPlayer = this.getPlayer(s.playerId);
+      if (jailedPlayer && jailedPlayer.jail) {
+        if (!s.sitOut) {
+          s.sitOut = true;
+          s.autoSitOut = true;
+          this.log(`🔒 ${this.pokerName(s)} 在监狱里 —— 本手只能观战（不投盲注）`, 'warn');
         }
         continue;
       }
+      if (this.pokerStack(s) >= POKER_BB) {
+        if (s.autoSitOut) {
+          s.autoSitOut = false;
+          s.sitOut = false;
+          this.log(`🃏 ${this.pokerName(s)} 又有筹码了，本手坐回牌局`, 'good');
+        }
+        continue;
+      }
+      // 🧊 冻结买入 + 不许补码：桌上筹码打完就是打完，**回棋盘筹钱也补不进桌上** ——
+      //    所以这里不再是「等筹钱」，而是彻底转成观战（座位保留，还能看牌、能延时）。
       s.sitOut = true;
       if (!s.autoSitOut) {
         s.autoSitOut = true;
-        this.log(`🃏 ${this.pokerName(s)} 手上不足 ¥${POKER_SB}（小盲），先坐着等筹钱 —— 座位保留`, 'warn');
+        this.log(`🃏 ${this.pokerName(s)} 桌上筹码打完了（本桌不许补码）—— 转为观战，座位留着`, 'warn');
       }
     }
 
@@ -3407,9 +4197,17 @@ class Room {
     //    贷款 / 抵押挣到的钱在**下一手**自动跟上（牌局中途不能补码，和真德扑一致）。
     this.pokerFundBot(g, true);
 
-    // 能开手的人 = 手上至少掏得起小盲（不够的人上面已经挂成等筹钱观战席了）
-    const ready = g.seats.filter((s) => this.pokerStack(s) >= POKER_SB);
-    if (ready.length < 2) return this.pokerWaitForMoney(g);
+    // 能开手 = 桌上至少掏得起一个大盲（不够的上面已挂成观战席）。
+    // 🧊 冻结买入后真人「输光 = 永远不能再上桌」，所以**没有任何真人还能打就直接散场** ——
+    //    干等没有意义：他回棋盘筹到的钱补不进桌上（不许补码），等下去只会白白耗掉倒计时。
+    // ⛔ 这里不再有「等筹钱（broke）」阶段：那个 90 秒窗口是「筹码 = 现金」时代的产物，
+    //    冻结买入后它已不可达 —— 庄家常驻且每手补到 ≥20BB，只要还有一个真人能打就凑得齐两家。
+    const ready = g.seats.filter((s) => this.pokerStack(s) >= POKER_BB);
+    const readyHumans = ready.filter((s) => !s.isBot);
+    if (!readyHumans.length) {
+      this.log('🃏 桌上真人的筹码都打完了（本桌不许补码）—— 牌桌散场', 'warn');
+      return this.finishPoker();
+    }
 
     g.handNo = (g.handNo || 0) + 1;
     g.street = 'preflop';
@@ -3425,8 +4223,15 @@ class Room {
     }
 
     // 庄家按钮轮转（按 playerId 定位，免得座位增删把索引挪歪）
+    // 🎲 **起点随机**（标准德扑是发牌抽最大牌定庄）：prevIdx < 0 有两种情况 ——
+    //    ① 本桌第 1 手；② 上一手的按钮位离席了。两种情况都重新随机，而不是退回 seats[0]。
+    //    ⛔ 退回 seats[0] 意味着「桌主永远是第一手的按钮」，一桌只有 3 手时更糟：
+    //       8 真人 + 庄家 = 9 座，固定起点下只有 seatNo 0/1/2 能当按钮，其余 6 座三手都轮不到，
+    //       4 座连一次盲注都没投过。随机起点后各座当按钮期望均为 0.33 次，位置 EV 差距 ¥18.8 → ¥0.1
+    //       （实测见 .workbuddy/sim/poker-position-sim.js）。
     const prevIdx = g.seats.findIndex((s) => s.playerId === g.buttonId);
-    g.button = prevIdx < 0 ? 0 : (prevIdx + 1) % g.seats.length;
+    const freshBtn = prevIdx < 0;
+    g.button = freshBtn ? Math.floor(Math.random() * g.seats.length) : (prevIdx + 1) % g.seats.length;
     g.buttonId = g.seats[g.button].playerId;
 
     const n = g.seats.length;
@@ -3446,52 +4251,13 @@ class Room {
 
     this.log(
       `🃏 第 ${g.handNo}/${g.maxHands} 手开始 —— 按钮 ${this.pokerName(g.seats[g.button])}，` +
-      `${this.pokerName(g.seats[sbIdx])} 小盲 ¥${POKER_SB}，${this.pokerName(g.seats[bbIdx])} 大盲 ¥${POKER_BB}`,
+      `${this.pokerName(g.seats[sbIdx])} 小盲 ¥${POKER_SB}，${this.pokerName(g.seats[bbIdx])} 大盲 ¥${POKER_BB}` +
+      (freshBtn ? '（首手按钮随机定，之后每手顺移一位）' : ''),
       'action'
     );
 
     g.actor = bbIdx;
     this.pokerAdvanceFrom(g, bbIdx);
-  }
-
-  /**
-   * 凑不够两家有筹码 → **不散场**，停在「等筹钱」阶段：
-   * 座位全部保留、桌面清空、挂一条 POKER_WAIT_MS 的倒计时。
-   * 玩家点「💰 回棋盘筹钱」去抵押 / 拆房 / 挂牌 / 贷款，筹够 ¥50 点「♠ 回牌桌」立刻续上；
-   * 倒计时到点还凑不齐才兜底散场（和 21 点下注超时同口径）。
-   * ⚠️ 这里的 g 不能清 pending —— 清了就等于「游戏自动结束」，剩下的手数和奖池全没了。
-   */
-  pokerWaitForMoney(g) {
-    this.clearPokerTimers();
-    // 等筹钱期间桌上没在发牌 —— 观战席全部排回座位表（座位、标号都保留），
-    // 这样「谁在等钱」一眼看得见，broke 期也能点「延时」。
-    this.pokerMergeSeats(g);
-    g.phase = 'broke';
-    g.actor = -1;
-    g.street = 'preflop';
-    g.board = [];
-    g.pot = 0;
-    g.currentBet = 0;
-    g.minRaise = POKER_BB;
-    g.results = null;
-    for (const s of g.seats) {
-      s.hole = []; s.bet = 0; s.total = 0;
-      s.folded = false; s.allIn = false; s.acted = false;
-      s.lastAction = null; s.result = null; s.profit = 0;
-    }
-    g.brokeIds = g.seats.filter((s) => this.pokerStack(s) < POKER_SB).map((s) => s.playerId);
-    g.needChips = POKER_SB;
-    g.remainHands = Math.max(0, (g.maxHands || 0) - (g.handNo || 0));
-    this.refreshGambleTimer(POKER_WAIT_MS);
-    const names = g.brokeIds.map((id) => (this.getPlayer(id) || {}).name).filter(Boolean);
-    const who = names.length ? names.join('、') : '桌上的人';
-    this.log(
-      `🃏 筹码不够开局 —— ${who} 至少要凑到 ¥${POKER_SB} 才能继续；` +
-      `座位和奖池都留着，${g.remainHands} 手还没打完（${Math.round(POKER_WAIT_MS / 1000)} 秒内点「回牌桌」接着打）`,
-      'warn'
-    );
-    this.fx({ type: 'toast', text: `🃏 ${who} 筹码不足，先回棋盘筹钱 —— 剩下的手数还在桌上`, kind: 'warn' });
-    this.sendState();
   }
 
   /** 投盲注 / 补盲（金额不足自动全下） */
@@ -3637,19 +4403,45 @@ class Room {
   pokerExtend(playerId) {
     if (this.phase !== 'playing') return;
     const g = this.pending;
-    if (!g || g.type !== 'poker') return;
-    // 「等筹钱」阶段也允许延时：正在抵押 / 拆房的人需要多一点时间，和 21 点下注期同口径
-    if (g.phase === 'broke') {
-      const seat = this.pokerSeatOf(playerId);
-      if (!seat) return this.io.to(this.id).emit('toast', '只有牌桌上的人才能延时');
-      const p0 = this.getPlayer(playerId);
+    if (!g) return;
+    // 🎡 选项目窗口（桌主正开着「定买入」弹窗）：任何人可续 +30s。
+    //    不加这条的话，桌主还在想要填多少，pick 倒计时走完就被自动开成 21 点了。
+    if (g.type === 'pick') {
       const now0 = Date.now();
       g.deadline = Math.max(g.deadline || 0, now0) + POKER_EXTEND_MS;
       g.ms = Math.max(g.ms || 0, g.deadline - now0);
       this.armGambleTimeout();
-      this.log(`⏳ ${p0 ? p0.name : '玩家'} 延时 ${Math.round(POKER_EXTEND_MS / 1000)} 秒（筹钱窗口往后推）`, 'info');
+      const p0 = this.getPlayer(playerId);
+      this.log(`⏳ ${p0 ? p0.name : '玩家'} 延时 ${Math.round(POKER_EXTEND_MS / 1000)} 秒（选项目窗口往后推）`, 'info');
       return this.sendState();
     }
+    if (g.type !== 'poker') return;
+    // 🪑 入座窗口**不可延时**（2026-10-19 用户要求）：能续时就能把「别人入座的时间」无限拉长。
+    //    ✅ 但**正在定买入**的人可以延时（2026-10-20 用户要求）：那条是买入窗（20 秒），
+    //       延时 = 多 30 秒回棋盘抵押 / 拆房筹钱，发牌时刻跟着顺延（pokerOpenAt）。
+    //       只有真的点了「入座」的人能点，所以它不会变成桌主抢跑的工具。
+    if (g.phase === 'ready') {
+      const until = (g.buyInPending || {})[playerId] || 0;
+      const nowR = Date.now();
+      if (!until || nowR >= until) {
+        const left = Math.max(0, (g.deadline || 0) - nowR);
+        return this.io.to(this.id).emit(
+          'toast',
+          `⏳ 入座窗口不可延时 —— 还剩 ${Math.ceil(left / 1000)} 秒开手（点了「入座」的人才能延时筹钱）`
+        );
+      }
+      g.buyInPending[playerId] = Math.max(until, nowR) + POKER_EXTEND_MS;
+      this.pokerSyncDeadline(g);
+      this.armBuyInSweep();
+      const pR = this.getPlayer(playerId);
+      this.log(
+        `⏳ ${pR ? pR.name : '玩家'} 的买入窗延时 ${Math.round(POKER_EXTEND_MS / 1000)} 秒（回棋盘筹钱，牌桌等 TA）`,
+        'info'
+      );
+      return this.sendState();
+    }
+    // ⏳ 只在自己行动时能延时（对标德扑 shot clock 的 time bank）。
+    //    🧊 旧的「筹钱窗口也能延时」已删 —— 冻结买入后那个阶段不复存在。
     if (g.phase !== 'play') return;
     const seat = g.seats[g.actor];
     if (!seat || seat.playerId !== playerId) {
@@ -3828,17 +4620,90 @@ class Room {
     this.sendState();
   }
 
-  /** 下一手（桌主可提前点；倒计时到点也会自动走） */
+  /** 下一手（桌主可提前点；结算倒计时到点也会自动走）—— 两条路都只进「确认窗」，不直接发牌 */
   pokerNextHand(playerId) {
     this.releaseAutoIfCurrent(playerId);
     const g = this.pending;
     if (!g || g.type !== 'poker') return;
     if (g.done) return this.finishPoker();
-    if (g.phase !== 'result' && g.phase !== 'broke') {
+    if (g.phase !== 'result') {
       return this.io.to(this.id).emit('toast', '这一手还没打完');
     }
     if (playerId !== g.ownerId) return this.io.to(this.id).emit('toast', '等开桌的人决定要不要继续');
-    this.pokerStartHand(g);
+    // 🪙 两手之间有人在定买入 → 同样等一等（前端按钮灰着，这里防抢跑）
+    const waiting = this.pokerBuyInWaiters(g);
+    if (waiting.length) {
+      const names = waiting.map((id) => (this.getPlayer(id) || {}).name || '玩家').join('、');
+      return this.io.to(this.id).emit('toast', `⏳ ${names} 正在定买入 —— 等 TA 定完再开下一手`);
+    }
+    this.pokerOpenConfirm(g);
+  }
+
+  /**
+   * 🎬 开「确认窗」（2026-10-20）：发牌前哨 —— 对齐 21 点「桌主开牌 + 等全员表态」。
+   * · 每个真人座位一开窗就是「已确认」状态（预选 = 上一手状态 / 默认参战），没有「未选」；
+   *   10 秒内**任何人（含桌主）**都能反复改「♠ 参战 / 👀 观战」；
+   * · ⛔ **不因全员表态而提前发牌**（2026-10-20 三改，用户口径：点错的人要留反悔余地）
+   *   —— 窗口永远走满 10s，到点按各人**当时**的状态定参战 / 观战；
+   * · 🔒 监狱 / 桌上筹码 < 大盲 → 自动锁定观战；
+   * · 到点 0 位真人参战 → **本手流局**（不发牌、不扣盲注），退回结算并暂停自动开窗（confirmHold）。
+   * ⛔ 旧「♠ 下把参战」排队（nextIn）在这里全部作废清零。
+   */
+  pokerOpenConfirm(g) {
+    if (!g || g.type !== 'poker') return;
+    this.clearBuyInPending(g);
+    this.pokerMergeSeats(g);          // 观战席收回座位表，统一表态
+    g.phase = 'confirm';
+    g.confirmUntil = Date.now() + POKER_CONFIRM_MS;
+    g.confirmHold = false;            // 手动发起 / 新一轮窗口 = 解除「暂停自动开窗」
+    g.voided = false;                 // 新窗口 = 上一次「流局」标记作废
+    for (const s of g.seats) {
+      if (s.isBot) {                  // 庄家永远参战（每手开牌前补码，筹码必够）
+        s.confirmIn = true; s.confirmed = true; s.confirmLock = false;
+        continue;
+      }
+      const p = this.getPlayer(s.playerId) || {};
+      const locked = !!p.jail || this.pokerStack(s) < (g.bb || POKER_BB);
+      s.confirmLock = locked;
+      // ♠ 默认参战 + **延续上一手的状态**（2026-10-20 四改，用户口径）：
+      //    坐进来就是参战席（sitOut=false → 预选参战）；上一手选了观战的人，这一手预选仍是观战。
+      s.confirmIn = locked ? false : !s.sitOut;
+      // 🎬 **没有「未选」状态**（2026-10-20 六改，用户口径）：窗户一开，人人都是「已确认」——
+      //    预选即当前状态（默认参战），10 秒内谁都能改（**桌主也能改，2026-10-20 六改取消桌主锁定**）。
+      s.confirmed = true;
+    }
+    this.refreshGambleTimer(POKER_CONFIRM_MS);
+    this.log(`🎬 确认窗开了 —— ${Math.round(POKER_CONFIRM_MS / 1000)} 秒内各自选「参战 / 观战」，可反复改；到点按各人状态发牌（没选的按预选算）`, 'info');
+    this.sendState();
+  }
+
+  /** 确认窗里的真人参战名单 */
+  pokerConfirmPlayers(g) {
+    return (g.seats || []).filter((s) => !s.isBot && s.confirmIn);
+  }
+
+  /** 🎬 确认窗里点「♠ 参战 / 👀 观战」（on = true 参战）。任何座位（含桌主）都能反复改，倒计时走完才定局。 */
+  pokerConfirm(playerId, on) {
+    this.releaseAutoIfCurrent(playerId);
+    const g = this.pending;
+    if (!g || g.type !== 'poker' || g.phase !== 'confirm') {
+      return this.io.to(this.id).emit('toast', '现在不在确认窗里');
+    }
+    const seat = this.pokerSeatOf(playerId);
+    if (!seat) return this.io.to(this.id).emit('toast', '你不在德州牌桌上');
+    if (seat.isBot) return;
+    const want = on === undefined ? true : !!on;
+    const p = this.getPlayer(playerId);
+    if (seat.confirmLock) {
+      const why = (p && p.jail) ? '🔒 你在监狱里' : '桌上筹码不足大盲（本桌不许补码）';
+      return this.io.to(this.id).emit('toast', `${why} —— 这一手只能观战`);
+    }
+    if (!!seat.confirmIn === want && seat.confirmed) return;   // 重复点不动
+    seat.confirmIn = want;
+    seat.confirmed = true;
+    this.log(`🃏 ${p ? p.name : '玩家'} 选${want ? '参战 ♠' : '观战 👀'}`, 'info');
+    // ⛔ 不因全员表态而提前发牌（2026-10-20 三改）—— 窗口走满 10s，到点统一结算状态。
+    this.sendState();
   }
 
   /** 牌桌超时兜底：当前行动者自动过牌 / 弃牌；结算阶段到点开下一手或散场 */
@@ -3846,19 +4711,69 @@ class Room {
     const g = this.pending;
     if (!g || g.type !== 'poker') return;
     if (g.phase === 'ready') {
-      // 准备窗口到点：桌主没点也开始（这期间回合计时挂起，不兜底就整局卡死）
-      return this.pokerStartHand(g);
-    }
-    if (g.phase === 'broke') {
-      // 筹钱窗口到了：凑齐了就接着打完剩下的手数，还凑不齐才兜底散场
-      const ready = g.seats.filter((s) => this.pokerStack(s) > 0);
-      if (ready.length >= 2) return this.pokerStartHand(g);
-      this.log(`🃏 筹钱时间到，桌上仍凑不够两家 —— 牌桌散了（奖池 ¥${this.pot} 留在场上）`, 'warn');
-      return this.finishPoker();
+      // 🎬 真正的开手时刻 = max(入座窗口, 所有正在定买入的人) —— 没到就重排定时器。
+      //    ⛔ 不补时：不为「正在定买入」额外加时间，只按各人自己的截止时间等（他们可以主动延时）。
+      const openAt = this.pokerOpenAt(g);
+      if (Date.now() < openAt) {
+        this.refreshGambleTimer(openAt - Date.now());
+        this.sendState();
+        return;
+      }
+      const dropped = Object.keys(g.buyInPending || {});
+      this.clearBuyInPending(g);
+      for (const pid of dropped) {
+        const pl = this.getPlayer(pid);
+        this.io.to((pl && pl.socketId) || this.id).emit(
+          'toast',
+          '⏳ 开局倒计时结束 —— 没来得及确认买入，这次没入座（一分钱没扣）'
+        );
+      }
+      // 🎬 第 1 手同样过确认窗（2026-10-20 用户口径）：桌主点「开始」/ 挂机到点 → 10s 表态窗 → 到点按状态发牌
+      return this.pokerOpenConfirm(g);
     }
     if (g.phase === 'result') {
       if (g.done) return this.finishPoker();
-      return this.pokerStartHand(g);
+      const waiting = this.pokerBuyInWaiters(g);
+      if (waiting.length) {
+        const until = Math.max(...waiting.map((pid) => g.buyInPending[pid] || 0));
+        const extra = Math.max(1000, until + 500 - Date.now());
+        this.refreshGambleTimer(extra);
+        this.sendState();
+        return;
+      }
+      // 🎬 结算到点不直接发牌（2026-10-20）：自动进「确认窗」—— 全员表态后才发，
+      //    消灭「排队被自动兑现扣盲注」的竞态；桌主想快点也可以提前点「开始下一手」。
+      //    ⛔ confirmHold：上一轮确认窗 0 人参战收场 → **暂停自动开窗**（否则
+      //       result 到点又开窗 → 又 0 人 → 退结算 → 到点又开窗… 无限循环）。
+      //    只能由桌主手动点「开始下一手」解除（pokerOpenConfirm 里清标志）。
+      if (g.confirmHold) {
+        this.refreshGambleTimer(POKER_RESULT_MS);
+        return this.sendState();
+      }
+      return this.pokerOpenConfirm(g);
+    }
+    if (g.phase === 'confirm') {
+      // ⏳ 确认窗到点（2026-10-20 三改，用户口径）：**按各人此刻的状态定参战 / 观战** ——
+      //    选过的按选择算；没选过的按预选（= 上一手状态）算；锁定者维持强制观战。
+      for (const s of g.seats) {
+        if (s.isBot) continue;
+        s.sitOut = !s.confirmIn;
+        s.autoSitOut = false;
+        s.confirmed = false;
+        s.confirmLock = false;
+      }
+      g.confirmUntil = 0;
+      if (this.pokerConfirmPlayers(g).length >= 1) return this.pokerStartHand(g);
+      // 🌀 **自动流局**（2026-10-20 六改，用户口径）：全员观战 → 本手不发牌、一分钱不扣，
+      //    直接流局回结算；同时置 confirmHold 暂停自动开窗（否则 result 到点又开窗、又全员观战
+      //    → 「开始 ↔ 确认」无限循环）。桌主想再来一手指「♠ 开始下一手」。
+      g.phase = 'result';
+      g.confirmHold = true;
+      g.voided = true;
+      this.refreshGambleTimer(POKER_RESULT_MS);
+      this.io.to(this.id).emit('toast', '🌀 全员观战 —— 本手自动流局（没发牌、没扣盲注）；想打就点「♠ 开始下一手」');
+      this.log('🌀 确认窗到点全员观战 —— 本手流局（不发牌、不扣盲注），等桌主再发起', 'warn');
+      return this.sendState();
     }
     const seat = g.seats[g.actor];
     if (!seat) return this.finishPoker();
@@ -3871,6 +4786,7 @@ class Room {
   closePokerTable() {
     const g = this.pending;
     this.clearPokerTimers();
+    if (g) this.clearBuyInPending(g);
     this.pending = null;
     if (!g || g.type !== 'poker') return;
     // ⚠️ 一手牌打到一半就被收桌（桌主点「结束回合」/ 超时兜底）：
@@ -3883,6 +4799,12 @@ class Room {
       }
       if (back > 0) this.log(`🃏 没打完的这一手，桌上的 ¥${back} 原路退回`, 'info');
     }
+    // 🧊 冻结买入：散场结账 —— 每人桌上剩余的筹码兑换回现金（观战席也要结，别把钱吞在桌子里）
+    let refund = 0;
+    for (const s of [...(g.seats || []), ...(g.observers || [])]) {
+      refund += this.pokerRefundStack(s);
+    }
+    if (refund > 0) this.log(`🃏 散场结账：桌上剩余的 ¥${refund} 退回各自口袋`, 'info');
     for (const p of this.players) this.closeCasinoRound(p, g.tid);
     const host = this.getPlayer(g.ownerId);
     this.log(`🃏 ${host ? host.name : '牌桌'} 的德州扑克桌散场了`, 'info');
@@ -3904,8 +4826,11 @@ class Room {
     const g = this.pending;
     if (!g || g.type !== 'poker') return g;
     const revealAll = g.phase === 'result';
+    // 🔁 rejoin 表是内部账本（谁离席时带走了多少），不进 state —— 只给本人一个 rejoinBuyIn
+    const { rejoin, ...rest } = g;
     return {
-      ...g,
+      ...rest,
+      rejoinBuyIn: (rejoin && rejoin[viewerId]) || 0,
       seats: (g.seats || []).map((s) => {
         const reveal = revealAll || s.playerId === viewerId;
         const cards = [...(s.hole || []), ...(g.board || [])];
@@ -4027,6 +4952,31 @@ class Room {
     const verb = diff > 0 ? '发放' : '收回';
     this.log(
       `🎛 ${who.name} 给 ${target.name} ${verb} ${Math.abs(diff)} 张「${label}」（现有 ${target[field]} 张）`,
+      'action'
+    );
+    this.sendState();
+  }
+
+  /** 加 / 扣现金（GM 专用）：amount 正数 = 加钱，负数 = 扣钱（最低扣到 0，不会变负数）。
+   *  targetId 省略 / 空 → 当前回合玩家。 */
+  gmAdjustMoney(playerId, { amount, targetId } = {}) {
+    const who = this.getPlayer(playerId);
+    if (!who) return;
+    const target = (targetId ? this.getPlayer(targetId) : null) || this.currentPlayer();
+    if (!target) return;
+    let n = Math.trunc(Number(amount)) || 0;
+    if (!n) return;
+    n = Math.max(-1e9, Math.min(1e9, n));   // 防手滑输入天文数字把数值撑爆
+    const before = target.money || 0;
+    target.money = Math.max(0, before + n);
+    const diff = target.money - before;
+    if (!diff) {
+      this.io.to(this.id).emit('toast', `${target.name} 的现金是 ¥0，已经扣不动了`);
+      return;
+    }
+    this.fx({ type: 'money', playerId: target.id, amount: diff });
+    this.log(
+      `🎛 ${who.name} 给 ${target.name} ${diff > 0 ? '加' : '扣'} ¥${Math.abs(diff)}（现有 ¥${target.money}）`,
       'action'
     );
     this.sendState();
@@ -4295,6 +5245,7 @@ class Room {
 
   /**
    * 一键凑钱：按「先抵押空置地产、再拆房」凑到够付就停手，绝不多动一处资产。
+   * 🏛 有地标的地块排到最后抵押（普通地凑够了就完全不碰它）。
    * 凑不够就继续挂着等他本人拿主意（不会自动把他送走）。
    */
   async quickRaise(playerId) {
@@ -4346,6 +5297,7 @@ class Room {
   /**
    * 变卖资产凑钱：先把「本街区没有建筑」的空置地产押给银行（半价，房子全保住），
    * 不够再拆房子（回收一半建造费）；拆完又会有地变得可抵押 —— 循环到凑够为止。
+   * 🏛 顺序上「有地标的地」被 mortgageCandidates 扔到最后：普通地能凑够就绝不动地标。
    * @param {number} target 现金要达到的绝对值（不是「还差多少」）
    */
   async raiseCash(p, target) {
@@ -4358,6 +5310,11 @@ class Room {
         const tile = BOARD[idx];
         const value = mortgagePrice(tile.price);
         if (this.clearListing(idx)) this.log(`↩️ 「${tile.name}」已抵押，挂牌自动撤下`, 'info');
+        // 🔨 拍卖中的地：系统代变卖时直接撤拍（已有人出价的地早被 mortgageCandidates 排除了）
+        if (this.auction && this.auction.kind === 'deed' && this.auction.tile === idx) {
+          this.clearAuctionOf(p.id, true);
+          this.log(`↩️ 「${tile.name}」已抵押，拍卖自动撤下`, 'info');
+        }
         this.board[idx].mortgaged = true;
         p.money += value; count++; raised += value;
         this.log(`🏦 ${p.name} 抵押「${tile.name}」获得 ¥${value}`, 'warn');
@@ -4378,16 +5335,29 @@ class Room {
     return { count, raised };
   }
 
-  /** 可抵押的空置地产（与手动抵押同一套规则）：自己名下、未抵押、无建筑、自己同街区也没建筑 */
+  /** 可抵押的空置地产（与手动抵押同一套规则）：自己名下、未抵押、无建筑、自己同街区也没建筑。
+   *  返回顺序 = 建议抵押顺序：无地标的按价格从低到高，🏛 有地标的永远排在最后一档。 */
   mortgageCandidates(p) {
     const list = [];
     this.board.forEach((cell, i) => {
       if (cell.owner !== p.id || cell.mortgaged || cell.houses > 0) return;
+      // 🔨 正在拍卖且已有人出价的地不拿来抵押 —— 它马上就要易主了，押了等于一物二卖
+      const auc = this.auction;
+      if (auc && auc.kind === 'deed' && auc.tile === i && auc.leaderId) return;
       const tile = BOARD[i];
       if (tile.group && groupMembers(tile.group).some((k) => this.board[k].owner === p.id && this.board[k].houses > 0)) return;
       list.push(i);
     });
-    return list.sort((a, b) => BOARD[a].price - BOARD[b].price);   // 便宜的先押，损失最小
+    // 排序口径（一键凑钱 / 托管 / 筹钱超时都走这里）：
+    //   ① 🏛 有地标的地**排到最后**再押 —— 地标是 ×2^N 的收租杀器，押了就一分钱收不到，
+    //      不能因为「便宜」就先被当柴烧；普通地全押完还不够，才动它。
+    //   ② 同一档里便宜的先押，损失最小。
+    list.sort((a, b) => {
+      const la = (this.board[a].landmark || 0) > 0 ? 1 : 0;
+      const lb = (this.board[b].landmark || 0) > 0 ? 1 : 0;
+      return la - lb || BOARD[a].price - BOARD[b].price;
+    });
+    return list;
   }
 
   /** 可拆的地产：自己名下、有建筑（房子多的先拆，回血快）。不看同街区别人家的楼层 */
@@ -4440,6 +5410,8 @@ class Room {
     p.shark = null;
     this.clearListingsOf(p.id);          // 名下的挂牌跟着作废
     this.clearTicketListingsOf(p.id);    // 🎫 车票挂牌一并作废（票已随破产清零，不归还）
+    this.clearAuctionOf(p.id);           // 🔨 拍卖同样作废（refund=false：道具已随破产清零，还了也白还）
+    this.clearTradeOf(p.id, `${p.name} 已破产，交易取消`);   // 🤝 他参与的邀请 / 交易一并作废
 
     // 全房间播报：谁出局了、剩下的资产归了谁 —— 这件事以前只有一句没名没姓的 toast
     if (opts.reason !== 'leave') {
@@ -4539,6 +5511,7 @@ class Room {
     const p = this.getPlayer(playerId);
     if (!p || !this.pending || this.pending.type !== 'jail' || this.pending.playerId !== playerId) return;
     if (p.jailCards <= 0) return;
+    if (this.tradeFrozenItem(playerId, 'jail')) return this.io.to(this.id).emit('toast', '你的出狱卡正在交易中（已锁定），先结束交易');
     p.jailCards--;
     p.jail = false;
     p.jailTurns = 0;
@@ -4716,6 +5689,7 @@ class Room {
       return this.io.to(this.id).emit('toast', '只有重复走到自己的地皮时才能加盖');
     }
     if (!this.canBuild(p, idx)) return this.io.to(this.id).emit('toast', '不满足建造条件（需要自己的地皮且现金充足）');
+    if (this.tradeFrozenTile(idx)) return this.io.to(this.id).emit('toast', '这块地正在交易中（已锁定），先结束交易');
 
     const used = (offer.used || 0) + 1;
 
@@ -4818,6 +5792,7 @@ class Room {
     const p = this.getPlayer(playerId);
     if (!p || this.phase !== 'playing') return;
     if (!this.canManageAssets(p)) return this.io.to(this.id).emit('toast', '只能在自己回合（或牌桌上筹钱时）操作');
+    if (this.tradeFrozenTile(idx)) return this.io.to(this.id).emit('toast', '这块地正在交易中（已锁定），先结束交易');
     const cell = this.board[idx];
     const tile = BOARD[idx];
     if (!canBuildOn(tile) || cell.owner !== p.id || cell.houses <= 0) return;
@@ -4857,6 +5832,8 @@ class Room {
     const p = this.getPlayer(playerId);
     if (!p || this.phase !== 'playing') return;
     if (!this.canManageAssets(p)) return this.io.to(this.id).emit('toast', '只能在自己回合操作');
+    // 🤝 锁定在交易里的地是冻结的：不挡住的话「锁定」就是句空话 —— 结算时才发现抵押过了
+    if (this.tradeFrozenTile(idx)) return this.io.to(this.id).emit('toast', '这块地正在交易中（已锁定），先结束交易');
     const cell = this.board[idx];
     const tile = BOARD[idx];
     if (cell.owner !== p.id || cell.mortgaged) return;
@@ -4870,6 +5847,13 @@ class Room {
     }
     const value = mortgagePrice(tile.price);
     if (this.clearListing(idx)) this.log(`↩️ 「${tile.name}」已抵押，挂牌自动撤下`, 'info');
+    // 🔨 正在拍卖中的地：有人出价了就不许再押（等于一物二卖）；还没人出价就撤拍
+    const auc = this.auction;
+    if (auc && auc.kind === 'deed' && auc.tile === idx) {
+      if (auc.leaderId) return this.io.to(this.id).emit('toast', '这块地正在拍卖且已有人出价，等落槌');
+      this.clearAuctionOf(p.id, true);
+      this.log(`↩️ 「${tile.name}」已抵押，拍卖自动撤下`, 'info');
+    }
     cell.mortgaged = true;
     p.money += value;
     this.fx({ type: 'money', playerId: p.id, amount: value });
@@ -4883,6 +5867,7 @@ class Room {
     const p = this.getPlayer(playerId);
     if (!p || this.phase !== 'playing') return;
     if (!this.canManageAssets(p)) return this.io.to(this.id).emit('toast', '只能在自己回合操作');
+    if (this.tradeFrozenTile(idx)) return this.io.to(this.id).emit('toast', '这块地正在交易中（已锁定），先结束交易');
     const cell = this.board[idx];
     const tile = BOARD[idx];
     if (cell.owner !== p.id || !cell.mortgaged) return;
@@ -5004,6 +5989,7 @@ class Room {
       this.log(`⚠️ ${p.name} 现金不足，系统代为变卖资产还贷……`, 'warn');
       this.clearListingsOf(p.id);
       this.clearTicketListingsOf(p.id, true);     // 🎫 车票挂牌收掉，票还给本人
+      this.clearAuctionOf(p.id, true, true);      // 🔨 已有人出价的拍卖留着落槌（正好拿钱还贷）
       await this.raiseCash(p, amount);
     }
     if (p.money >= amount) {
@@ -5113,6 +6099,7 @@ class Room {
     if (!this.canManageAssets(p)) {
       return this.io.to(this.id).emit('toast', '只能在自己回合挂牌出售');
     }
+    if (this.tradeFrozenTile(idx)) return this.io.to(this.id).emit('toast', '这块地正在交易中（已锁定），先结束交易');
     const tile = BOARD[idx];
     const cell = this.board[idx];
     if (!tile || !cell) return;
@@ -5121,6 +6108,10 @@ class Room {
     if (canBuildOn(tile) && cell.houses > 0) {
       return this.io.to(this.id).emit('toast',
         tile.type === 'property' ? '要先把这块地上的建筑拆完才能出售' : '要先把这条铁路 / 这家公用事业的扩能拆完才能出售');
+    }
+    // 🔨 与拍卖互斥：这块地正在拍（不论有没有人出价），就不许再挂一口价
+    if (this.auction && this.auction.kind === 'deed' && this.auction.tile === idx) {
+      return this.io.to(this.id).emit('toast', '这块地正在拍卖中，等落槌或先撤拍');
     }
     const val = Math.round(Number(price));
     if (!Number.isFinite(val) || val <= 0) return this.io.to(this.id).emit('toast', '标价要大于 0');
@@ -5281,6 +6272,10 @@ class Room {
     const p = this.getPlayer(sellerId);
     if (!p || this.phase !== 'playing') return;
     if (!this.canManageAssets(p)) return this.io.to(this.id).emit('toast', '只能在自己回合挂牌出售车票');
+    if (this.tradeFrozenItem(sellerId, 'ticket')) return this.io.to(this.id).emit('toast', '你的车票正在交易中（已锁定），先结束交易');
+    if (this.auction && this.auction.kind === 'ticket' && this.auction.sellerId === sellerId) {
+      return this.io.to(this.id).emit('toast', '你的车票正在拍卖中，等落槌或先撤拍');
+    }
     const val = Math.round(Number(price));
     if (!Number.isFinite(val) || val <= 0) return this.io.to(this.id).emit('toast', '标价要大于 0');
 
@@ -5379,6 +6374,10 @@ class Room {
     const p = this.getPlayer(sellerId);
     if (!p || this.phase !== 'playing') return;
     if (!this.canManageAssets(p)) return this.io.to(this.id).emit('toast', '只能在自己回合挂牌出售地标凭证');
+    if (this.tradeFrozenItem(sellerId, 'landmark')) return this.io.to(this.id).emit('toast', '你的地标凭证正在交易中（已锁定），先结束交易');
+    if (this.auction && this.auction.kind === 'landmark' && this.auction.sellerId === sellerId) {
+      return this.io.to(this.id).emit('toast', '你的地标凭证正在拍卖中，等落槌或先撤拍');
+    }
     const val = Math.round(Number(price));
     if (!Number.isFinite(val) || val <= 0) return this.io.to(this.id).emit('toast', '标价要大于 0');
 
@@ -5443,6 +6442,798 @@ class Room {
     this.log(`🤝 ${buyer.name} 花 ¥${price} 从 ${seller.name} 手上买下一张「地标凭证 🏛」`, 'good');
     this.fx({ type: 'toast', text: `🏛 ${buyer.name} 买走了 ${seller.name} 的地标凭证`, kind: 'good' });
     this.sendState();
+  }
+
+  /* ---------------- 🔨 拍卖场 ----------------
+     与 🏷 挂牌并列：限时竞价、价高者得。完整口径见文件头「🔨 拍卖场」常量注释。
+     两个通道对同一物品**互斥**：开拍即撤掉它的挂牌，反之亦然（见 startAuction / list*）。
+     ------------------------------------------------------------------------ */
+
+  /** 当前拍卖（没有则 null） */
+  getAuction() {
+    return this.auction;
+  }
+
+  /** 拍卖品的展示名（日志 / 广播用） */
+  auctionTitle(a) {
+    if (!a) return '';
+    if (a.kind === 'deed') return `「${BOARD[a.tile] ? BOARD[a.tile].name : a.tile}」`;
+    if (a.kind === 'ticket') return '「游乐场车票 🎫」';
+    return '「地标凭证 🏛」';
+  }
+
+  /** 拍卖品的图标（前端列表用） */
+  auctionIcon(a) {
+    return a && a.kind === 'ticket' ? '🎫' : a && a.kind === 'landmark' ? '🏛' : '🔨';
+  }
+
+  /** 落槌定时器：endAt 每次出价都会变，所以一律重建而不是复用 */
+  armAuctionTimeout() {
+    if (this.auctionTimer) { clearTimeout(this.auctionTimer); this.auctionTimer = null; }
+    const a = this.auction;
+    if (!a) return;
+    // 还没人出价 → 盯的是「自动撤拍」的 deadline；出过价 → 盯落槌 deadline
+    const target = a.endAt == null ? a.noBidEndAt : a.endAt;
+    const left = Math.max(0, target - Date.now());
+    this.auctionTimer = setTimeout(() => {
+      this.auctionTimer = null;
+      const cur = this.auction;
+      if (!cur) return;
+      if (!cur.leaderId) return this.auctionExpire();     // 一直没人出价 → 自动撤拍（原样退回）
+      this.auctionSettle();
+    }, left + 60);                     // +60ms 兜住「deadline 刚好是现在」的边界
+  }
+
+  /** 挂出去一直没人出价 → 自动撤拍，物品原样退回（不占着「全场 1 场」的名额） */
+  auctionExpire() {
+    const a = this.auction;
+    if (!a || a.leaderId) return;
+    const seller = this.getPlayer(a.sellerId);
+    this.log(`🔨 ${this.auctionTitle(a)}无人出价，拍卖已自动撤回（东西退回${seller ? seller.name : '卖家'}）`, 'info');
+    this.clearAuctionOf(a.sellerId, true);
+    this.io.to(this.id).emit('toast', `🔨 无人出价，${this.auctionTitle(a)}的拍卖已自动撤回`);
+    this.sendState();
+  }
+
+  clearBotBidTimers() {
+    (this.botBidTimers || []).forEach((t) => clearTimeout(t));
+    this.botBidTimers = [];
+  }
+
+  /**
+   * 发起拍卖。kind = 'deed' | 'ticket' | 'landmark'；idx 只有 deed 用。
+   * 与挂牌同一套准入口径（canManageAssets + 地皮无建筑/无抵押），起拍价即保留价。
+   */
+  startAuction(playerId, kind, opts = {}) {
+    this.releaseAuto(playerId);
+    const p = this.getPlayer(playerId);
+    const deny = (msg) => this.io.to(this.id).emit('toast', msg);
+    if (!p || this.phase !== 'playing') return;
+    if (!this.canManageAssets(p)) return deny('只能在自己回合发起拍卖');
+    if (this.auction) return deny('已经有一场拍卖在进行中，等它落槌');
+
+    let base = 0;                     // 参考原价（前端比价用）
+    let tile = null;
+    if (kind === 'deed') {
+      const idx = Number(opts.idx);
+      tile = BOARD[idx];
+      const cell = this.board[idx];
+      if (!tile || !cell) return;
+      if (cell.owner !== playerId) return deny('只能拍卖自己的地产');
+      if (this.tradeFrozenTile(idx)) return deny('这块地正在交易中（已锁定），先结束交易');
+      if (cell.mortgaged) return deny('抵押中的地产要先赎回才能拍卖');
+      if (canBuildOn(tile) && cell.houses > 0) {
+        return deny(tile.type === 'property' ? '要先把这块地上的建筑拆完才能拍卖' : '要先把这条铁路 / 这家公用事业的扩能拆完才能拍卖');
+      }
+      base = tile.price;
+    } else if (kind === 'ticket') {
+      if (!(p.parkTickets > 0)) return deny('你没有可拍卖的游乐场车票');
+      if (this.tradeFrozenItem(playerId, 'ticket')) return deny('你的车票正在交易中（已锁定），先结束交易');
+      base = PARK_TICKET_CASH;
+    } else if (kind === 'landmark') {
+      if (!(p.landmarkCards > 0)) return deny('你没有可拍卖的地标凭证');
+      if (this.tradeFrozenItem(playerId, 'landmark')) return deny('你的地标凭证正在交易中（已锁定），先结束交易');
+      base = LANDMARK_CASH;
+    } else {
+      return;
+    }
+
+    const val = Math.round(Number(opts.start));
+    if (!Number.isFinite(val) || val <= 0) return deny('起拍价要大于 0');
+    if (val > LISTING_MAX) return deny(`起拍价最高 ¥${LISTING_MAX}`);
+
+    // 与挂牌互斥：这一件东西在另一条通道上的挂单先撤掉
+    if (kind === 'deed') this.clearListing(Number(opts.idx));
+    else if (kind === 'ticket') this.clearTicketListing(playerId, true);
+    else this.clearLandmarkListing(playerId, true);
+
+    // 道具拍卖 = 冻结 1 张（与挂牌同一套：撤拍 / 流拍原样归还，成交则归买家）
+    if (kind === 'ticket') p.parkTickets--;
+    else if (kind === 'landmark') p.landmarkCards--;
+
+    const now = Date.now();
+    const a = {
+      id: `a${now}`,
+      kind,
+      tile: kind === 'deed' ? Number(opts.idx) : null,
+      sellerId: playerId,
+      base,
+      start: val,
+      price: val,                     // 无人出价时 = 起拍价，前端据此判断「还没人出价」
+      step: auctionStepOf(val),
+      leaderId: null,
+      bids: [],
+      at: now,
+      endAt: null,                    // 🔨 没落槌 deadline：**有人出第一口价才开始起表**
+      noBidEndAt: now + AUCTION_NOBID_MS,  // 一直没人出价就到点自动撤拍
+      hardEndAt: null,                // 首口价那一刻才设，= 首口 + AUCTION_HARD_MS
+      window: AUCTION_BID_MS,         // 当前这一手的窗口（endAt 为 null 时不生效；出价后固定为 AUCTION_BID_MS）
+    };
+    this.auction = a;
+    this.armAuctionTimeout();
+    this.scheduleBotBids();
+
+    this.log(`🔨 ${p.name} 开拍${this.auctionTitle(a)}：起拍 ¥${val}，等第一口价（${Math.round(AUCTION_NOBID_MS / 1000)} 秒无人出价自动撤拍）`, 'action');
+    // 全屏广播（原先只 emit 了一个前端根本没监听的 'auction:new'，等于零提示）
+    // ⚠️ 字段名不能用 kind —— notifyDeed 的 `...extra` 会盖掉通知类型，所以用 auctionKind。
+    this.fx({ type: 'toast', text: `🔨 ${p.name} 开拍${this.auctionTitle(a)}，起拍 ¥${val}`, kind: 'gold' });
+    this.notifyDeed('auction', p, a.tile, {
+      start: val,
+      auctionKind: kind,
+      item: this.auctionTitle(a),
+      noBidSec: Math.round(AUCTION_NOBID_MS / 1000),
+    });
+    this.sendState();
+  }
+
+  /**
+   * 出价。金额由前端算好传过来，服务端**重新校验一次**（前端的按钮只是建议值）。
+   * 不冻结现金 —— 只校验余额，落槌那一刻才真扣。
+   */
+  auctionBid(bidderId, amount) {
+    this.releaseAuto(bidderId);
+    const a = this.auction;
+    const deny = (msg) => this.io.to(this.id).emit('toast', msg);
+    if (!a || this.phase !== 'playing') return;
+    const b = this.getPlayer(bidderId);
+    if (!b || b.bankrupt || b.left) return;
+    if (b.id === a.sellerId) return deny('这是你自己开的拍');
+    if (a.leaderId === bidderId) return deny('你已经是最高出价者了');
+
+    const floor = a.leaderId ? a.price + a.step : a.start;
+    const val = Math.round(Number(amount));
+    if (!Number.isFinite(val)) return deny('出价不合法');
+    if (val < floor) return deny(`出价不能低于 ¥${floor}`);
+    if (val > LISTING_MAX) return deny(`出价最高 ¥${LISTING_MAX}`);
+    if (b.money < val) return deny(`现金不足，你只有 ¥${b.money}`);
+    // 🎫 车票有持有上限：满仓的人落槌时也拿不到，干脆不让他出价（免得白高兴）
+    if (a.kind === 'ticket' && (b.parkTickets || 0) >= PARK_TICKET_MAX) {
+      return deny(`你的车票已满 ${PARK_TICKET_MAX} 张，拍下也拿不了`);
+    }
+
+    // ⏳ 计时：每一次出价（含第一口）都把落槌倒计时重置回 AUCTION_BID_MS
+    //    —— 「谁加价，谁就把落槌往后推」，不递减（用户 2026-10-19 定：每次出价都是 20s），
+    //    无限拉锯由「首口起 180s 硬上限」兜死。
+    const now = Date.now();
+    const firstBid = !a.leaderId;
+    a.price = val;
+    a.step = auctionStepOf(val);
+    a.leaderId = bidderId;
+    a.bids.push({ pid: bidderId, amount: val, at: now });
+
+    a.window = AUCTION_BID_MS;
+    if (firstBid) a.hardEndAt = now + AUCTION_HARD_MS;   // 硬上限只从第一口算起
+    a.endAt = Math.min(now + a.window, a.hardEndAt);   // 硬上限永远压得住
+    this.armAuctionTimeout();
+    this.scheduleBotBids();           // 真人抬价后人机重新「考虑一下」
+
+    this.log(`🔨 ${b.name} 出价 ¥${val}（${this.auctionTitle(a)}）`, 'action');
+    this.fx({ type: 'toast', text: `🔨 ${b.name} 出价 ¥${val}`, kind: 'info' });
+    this.sendState();
+  }
+
+  /** 卖家撤拍：**只有当还没人出价时**才允许（有人出价就锁定，防止看行情不对耍赖） */
+  auctionCancel(sellerId) {
+    this.releaseAuto(sellerId);
+    const a = this.auction;
+    if (!a || a.sellerId !== sellerId) return;
+    if (a.leaderId) return this.io.to(this.id).emit('toast', '已经有人出价了，不能撤拍');
+    const p = this.getPlayer(sellerId);
+    this.log(`↩️ ${p ? p.name : '卖家'} 撤下了${this.auctionTitle(a)}的拍卖`, 'info');
+    this.clearAuctionOf(sellerId, true);
+    this.sendState();
+  }
+
+  /**
+   * 落槌：价高者得。最高出价者钱不够 → 顺延给次高的（最多顺延 3 层），
+   * 都拿不出来 → 流拍，东西原样退回卖家，不扣任何费用。
+   */
+  auctionSettle() {
+    const a = this.auction;
+    if (!a) return;
+    this.clearBotBidTimers();
+    if (this.auctionTimer) { clearTimeout(this.auctionTimer); this.auctionTimer = null; }
+
+    // 从最高价往回找第一个「还买得起」的人
+    const seen = new Set();
+    const order = a.bids.slice().reverse();
+    let win = null;
+    let checked = 0;
+    for (const bid of order) {
+      if (checked >= 3) break;                     // 最多顺延 3 层，别把整条历史翻一遍
+      if (seen.has(bid.pid)) continue;
+      seen.add(bid.pid);
+      checked++;
+      const cand = this.getPlayer(bid.pid);
+      if (!cand || cand.bankrupt || cand.left) continue;
+      if (cand.id === a.sellerId) continue;
+      if (cand.money < bid.amount) continue;
+      if (a.kind === 'ticket' && (cand.parkTickets || 0) >= PARK_TICKET_MAX) continue;
+      win = { buyer: cand, amount: bid.amount };
+      break;
+    }
+    if (!win) {
+      const seller = this.getPlayer(a.sellerId);
+      // 出过价却还是流拍 = 出价者都拿不出钱（顺延 3 层也没人付得起），文案要区分开
+      const why = a.bids.length ? '出价者现金都不够' : '无人出价';
+      this.log(`🔨 ${this.auctionTitle(a)}流拍：${why} —— 东西退回${seller ? seller.name : '卖家'}`, 'warn');
+      this.io.to(this.id).emit('toast', `🔨 ${this.auctionTitle(a)}流拍（${why}），东西已退回卖家`);
+      this.clearAuctionOf(a.sellerId, true);
+      this.sendState();
+      return;
+    }
+    this.auctionDeal(a, win.buyer, win.amount, a.bids.length > 1 && win.amount !== a.price);
+  }
+
+  /** 真正的成交转移：钱货两清，然后清场 */
+  auctionDeal(a, buyer, price, passed) {
+    const seller = this.getPlayer(a.sellerId);
+    buyer.money -= price;
+    if (seller) seller.money += price;
+    this.fx({ type: 'money', playerId: buyer.id, amount: -price });
+    if (seller) this.fx({ type: 'money', playerId: seller.id, amount: price });
+
+    let extra = '';
+    if (a.kind === 'deed') {
+      const idx = a.tile;
+      const tile = BOARD[idx];
+      this.board[idx].owner = buyer.id;
+      this.board[idx].houses = 0;                  // 开拍时已保证没有建筑
+      const lostLmk = this.board[idx].landmark || 0;
+      this.board[idx].landmark = 0;                // 🏛 地标随易主拆除（与一口价成交同口径）
+      this.clearListing(idx);
+      this.fx({ type: 'bought', tile: idx, playerId: buyer.id });
+      if (lostLmk) extra = `，原有的 ${lostLmk} 层地标随易主拆除`;
+      if (tile.group && ownsFullGroup(this, buyer.id, tile.group)) {
+        this.log(`🎉 ${buyer.name} 集齐了「${GROUPS[tile.group].label}」整个街区！`, 'good');
+        this.notifyDeed('monopoly', buyer, idx, {
+          group: GROUPS[tile.group].label,
+          groupColor: GROUPS[tile.group].color,
+        });
+      }
+    } else if (a.kind === 'ticket') {
+      buyer.parkTickets = (buyer.parkTickets || 0) + 1;
+    } else {
+      buyer.landmarkCards = (buyer.landmarkCards || 0) + 1;
+    }
+
+    this.auction = null;
+    this.log(
+      `🔨 落槌！${buyer.name} 以 ¥${price} 拍下${this.auctionTitle(a)}${extra}${passed ? '（前几位出价者现金不足，顺延成交）' : ''}`,
+      'good'
+    );
+    this.fx({ type: 'toast', text: `🔨 ${buyer.name} 以 ¥${price} 拍下${this.auctionTitle(a)}`, kind: 'good' });
+    this.notifyDeed('auctionDone', buyer, a.kind === 'deed' ? a.tile : null, {
+      amount: price,
+      item: this.auctionTitle(a),
+      auctionKind: a.kind,
+      passed: !!passed,
+      sellerName: seller ? seller.name : '卖家',
+      sellerEmoji: seller ? seller.emoji : '🏷',
+    });
+    if (buyer.isBot && Math.random() < 0.25) {
+      this.botTalk(buyer, ['这块地我要了', '成交！', '好东西，收下了'][Math.floor(Math.random() * 3)]);
+    }
+    this.sendState();
+  }
+
+  /**
+   * 卖家破产 / 被踢 / 退场 / 终局 / 新局时，他开的拍要跟着作废。
+   * refund = true 把冻结的道具还回去（破产用 false：道具随破产清零，还了也白还）。
+   */
+  clearAuctionOf(playerId, refund = false, noBidOnly = false) {
+    const a = this.auction;
+    if (!a || a.sellerId !== playerId) return false;
+    // noBidOnly：只撤「还没人出价」的拍（系统代变卖时用 —— 已经有人出价的让它落槌，卖家正好拿钱还债）
+    if (noBidOnly && a.leaderId) return false;
+    if (refund) {
+      const p = this.getPlayer(playerId);
+      if (p) {
+        if (a.kind === 'ticket') p.parkTickets = Math.min(PARK_TICKET_MAX, (p.parkTickets || 0) + 1);
+        else if (a.kind === 'landmark') p.landmarkCards = (p.landmarkCards || 0) + 1;
+      }
+    }
+    this.clearAuction();
+    return true;
+  }
+
+  /** 无条件下架当前拍卖（不归还道具 —— 调用方自己决定要不要先 refund） */
+  clearAuction() {
+    this.clearBotBidTimers();
+    if (this.auctionTimer) { clearTimeout(this.auctionTimer); this.auctionTimer = null; }
+    this.auction = null;
+  }
+
+  /**
+   * 人机出价：**只拍地皮**，上限 = 原价 × 难度系数（能凑垄断再加成），**封顶原价**。
+   * 车票 / 凭证不参与 —— 沿用挂牌口径，那两样只在真人之间转手。
+   * 出价时机刻意做成「想一下再跟」：早段慢悠悠，最后 10 秒才开始贴身跟价。
+   */
+  scheduleBotBids() {
+    this.clearBotBidTimers();
+    const a = this.auction;
+    if (!a || this.phase !== 'playing' || a.kind !== 'deed') return;
+    const tile = BOARD[a.tile];
+    if (!tile || !tile.price) return;
+    const coef = BOT_BID_CAP[this.difficulty] || BOT_BID_CAP.standard;
+
+    for (const bot of this.players) {
+      if (!bot.isBot || bot.bankrupt || bot.left || bot.id === a.sellerId) continue;
+      if (a.leaderId === bot.id) continue;             // 已经是最高价，等别人来顶
+      let cap = tile.price * coef;
+      if (tile.group && !ownsFullGroup(this, bot.id, tile.group) && this.countInGroup(bot.id, tile.group) > 0) {
+        cap *= BOT_BID_GROUP;                          // 差这一块就凑齐了，愿意多掏点
+      }
+      cap = Math.min(Math.floor(cap), tile.price, bot.money);   // 封顶原价，也封顶自己的现金
+      if (cap <= 0) continue;
+
+      // ⏳ 出价时机：没人出价时 4~16 秒内起头（否则永远不落槌）；有人领先后，倒计时尾段贴身跟价
+      const left = Math.max(0, (a.endAt == null ? a.noBidEndAt : a.endAt) - Date.now());
+      let wait = a.leaderId
+        ? (left < 10000 ? 800 + Math.random() * 2800 : 2000 + Math.random() * 5000)
+        : 4000 + Math.random() * 12000;
+      wait = Math.min(wait, Math.max(400, left - 800));  // 别排在落槌之后
+      const t = setTimeout(() => this.botBid(bot.id, cap), wait);
+      this.botBidTimers.push(t);
+    }
+  }
+
+  /** 人机出一次价：够得着就跟一手（有时多加一档抢，有时只加最小档） */
+  botBid(botId, cap) {
+    const a = this.auction;
+    if (!a || this.phase !== 'playing' || a.kind !== 'deed') return;
+    const bot = this.getPlayer(botId);
+    if (!bot || bot.bankrupt || bot.left || bot.id === a.sellerId || a.leaderId === bot.id) return;
+    const floor = a.leaderId ? a.price + a.step : a.start;
+    if (floor > cap) return;                            // 超出心理价位，不跟
+    const aggro = this.difficulty === 'standard' ? 0.45 : 0.2;
+    const amount = Math.random() < aggro
+      ? Math.min(cap, floor + a.step * (1 + Math.floor(Math.random() * 2)))
+      : floor;
+    this.auctionBid(botId, Math.min(amount, cap));
+  }
+
+  /** 某玩家在某街区持有几块（人机凑垄断判断用） */
+  countInGroup(playerId, group) {
+    return this.board.reduce((n, c, i) => (
+      n + (c.owner === playerId && BOARD[i] && BOARD[i].group === group ? 1 : 0)
+    ), 0);
+  }
+
+  /* ---------------- 🤝 私下交易 ----------------
+     流程：点对方卡片 🤝 → 对方 15s 邀请窗（接受 / 拒绝）→ 双栏交易窗 → 双方 🔒 → **原子**结算。
+     三条铁律（都是踩过坑才写下来的）：
+     1. **清单绝不进公共 state**：state 是整房间广播，放进去等于把「私下」二字作废。
+        内容只走 trade:open / trade:update 定向推给当事人的当前连接（重连在 attachSocket 补推）。
+     2. **锁定 = 冻结**：栏位里的地块 / 道具在锁定期间禁止抵押 / 赎回 / 拆房 / 加盖 / 挂牌 / 拍卖 / 使用
+        （守卫见 tradeFrozenTile / tradeFrozenItem）。不冻结的「锁定」只是骗自己。
+     3. **时间边界只有回合**：交易窗不设倒计时，参与者自己回合结束时整单作废（endTurn 调 clearTrade）；
+        另加一条不显示倒计时的 TRADE_HARD_MS 静默兜底，防双方都不在回合时把资产永久锁死。
+     ---------------------------------------------------------- */
+
+  /** 只发给某个人的当前连接 —— 交易内容不能走房间广播 */
+  emitToPlayer(playerId, ev, payload) {
+    const p = this.getPlayer(playerId);
+    if (!p || !p.socketId) return false;
+    this.io.to(p.socketId).emit(ev, payload);
+    return true;
+  }
+
+  /** 我在交易里的那一栏（没有则 null） */
+  tradeSideOf(playerId) {
+    const t = this.trade;
+    return t ? (t.sides[playerId] || null) : null;
+  }
+
+  /** 交易对手的 id（不在交易里 → null） */
+  tradePartnerOf(playerId) {
+    const t = this.trade;
+    if (!t) return null;
+    return t.aId === playerId ? t.bId : (t.bId === playerId ? t.aId : null);
+  }
+
+  /** 这块地是否被某笔交易锁定（锁定期间冻结） */
+  tradeFrozenTile(idx) {
+    const t = this.trade;
+    if (!t) return null;
+    for (const pid of [t.aId, t.bId]) {
+      const s = t.sides[pid];
+      if (s && s.locked && s.tiles.indexOf(idx) >= 0) return pid;
+    }
+    return null;
+  }
+
+  /** 这个人的某类道具是否被交易锁定（kind: 'ticket' | 'landmark' | 'jail'） */
+  tradeFrozenItem(playerId, kind) {
+    const s = this.tradeSideOf(playerId);
+    if (!s || !s.locked) return false;
+    const n = kind === 'ticket' ? s.tickets : kind === 'landmark' ? s.landmarks : s.jailCards;
+    return (n || 0) > 0;
+  }
+
+  /** 能否参与交易：null = 可以，否则是拒绝理由（前端本地提示也用同一套文案） */
+  tradeBlockReason(p) {
+    if (!p) return '玩家不存在';
+    if (this.phase !== 'playing') return '对局还没开始';
+    if (p.bankrupt) return '已出局';
+    if (p.left) return '已离开房间';
+    if (p.isBot) return '人机不参与私下交易';
+    if (p.auto) return '开着托管，先取消托管';
+    if (!p.connected) return '掉线中';
+    const d = this.pending;
+    if (d && (d.type === 'gamble' || d.type === 'poker')) return '在牌桌上，回棋盘再交易';
+    if (d && d.playerId === p.id) {
+      if (d.type === 'debt') return '先把欠款处理完';
+      if (d.type === 'buy') return '先把买地决定做完';
+      if (d.type === 'build') return '先把加盖决定做完';
+      if (d.type === 'jail') return '先处理监狱的事';
+      return '先把当前待办处理完';
+    }
+    return null;
+  }
+
+  /** 点别人卡片上的 🤝：发一条 15 秒邀请 */
+  tradeInvite(fromId, toId) {
+    this.releaseAuto(fromId);
+    const from = this.getPlayer(fromId);
+    const to = this.getPlayer(toId);
+    const deny = (msg) => this.io.to(this.id).emit('toast', msg);
+    if (!from || !to) return deny('玩家不存在');
+    if (fromId === toId) return deny('不能和自己交易');
+    if (this.tradeAsk) return deny('已经有一条交易邀请在等回音，先等它结束');
+    if (this.trade) return deny('正在谈一笔交易，先结束它');
+    const why = this.tradeBlockReason(from) || this.tradeBlockReason(to);
+    if (why) return deny(why);
+
+    this.tradeAsk = { fromId, toId, endAt: Date.now() + TRADE_INVITE_MS, timer: null };
+    // ⏱ 15 秒没人回应 → 自动作废（两边的 UI 都靠 trade:inviteEnd 收摊）
+    this.tradeAsk.timer = setTimeout(
+      () => this.clearTradeInvite('对方没有回应，交易邀请已过期'),
+      TRADE_INVITE_MS
+    );
+    this.emitToPlayer(toId, 'trade:invite', {
+      fromId, fromName: from.name, fromEmoji: from.emoji, fromColor: from.color,
+      endAt: this.tradeAsk.endAt, ms: TRADE_INVITE_MS,
+    });
+    this.emitToPlayer(fromId, 'trade:inviteSent', { toId, toName: to.name, endAt: this.tradeAsk.endAt, ms: TRADE_INVITE_MS });
+  }
+
+  /** 拆掉邀请（拒绝 / 超时 / 发起方撤回 / 回合结束），通知双方收摊 */
+  clearTradeInvite(reason) {
+    const inv = this.tradeAsk;
+    if (!inv) return false;
+    if (inv.timer) clearTimeout(inv.timer);
+    this.tradeAsk = null;
+    const payload = { reason: reason || '邀请已结束' };
+    this.emitToPlayer(inv.fromId, 'trade:inviteEnd', payload);
+    this.emitToPlayer(inv.toId, 'trade:inviteEnd', payload);
+    return true;
+  }
+
+  /** 被邀请的人点接受 / 拒绝 */
+  tradeReply(playerId, accept) {
+    const inv = this.tradeAsk;
+    if (!inv || inv.toId !== playerId) return;
+    const from = this.getPlayer(inv.fromId);
+    const to = this.getPlayer(playerId);
+    if (!from || !to) return this.clearTradeInvite('对方已离开房间');
+    if (!accept) {
+      this.log(`🤝 ${from.name} 邀请 ${to.name} 交易，被对方拒绝了`, 'info');
+      return this.clearTradeInvite(`${to.name} 拒绝了交易邀请`);
+    }
+    const why = this.tradeBlockReason(from) || this.tradeBlockReason(to);
+    if (why) return this.clearTradeInvite(`现在不能交易：${why}`);
+
+    if (inv.timer) clearTimeout(inv.timer);
+    this.tradeAsk = null;
+    this.tradeSeq++;
+    const blank = () => ({ cash: 0, tiles: [], tickets: 0, landmarks: 0, jailCards: 0, locked: false });
+    this.trade = {
+      id: 'tr' + this.tradeSeq,
+      aId: inv.fromId,
+      bId: inv.toId,
+      sides: { [inv.fromId]: blank(), [inv.toId]: blank() },
+      endAt: Date.now() + TRADE_HARD_MS,
+      timer: null,
+    };
+    // ⏱ 静默兜底（界面不显示）：双方都不在回合、又都挂着不动时，资产不能被锁到进程重启
+    this.trade.timer = setTimeout(() => this.clearTrade('交易开了太久，已自动取消'), TRADE_HARD_MS);
+
+    this.log(`🤝 ${from.name} 和 ${to.name} 开始私下交易`, 'action');
+    this.sendTradeBoth('trade:open');
+    this.sendState();
+  }
+
+  /** 给某人推一份交易视图（重连补推也走这里） */
+  pushTrade(playerId, ev = 'trade:open') {
+    if (!this.trade) return;
+    this.emitToPlayer(playerId, ev, this.tradeView(playerId));
+  }
+
+  sendTradeBoth(ev = 'trade:update') {
+    const t = this.trade;
+    if (!t) return;
+    for (const pid of [t.aId, t.bId]) this.emitToPlayer(pid, ev, this.tradeView(pid));
+  }
+
+  /**
+   * 交易视图。`me` 是看的人 —— 前端靠它区分「我上架的」和「对方上架的」两栏，
+   * 其余字段两边完全一致（含 values 估值，避免两人看到不同的差价）。
+   */
+  tradeView(viewerId) {
+    const t = this.trade;
+    if (!t) return null;
+    const pick = (pid) => {
+      const p = this.getPlayer(pid) || {};
+      return { id: pid, name: p.name, emoji: p.emoji, color: p.color, money: p.money || 0, bankrupt: !!p.bankrupt };
+    };
+    const sA = t.sides[t.aId];
+    const sB = t.sides[t.bId];
+    return {
+      id: t.id,
+      me: viewerId,
+      aId: t.aId,
+      bId: t.bId,
+      players: { [t.aId]: pick(t.aId), [t.bId]: pick(t.bId) },
+      sides: { [t.aId]: { ...sA }, [t.bId]: { ...sB } },
+      values: { [t.aId]: this.tradeValueOf(sA), [t.bId]: this.tradeValueOf(sB) },
+      left: Math.max(0, t.endAt - Date.now()),
+      cashMax: TRADE_CASH_MAX,
+      ticketMax: PARK_TICKET_MAX,
+    };
+  }
+
+  /** 一栏的估值：与 netWorth 同口径（抵押中的地按半价、建筑按投入、地标不计价） */
+  tradeValueOf(s) {
+    if (!s) return 0;
+    let v = s.cash || 0;
+    for (const idx of s.tiles || []) {
+      const tile = BOARD[idx];
+      const cell = this.board[idx] || {};
+      if (!tile) continue;
+      v += cell.mortgaged ? mortgagePrice(tile.price) : tile.price;
+      if (cell.houses > 0) {
+        const lv = tile.type === 'property' ? Math.min(cell.houses, 4) : cell.houses;
+        v += lv * buildCostOf(tile);
+      }
+    }
+    v += (s.tickets || 0) * PARK_TICKET_CASH;
+    v += (s.landmarks || 0) * LANDMARK_CASH;
+    v += (s.jailCards || 0) * JAIL_BAIL;
+    return v;
+  }
+
+  /** 一栏是不是空的（双方都空 = 什么都不发生，用来挡误点锁定） */
+  tradeSideEmpty(s) {
+    return !s || (!s.cash && !s.tiles.length && !s.tickets && !s.landmarks && !s.jailCards);
+  }
+
+  /** 一栏当前还成不成立（现金 / 持有量 / 产权 / 拍卖状态）—— 上架时软校验，锁定时与结算前硬校验 */
+  tradeSideProblem(pid, s) {
+    const p = this.getPlayer(pid);
+    if (!p || p.bankrupt || p.left) return '交易一方已不在局中';
+    if ((s.cash || 0) > p.money) return `${p.name} 的现金不够上架 ¥${s.cash}（现有 ¥${p.money}）`;
+    if ((s.tickets || 0) > (p.parkTickets || 0)) return '车票数量已变化，请重新上架';
+    if ((s.landmarks || 0) > (p.landmarkCards || 0)) return '地标凭证数量已变化，请重新上架';
+    if ((s.jailCards || 0) > (p.jailCards || 0)) return '出狱卡数量已变化，请重新上架';
+    for (const idx of s.tiles || []) {
+      if (!BOARD[idx]) continue;
+      if (this.board[idx].owner !== pid) return `「${BOARD[idx].name}」已不在 ${p.name} 名下`;
+      if (this.auction && this.auction.kind === 'deed' && this.auction.tile === idx) return `「${BOARD[idx].name}」正在拍卖`;
+    }
+    return null;
+  }
+
+  /**
+   * 更新自己那一栏（前端每次点击 / 输入都发全量，服务端做权威裁剪）。
+   * 收到就代表「清单变了」→ **双方一起解锁**：否则「我先锁、你偷偷加东西、再锁」就能偷成交。
+   */
+  tradeSet(playerId, side = {}) {
+    const t = this.trade;
+    const s = this.tradeSideOf(playerId);
+    if (!t || !s) return;
+    const me = this.getPlayer(playerId);
+    if (!me) return this.clearTrade('交易一方已离开房间');
+    if (s.locked) return this.io.to(this.id).emit('toast', '你已锁定清单，先点「解锁」才能改');
+
+    // 现金：夹在 [0, 现有现金]，非法值归零（前端也限了 max，这里只防伪造）
+    s.cash = Math.max(0, Math.min(TRADE_CASH_MAX, Math.floor(Number(side.cash) || 0), me.money));
+    // 地块：只认自己名下、不在拍卖中的；去重
+    const tiles = [];
+    for (const raw of Array.isArray(side.tiles) ? side.tiles : []) {
+      const idx = Math.round(Number(raw));
+      if (!Number.isInteger(idx) || idx < 0 || idx >= BOARD.length) continue;
+      if (this.board[idx].owner !== playerId) continue;
+      if (this.auction && this.auction.kind === 'deed' && this.auction.tile === idx) continue;
+      if (tiles.indexOf(idx) < 0) tiles.push(idx);
+    }
+    s.tiles = tiles;
+    s.tickets = Math.max(0, Math.min(Math.floor(Number(side.tickets) || 0), me.parkTickets || 0));
+    s.landmarks = Math.max(0, Math.min(Math.floor(Number(side.landmarks) || 0), me.landmarkCards || 0));
+    s.jailCards = Math.max(0, Math.min(Math.floor(Number(side.jailCards) || 0), me.jailCards || 0));
+
+    const partnerId = this.tradePartnerOf(playerId);
+    const other = t.sides[partnerId];
+    if (other && other.locked) {
+      other.locked = false;
+      this.emitToPlayer(partnerId, 'toast', '对方改了清单，你的锁定已解除 —— 看一眼再锁');
+    }
+    this.sendTradeBoth('trade:update');
+  }
+
+  /** 锁定 / 解锁自己的栏位；两边都锁定 → 立刻结算 */
+  tradeLock(playerId, on) {
+    const t = this.trade;
+    const s = this.tradeSideOf(playerId);
+    if (!t || !s) return;
+    const partnerId = this.tradePartnerOf(playerId);
+    const other = t.sides[partnerId];
+    if (!on) {
+      s.locked = false;
+      return this.sendTradeBoth('trade:update');
+    }
+    // 双方全空 → 这笔交易什么都不发生，挡住误点
+    if (this.tradeSideEmpty(s) && this.tradeSideEmpty(other)) {
+      return this.io.to(this.id).emit('toast', '双方都还没上架任何东西');
+    }
+    const why = this.tradeSideProblem(playerId, s) || this.tradeSideProblem(partnerId, other);
+    if (why) return this.io.to(this.id).emit('toast', why);
+    s.locked = true;
+    this.log(`🔒 ${(this.getPlayer(playerId) || {}).name} 锁定了自己的交易清单`, 'info');
+    if (t.sides[t.aId].locked && t.sides[t.bId].locked) return this.settleTrade();
+    this.sendTradeBoth('trade:update');
+  }
+
+  /** 一方取消（或发起方撤回邀请） */
+  tradeCancel(playerId) {
+    if (this.tradeAsk && this.tradeAsk.fromId === playerId) {
+      return this.clearTradeInvite('发起方撤回了邀请');
+    }
+    if (this.trade && (this.trade.aId === playerId || this.trade.bId === playerId)) {
+      const p = this.getPlayer(playerId);
+      return this.clearTrade(`${p ? p.name : '一方'} 取消了交易`);
+    }
+  }
+
+  /**
+   * 结算：两边都锁了才走到这里。**中间没有任何 await**，所以不会出现「钱扣了地没过户」。
+   * 结算前把所有能失效的东西再验一遍（现金被花 / 地已易主 / 道具被用），任何一条不过 → 整单作废。
+   */
+  settleTrade() {
+    const t = this.trade;
+    if (!t) return;
+    const A = this.getPlayer(t.aId);
+    const B = this.getPlayer(t.bId);
+    const sA = t.sides[t.aId];
+    const sB = t.sides[t.bId];
+    if (!A || !B) return this.clearTrade('交易一方已离开房间');
+
+    const why = this.tradeSideProblem(t.aId, sA) || this.tradeSideProblem(t.bId, sB);
+    if (why) return this.clearTrade(why);
+    // 🎫 车票上限：换完之后任何一方都不能超仓（与 ticketBuy 同口径）
+    const aTk = (A.parkTickets || 0) - sA.tickets + sB.tickets;
+    const bTk = (B.parkTickets || 0) - sB.tickets + sA.tickets;
+    if (aTk > PARK_TICKET_MAX || bTk > PARK_TICKET_MAX) {
+      return this.clearTrade(`车票最多持有 ${PARK_TICKET_MAX} 张，这笔交易会让一方超仓`);
+    }
+
+    // 先摘交易（解锁 + 拆定时器），再一次性搬运
+    if (t.timer) clearTimeout(t.timer);
+    this.trade = null;
+
+    const dA = sB.cash - sA.cash;                 // A 的净变化
+    A.money += dA;
+    B.money -= dA;
+    if (dA) {
+      this.fx({ type: 'money', playerId: A.id, amount: dA });
+      this.fx({ type: 'money', playerId: B.id, amount: -dA });
+    }
+
+    const lostLandmarks = [];
+    const move = (from, s, to) => {
+      for (const idx of s.tiles) {
+        this.board[idx].owner = to.id;
+        const lmk = this.board[idx].landmark || 0;
+        if (lmk) lostLandmarks.push(`${BOARD[idx].short}×${lmk}`);
+        this.board[idx].landmark = 0;             // 🏛 地标随易主拆除（与挂牌 / 拍卖同口径）
+        this.clearListing(idx);                   // 交易中的地若还挂着牌，一并撤下
+      }
+      if (s.tickets) { from.parkTickets = (from.parkTickets || 0) - s.tickets; to.parkTickets = (to.parkTickets || 0) + s.tickets; }
+      if (s.landmarks) { from.landmarkCards = (from.landmarkCards || 0) - s.landmarks; to.landmarkCards = (to.landmarkCards || 0) + s.landmarks; }
+      if (s.jailCards) { from.jailCards -= s.jailCards; to.jailCards = (to.jailCards || 0) + s.jailCards; }
+    };
+    move(A, sA, B);
+    move(B, sB, A);
+
+    const desc = (s) => {
+      const bits = [];
+      if (s.cash) bits.push(`¥${s.cash}`);
+      if (s.tiles.length) bits.push(s.tiles.map((i) => BOARD[i].short).join('/'));
+      if (s.tickets) bits.push(`🎫车票×${s.tickets}`);
+      if (s.landmarks) bits.push(`🏛凭证×${s.landmarks}`);
+      if (s.jailCards) bits.push(`🎟出狱卡×${s.jailCards}`);
+      return bits.join(' + ');
+    };
+    const lmkNote = lostLandmarks.length ? `；随易主拆除的地标：${lostLandmarks.join('、')}` : '';
+    this.log(
+      `🤝 ${A.name} 与 ${B.name} 完成私下交易 —— ${A.name} 给出 ${desc(sA) || '空'}，` +
+      `${B.name} 给出 ${desc(sB) || '空'}${lmkNote}`,
+      'good'
+    );
+
+    // 收到地的一方才可能「新集齐街区」：两遍都要查，否则租金翻倍了没人知道
+    for (const [p, s] of [[A, sB], [B, sA]]) {
+      const groups = Array.from(new Set(s.tiles.map((i) => BOARD[i].group).filter(Boolean)));
+      for (const g of groups) {
+        if (!ownsFullGroup(this, p.id, g)) continue;
+        this.log(`🎉 ${p.name} 集齐了「${GROUPS[g].label}」整个街区！`, 'good');
+        this.notifyDeed('monopoly', p, s.tiles.find((i) => BOARD[i].group === g), {
+          group: GROUPS[g].label,
+          groupColor: GROUPS[g].color,
+        });
+      }
+    }
+
+    const deal = {
+      ok: true,
+      text: `交易完成 · 你给出 ${desc(sA) || '空'}，收到 ${desc(sB) || '空'}`,
+      aText: `交易完成 · 你给出 ${desc(sA) || '空'}，收到 ${desc(sB) || '空'}`,
+      bText: `交易完成 · 你给出 ${desc(sB) || '空'}，收到 ${desc(sA) || '空'}`,
+    };
+    this.emitToPlayer(A.id, 'trade:end', { ...deal, text: deal.aText });
+    this.emitToPlayer(B.id, 'trade:end', { ...deal, text: deal.bText });
+    this.fx({ type: 'toast', text: `🤝 ${A.name} 与 ${B.name} 完成了一笔私下交易`, kind: 'good' });
+    this.sendState();
+  }
+
+  /**
+   * 作废当前交易（解锁一切）。
+   * `silent` 只给结算内部用 —— 那边已经把事件发完了，再发一遍「交易取消」会自相矛盾。
+   */
+  clearTrade(reason, opts = {}) {
+    const t = this.trade;
+    if (!t) return false;
+    if (t.timer) clearTimeout(t.timer);
+    this.trade = null;
+    if (opts.silent) return true;
+    const payload = { ok: false, reason: reason || '交易已取消' };
+    this.emitToPlayer(t.aId, 'trade:end', payload);
+    this.emitToPlayer(t.bId, 'trade:end', payload);
+    if (reason) this.io.to(this.id).emit('toast', `🤝 ${reason}`);
+    this.sendState();
+    return true;
+  }
+
+  /** 某人出局 / 掉线 / 退场时，把他参与的邀请与交易一起作废 */
+  clearTradeOf(playerId, reason) {
+    const inv = this.tradeAsk;
+    if (inv && (inv.fromId === playerId || inv.toId === playerId)) {
+      this.clearTradeInvite(reason || '对方已离开，邀请已取消');
+    }
+    const t = this.trade;
+    if (t && (t.aId === playerId || t.bId === playerId)) {
+      this.clearTrade(reason || '交易一方已离开，交易取消');
+    }
   }
 
   /* ---------------- 互动：丢番茄 ---------------- */

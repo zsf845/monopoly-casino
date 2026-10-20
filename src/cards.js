@@ -10,7 +10,10 @@
  *
  * ⚠️ 发财车是**唯一带权重**的牌，形状是「浴缸」：最穷 80% / 最富 40% / 「其他人」（身家
  *    接近全场人均的）压到 15%。横轴是**资产的相对占比**（净资产 ÷ 人均净资产，取 log2），
- *    具体见 engine.js 的 `parkBusChance()`。其余牌之间始终等权。
+ *    具体见 engine.js 的 `parkBusChance()`。命运牌里其余牌始终等权。
+ * 🎴 机会牌 2026-10-20 起也有权重（`chanceWeightOf`）：随轮次把票券权重上调、把
+ *    ±50 以内的小额钱卡下调。所以 19%（各 2/21）只是**开局第 1 档**的份额，
+ *    后期票券合计会涨到 45.7%。标记用 `item: true` / `small: true`，别按 type/amount 猜。
  *
  * 「nearest」= 动态目标牌：牌面不写死地点，抽到时才由引擎按玩家当前位置顺行进方向
  * （只向前、不后退）找最近的同类格子，算好后把地名补进 card.text 再播报。
@@ -26,20 +29,21 @@ const CHANCE = [
   { text: '前进到「成都」，去吃顿火锅',        type: 'move', to: 16 },
   { text: '前进到「郑州」，中原腹地走一趟',    type: 'move', to: 21 },
   { text: '后退三格',                          type: 'moveRelative', offset: -3 },
-  { text: '银行向你派发红利 ¥50',              type: 'money', amount: 50 },
+  { text: '银行向你派发红利 ¥50',              type: 'money', amount: 50, small: true },
   { text: '建筑贷款到期，收取 ¥150',           type: 'money', amount: 150 },
   { text: '赢得填字比赛，获得 ¥100',           type: 'money', amount: 100 },
-  { text: '超速罚款，支付 ¥15',                type: 'money', amount: -15 },
-  { text: '看病支出，支付 ¥50',                type: 'money', amount: -50 },
+  { text: '超速罚款，支付 ¥15',                type: 'money', amount: -15, small: true },
+  { text: '看病支出，支付 ¥50',                type: 'money', amount: -50, small: true },
   { text: '房屋大修：每栋房子付 ¥25，每间旅馆付 ¥100', type: 'repairs', house: 25, hotel: 100 },
   { text: '你被推选为董事长，支付每位玩家 ¥50', type: 'payEach', amount: 50 },
   { text: '获得一张「免费出狱卡」',             type: 'freeJail' },
-  { text: '获得一张「游乐场车票」，可在个人信息面板随手使用', type: 'parkTicket' },
-  { text: '园区开业大酬宾，又送你一张「游乐场车票」', type: 'parkTicket' },
-  // 🏛 地标凭证：与车票**同为 2 张**，所以抽中率严格相等（各 2/21 ≈ 9.5%，合计 19%）。
+  { text: '获得一张「游乐场车票」，可在个人信息面板随手使用', type: 'parkTicket', item: true },
+  { text: '园区开业大酬宾，又送你一张「游乐场车票」', type: 'parkTicket', item: true },
+  // 🏛 地标凭证：与车票**同为 2 张**，且同带 `item: true`，所以两者抽中率**严格相等**
+  //    （第 1 档各 2/21 ≈ 9.5%，合计 19%；第 5 档各 ≈ 22.9%）。
   //    存进 `p.landmarkCards`，自己回合对任意一块自有地块使用，该地过路费永久 ×2（可反复叠加）。
-  { text: '获得一张「地标凭证」，可让任意一块自己的地皮永久翻倍', type: 'landmark' },
-  { text: '城市规划局送来一张「地标凭证」',       type: 'landmark' },
+  { text: '获得一张「地标凭证」，可让任意一块自己的地皮永久翻倍', type: 'landmark', item: true },
+  { text: '城市规划局送来一张「地标凭证」',       type: 'landmark', item: true },
   { text: '直接进监狱，不得经过起点',           type: 'jail' }
 ];
 

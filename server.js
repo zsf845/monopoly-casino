@@ -435,10 +435,12 @@ io.on('connection', (socket) => {
   socket.on('gamble:extend', () => withRoom((room) => room.gambleExtend(joined.playerId)));
 
   // 🎡 游乐场 · 选项目（踩中第 20 格后挑 21 点 / 德州扑克）
-  socket.on('casino:pick', (game) => withRoom((room) => room.pickCasino(joined.playerId, game)));
+  socket.on('casino:pick', (game, cap) => withRoom((room) => room.pickCasino(joined.playerId, game, cap)));
 
   // 🃏 游乐场 · 德州扑克：入座 / 弃牌 / 过牌 / 跟注 / 加注（amount=本轮要投到的总额）/ 全下 / 下一手 / 离席 / 散场
-  socket.on('poker:join', () => withRoom((room) => room.pokerJoin(joined.playerId)));
+  socket.on('poker:buyin', () => withRoom((room) => room.pokerBuyInOpen(joined.playerId)));
+  socket.on('poker:buyin:cancel', () => withRoom((room) => room.pokerBuyInCancel(joined.playerId)));
+  socket.on('poker:join', (amount) => withRoom((room) => room.pokerJoin(joined.playerId, amount)));
   socket.on('poker:fold', () => withRoom((room) => room.pokerAction(joined.playerId, 'fold')));
   socket.on('poker:check', () => withRoom((room) => room.pokerAction(joined.playerId, 'check')));
   socket.on('poker:call', () => withRoom((room) => room.pokerAction(joined.playerId, 'call')));
@@ -449,6 +451,8 @@ io.on('connection', (socket) => {
   socket.on('poker:away', (away) => withRoom((room) => room.pokerAway(joined.playerId, away)));
   // 本手观战 / 参战：对标 21 点的 gamble:pass（座位留着，只是这一手不下注）
   socket.on('poker:sitout', (on) => withRoom((room) => room.pokerSitOut(joined.playerId, on)));
+  // ♠ 下把参战 / 👀 下把继续观战：本手已经发牌时不插人，只把人排到下一手
+  socket.on('poker:confirm', (on) => withRoom((room) => room.pokerConfirm(joined.playerId, on !== false)));
   socket.on('poker:begin', () => withRoom((room) => room.pokerBegin(joined.playerId)));
   socket.on('poker:next', () => withRoom((room) => room.pokerNextHand(joined.playerId)));
   socket.on('poker:leave', () => withRoom((room) => room.pokerLeave(joined.playerId)));
@@ -466,6 +470,9 @@ io.on('connection', (socket) => {
   // gm:item 发道具：{ kind: 'ticket'|'landmark', count: ±n, targetId }；不给 targetId 则发给当前回合玩家
   socket.on('gm:item', ({ kind, count, targetId } = {}) =>
     withRoom((room) => room.gmGrantItem(joined.playerId, { kind, count, targetId })));
+  // gm:money 加钱：{ amount: ±n, targetId }；amount 为负即扣钱，不给 targetId 则给当前回合玩家
+  socket.on('gm:money', ({ amount, targetId } = {}) =>
+    withRoom((room) => room.gmAdjustMoney(joined.playerId, { amount, targetId })));
 
   socket.on('build', (idx) => withRoom((room) => room.build(joined.playerId, Number(idx))));
   socket.on('passBuild', () => withRoom((room) => room.passBuild(joined.playerId)));
@@ -488,6 +495,22 @@ io.on('connection', (socket) => {
   socket.on('landmark:list', (price) => withRoom((room) => room.landmarkList(joined.playerId, Number(price))));
   socket.on('landmark:cancel', () => withRoom((room) => room.landmarkCancel(joined.playerId)));
   socket.on('landmark:buy', (sellerId) => withRoom((room) => room.landmarkBuy(joined.playerId, String(sellerId))));
+
+  // 🔨 拍卖场：开拍限自己回合，出价与撤拍不限回合（与挂牌同一套口径）
+  socket.on('auction:start', ({ kind, idx, start } = {}) =>
+    withRoom((room) => room.startAuction(joined.playerId, String(kind), { idx: Number(idx), start: Number(start) })));
+  socket.on('auction:bid', (amount) => withRoom((room) => room.auctionBid(joined.playerId, Number(amount))));
+  socket.on('auction:cancel', () => withRoom((room) => room.auctionCancel(joined.playerId)));
+
+  // 🤝 私下交易：15s 邀请 → 双栏上架 → 双方锁定 → 原子结算
+  //    不限回合（双方同意即成交），时间边界由「参与者自己的回合结束」兜底
+  socket.on('trade:invite', (toId) => withRoom((room) => room.tradeInvite(joined.playerId, String(toId))));
+  socket.on('trade:reply', (accept) => withRoom((room) => room.tradeReply(joined.playerId, accept !== false)));
+  socket.on('trade:set', (side) => withRoom((room) => room.tradeSet(joined.playerId, side || {})));
+  socket.on('trade:lock', (on) => withRoom((room) => room.tradeLock(joined.playerId, on !== false)));
+  socket.on('trade:cancel', () => withRoom((room) => room.tradeCancel(joined.playerId)));
+  // 交易窗关掉 / 刷新页面后重新拉开：清单不在 state 里，必须让服务端补推一份
+  socket.on('trade:sync', () => withRoom((room) => room.pushTrade(joined.playerId)));
 
   socket.on('chat', (text) => withRoom((room) => room.chat(joined.playerId, text)));
   socket.on('player:tomato', (toId, count) => withRoom((room) => room.throwTomato(joined.playerId, toId, count)));
