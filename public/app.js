@@ -222,6 +222,16 @@ function inLiveGame() {
 }
 
 /**
+ * 我在这局是观战者吗？
+ * 服务端把观战者的 id 也当 `playerId` 下发（见 joined 事件），所以 `myId` 有值、但**不在 players 里**：
+ * 所有 `players.find(id === myId)` 自然落空 → 「能不能操作」天然是 false（服务端也会拒）。
+ * 这里只用来决定「哪些按钮要藏、文案怎么写」。
+ */
+function isWatcher() {
+  return !!(S && Array.isArray(S.spectators) && S.spectators.some((s) => s.id === myId));
+}
+
+/**
  * 「这一局已经不在服务器上了」的专用弹窗。
  *
  * 为什么会走到这里：服务端重启过（发版 / 崩溃），而这个房间没能从快照里恢复（或者这局早就散了）。
@@ -317,6 +327,21 @@ $('#btnJoin').onclick = () => {
   });
 };
 
+/**
+ * 👀 进房之后再选择观战：坐下的人一键退到观战席，**座位立刻让出来**（别人能补进来）。
+ * 想再打就点大厅的「🪑 入座参战」，来回切换不会产生新身份（token 不变）。
+ */
+$('#btnSpectate').onclick = () => {
+  const btn = $('#btnSpectate');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  socket.emit('room:spectate', (res) => {
+    btn.disabled = false;
+    if (res && res.error) return toast(res.error, 'bad');
+    toast('👀 已退到观战席，只看不打', 'good');
+  });
+};
+
 $('#codeInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#btnJoin').click(); });
 $('#nameInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#btnCreate').click(); });
 
@@ -330,6 +355,9 @@ function afterEnter(res) {
   $('#lobbyHome').classList.add('hidden');
   $('#lobbyRoom').classList.remove('hidden');
   beep(700, 0.09, 'sine', 0.04);
+  // 坐不进去（满员 / 已开局）时服务端会把我们安排到观战席：说清楚为什么，
+  // 不然玩家会以为自己「加入」了却动不了。
+  if (res.spectator && res.fallback) toast(`${res.fallback}，先给你安排在观战席`, 'bad');
 }
 
 /* 首页「继续上一局」：手动回到存档里的牌桌（自动回房失败时的兜底入口） */
@@ -365,6 +393,20 @@ $('#btnReady').onclick = () => {
 };
 
 $('#btnStart').onclick = () => socket.emit('game:start');
+
+// 🪑 一键入座：观战 → 参战。服务端会重新下发 joined（新 playerId），
+// myId 跟着换，观战视角自动变成玩家视角 —— 这里只负责点一下 + 给个反馈。
+$('#btnSit').onclick = () => {
+  const btn = $('#btnSit');
+  if (btn.disabled) return;
+  btn.disabled = true;                       // 防连点：双击不会坐出两个身份来
+  socket.emit('room:sit', (res) => {
+    btn.disabled = false;
+    if (res && res.error) return toast(res.error, 'bad');
+    beep(660, 0.1, 'sine', 0.05);
+    toast('🪑 已入座，现在可以一起玩了', 'good');
+  });
+};
 $('#btnAddBot').onclick = () => {
   socket.emit('room:addBot');
   beep(520, 0.08, 'sine', 0.04);
@@ -430,12 +472,30 @@ function renderLobby() {
   const humans = count - bots;
   const me = S.players.find((p) => p.id === myId);
   const isHost = S.hostId === myId;
+  const watching = isWatcher();
+  const full = count >= S.maxPlayers;
   $('#btnStart').classList.toggle('hidden', !isHost);
-  $('#btnReady').classList.toggle('hidden', isHost);
+  $('#btnReady').classList.toggle('hidden', isHost || watching);   // 👀 观战者没有「准备」这回事
   $('#btnAddBot').classList.toggle('hidden', !isHost);
-  $('#btnAddBot').disabled = count >= S.maxPlayers;
+  $('#btnAddBot').disabled = full;
+  $('#btnStart').disabled = count < 2;
 
-  // 人机难度：大厅里所有人都看得到，只有房主能改（开局后锁定）
+  // 🪑 一键入座：观战者 + 大厅 + 有空位时亮起来。对局中不显示（座位已经参与结算了）
+  const sitBtn = $('#btnSit');
+  if (sitBtn) {
+    sitBtn.classList.toggle('hidden', !(watching && S.phase === 'lobby'));
+    sitBtn.disabled = full;
+    sitBtn.textContent = full ? '🪑 玩家席已满，只能观战' : '🪑 入座参战';
+  }
+
+  // 👀 反过来：已经坐着的人，大厅里可以退到观战席让出座位（对局中不行）
+  const specBtn = $('#btnSpectate');
+  if (specBtn) specBtn.classList.toggle('hidden', watching || S.phase !== 'lobby');
+
+  // 👀 观战席：一行小字 + 名字，不占座位、不算 8 人上限
+  renderSpectators();
+
+  // 人机难度：大厅里所有人都看得到，只有房主能改（观战者只读）
   const diff = S.difficulty === 'casual' ? 'casual' : 'standard';
   const diffPick = $('#diffPick');
   diffPick.classList.remove('hidden');
@@ -448,9 +508,17 @@ function renderLobby() {
     ? '人机让着玩：不抢地、买地与盖房都看心情'
     : '人机会抢关键地、会加盖';
   $('#btnReady').textContent = me && me.ready ? '取消准备' : '准备';
-  $('#btnStart').disabled = count < 2;
 
-  if (isHost) {
+  if (watching) {
+    const free = S.maxPlayers - count;
+    if (S.phase !== 'lobby') {
+      $('#roomHint').textContent = '👀 这局已经在进行中 —— 全程只看不打，回大厅后就能入座';
+    } else if (free > 0) {
+      $('#roomHint').textContent = `👀 你正在观战 —— 还有 ${free} 个空位，点「入座参战」就能一起玩`;
+    } else {
+      $('#roomHint').textContent = '👀 玩家席已经满了（8 人），这局只能旁观';
+    }
+  } else if (isHost) {
     if (count < 2) {
       $('#roomHint').innerHTML = humans === 1
         ? '一个人也能玩 —— 点「+ 添加人机」马上开局'
@@ -462,6 +530,17 @@ function renderLobby() {
     $('#roomHint').textContent = '等待房主开始游戏';
   }
   $('#readyHint').textContent = `${count}/8 人在房间`;
+}
+
+/** 👀 大厅观战席：没人就整块隐藏（不让空标题占地方） */
+function renderSpectators() {
+  const box = $('#roomSpectators');
+  if (!box) return;
+  const list = (S && S.spectators) || [];
+  box.classList.toggle('hidden', list.length === 0);
+  if (!list.length) { box.innerHTML = ''; return; }
+  box.innerHTML = `<span class="rs-head">👀 观战 ${list.length}</span>`
+    + list.map((s) => `<span class="rs-chip${s.id === myId ? ' me' : ''}">${s.emoji} ${esc(s.name)}</span>`).join('');
 }
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -903,8 +982,6 @@ function renderPlayers() {
         ${cur ? '<span class="tag" style="background:rgba(245,196,81,.2);color:#f5c451">行动中</span>' : ''}
         ${p.isBot ? '<span class="tag bot">🤖 人机</span>' : ''}
         ${p.jail ? `<span class="tag jail">监狱 ${p.jailTurns}/3</span>` : ''}
-        ${p.jailCards > 0 ? `<span class="tag card">出狱卡 ×${p.jailCards}</span>` : ''}
-        ${p.parkTickets > 0 ? `<span class="tag card" title="在道具栏里使用或挂牌">🎫 车票 ×${p.parkTickets}</span>` : ''}
         ${p.loan ? `<span class="tag loan" title="银行贷款，还清前不能再借">🏦 欠 ${fmt(p.loan.amount)}</span>` : ''}
         ${p.shark ? `<span class="tag shark" title="高利贷，2 个回合内必须还清">🦈 欠 ${fmt(p.shark.amount)}</span>` : ''}
         ${p.isHost ? '<span class="tag">房主</span>' : ''}
@@ -915,6 +992,26 @@ function renderPlayers() {
     card.title = '查看资产明细 · 点开可以在里面向 TA 发起 🤝 私下交易';
     card.dataset.pid = p.id;                    // 丢番茄时靠它找到「被砸的是哪张卡」
     card.onclick = () => openPlayerInfo(p.id);
+    list.appendChild(card);
+  });
+
+  /* 👀 观战席：直接接在玩家卡后面，整张卡压灰 + 👀 角标（用户口径：别占顶栏那一排）。
+     不占座次、不算总资产、不可点开 —— 观战者没有资产面板，点开了也是空的。 */
+  (S.spectators || []).forEach((s) => {
+    const card = el('div', 'pcard watching' + (s.id === myId ? ' me' : ''));
+    card.innerHTML = `
+      <div class="pc-head">
+        <div class="pc-av-wrap">
+          <div class="pc-av" style="box-shadow:0 0 0 2px ${s.color || '#94a3b8'}">${s.emoji || '👀'}</div>
+          <i class="pc-seat pc-seat-watch" title="观战中">👀</i>
+        </div>
+        <div class="pc-name">
+          <b>${esc(s.name)}${s.id === myId ? ' ·你' : ''}</b>
+          <span>观战中 · 只看不打</span>
+        </div>
+        <div class="pc-money pc-watch-tag">👀 观战</div>
+      </div>
+    `;
     list.appendChild(card);
   });
 
@@ -1052,9 +1149,6 @@ function playerInfoHtml(id) {
     p.isBot ? '🤖 人机' : '',
     p.isHost ? '房主' : '',
     p.jail ? `🔒 监狱 ${p.jailTurns}/3` : '',
-    p.jailCards > 0 ? `🎟 出狱卡 ×${p.jailCards}` : '',
-    p.parkTickets > 0 ? `🎫 游乐场车票 ×${p.parkTickets}` : '',
-    p.landmarkCards > 0 ? `🏛 地标凭证 ×${p.landmarkCards}` : '',
     p.bankrupt ? '💀 已出局' : '',
     (!p.isBot && !p.connected && !p.left) ? '💤 托管中' : ''
   ].filter(Boolean).join(' · ') || '正常';
@@ -2194,6 +2288,13 @@ function renderActionBar() {
     return;
   }
 
+  // 👀 观战者：一根操作按钮都没有，只报「现在轮到谁」
+  //（终局 / 结算中在上面已经先返回了，这里只剩「正在对局」这一种）
+  if (isWatcher()) {
+    msg(`👀 观战中 · 等待 <b>${esc(cur?.emoji || '')} ${esc(cur?.name || '')}</b> 行动`, 'ab-watch');
+    return;
+  }
+
   if (!myTurn) {
     const debt = S.pending && S.pending.type === 'debt';
     msg(`<span class="pulse-dot"></span> 等待 <b>${esc(cur?.emoji || '')} ${esc(cur?.name || '')}</b> ${debt ? '筹钱…' : '行动…'}`);
@@ -2510,8 +2611,8 @@ function renderChat() {
   const pane = $('#chatList');
   const atBottom = pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 40;
   pane.innerHTML = S.chats.map((c) => `
-    <div class="chat-item${c.id === myId ? ' mine' : ''}">
-      <span class="cn" style="color:${c.color}">${c.emoji} ${esc(c.name)}</span>${esc(c.text)}
+    <div class="chat-item${c.id === myId ? ' mine' : ''}${c.watch ? ' watch' : ''}">
+      <span class="cn" style="color:${c.color}">${c.watch ? '👀 ' : ''}${c.emoji} ${esc(c.name)}</span>${esc(c.text)}
     </div>`).join('');
   if (atBottom) pane.scrollTop = pane.scrollHeight;
 }
@@ -3094,6 +3195,24 @@ function toggleAuto() {
   socket.emit('auto', !me.auto);
 }
 
+/**
+ * 👀 观战视角：藏掉一切「只有玩家才有意义」的入口（道具 / 银行 / 托管）。
+ * 服务端本来就会拒掉这些指令（`withRoom` 的角色守卫），这里纯粹是为了别让人点了个寂寞。
+ * ⚠️ 例外：🎛 GM 调试台**观战者也要能用**（用户 2026-10-21 口径），别再加回这个列表。
+ */
+function syncWatchMode() {
+  const w = isWatcher();
+  $('#game').classList.toggle('watching', w);
+  // 🎛 GM 调试台不藏：观战者也要能用（用户 2026-10-21 口径）。
+  //    它本来就只在 ?gm=1 时可见（html.gm-off 会藏掉），跟参不参战无关。
+  for (const sel of ['#btnItems', '#btnBank', '#btnAuto']) {
+    const b = $(sel);
+    if (b) b.classList.toggle('hidden', w);
+  }
+  const q = $('#btnQuit');
+  if (q) q.textContent = w ? '离开观战' : '退出';
+}
+
 /** 顶栏市场角标：有人在卖就亮一个点（地皮 + 车票 + 地标凭证一起算） */
 function renderMarketDot() {
   const nLand = S && S.listings ? S.listings.length : 0;
@@ -3196,6 +3315,7 @@ function marketHtml() {
   return `
     <h3 class="mc-title">🏷 交易市场</h3>
     <p class="mc-sub">所有人正在出售的资产 · 一口价点「买下」立刻成交，拍卖限时竞价</p>
+    ${isWatcher() ? '<p class="mc-sub mk-watch">👀 观战中只能看 —— 买卖都要有座位。</p>' : ''}
     ${auctionHtml()}
     ${list.length ? `<div class="mk-list">${rows}</div>` : '<p class="mc-sub mk-empty">现在还没有任何人在出售地产</p>'}
     <div class="mk-sec">🎫 车票</div>
@@ -4486,12 +4606,16 @@ function bjDealerRow(g) {
 function gambleHtml() {
   const g = S && S.pending;
   if (!g || g.type !== 'gamble') return '';
-  const me = S.players.find((p) => p.id === myId);
-  if (!me) return '';
+  const me = S.players.find((p) => p.id === myId) || null;
+  // 👀 观战者：myId 是观战席 id，players 里查不到人。以前这里直接 return '' →
+  //    观战者看到的是一个**空白弹窗**（「牌桌看不到」的根因）。现在给一份零资产占位，
+  //    照常渲染牌桌，只在操作区把按钮换成「关闭」。服务端本来也不会给观战者发暗牌。
+  const watching = !me;
+  const meV = me || { money: 0, casino: { wins: 0, open: false }, jail: false };
   const seat = (g.seats || []).find((s) => s.playerId === myId) || null;
   const seated = !!seat;
   const isOwner = seat && seat.playerId === g.ownerId;
-  const limit = Math.max(0, Math.floor(me.money));   // 上限 = 当前现金，实时
+  const limit = Math.max(0, Math.floor(meV.money));   // 上限 = 当前现金，实时
   const minBet = g.minBet || 50;
   const uni = (g.stake == null ? null : g.stake);     // 本桌统一注额（null = 这一把还没人定）
   const lastStake = (g.lastStake == null ? null : g.lastStake);  // 上一把的注额：每把重定，拿它给桌主预填
@@ -4597,7 +4721,7 @@ function gambleHtml() {
         </div>`}
         <div class="bj-quick">${betHint}<br>
           <span data-seathint>${seatOpen
-            ? `🪑 <b>入座倒计时 <span data-seatleft>${Math.ceil(seatLeft / 1000)}</span> 秒</b> —— 这 ${Math.round(seatMs / 1000)} 秒<b>谁都不能开牌</b>，先跟注入座（走完之后：全员表态可提前开，${Math.round((g.ms || 90000) / 1000)} 秒到点自动开）`
+            ? `🪑 <b>入座倒计时 <span data-seatleft>${seatSecTxt}</span> 秒</b> —— 这 ${Math.round(seatMs / 1000)} 秒<b>谁都不能开牌</b>，先跟注入座（走完之后：全员表态可提前开，${Math.round((g.ms || 90000) / 1000)} 秒到点自动开）`
             : idle.length
               ? `正在<b>等待 ${idleNames} 下注</b> —— 全员下注后可开牌，${Math.round((g.ms || 90000) / 1000)} 秒到点自动开（没下注的留座观战）`
               : `${readyCount} 家已跟注 —— 可以开牌了`}</span>
@@ -4686,6 +4810,13 @@ function gambleHtml() {
     }
   }
 
+  // 👀 观战者：牌桌照常看，但所有会下注 / 要牌的按钮一律不给（服务端也会拦）。
+  //    放在最后统一覆盖，省得在上面每个 phase 分支里各写一遍。
+  if (watching) {
+    actions = `<div class="mc-actions"><button class="btn btn-ghost" onclick="bjClose()">关闭</button></div>
+      <div class="bj-quick">👀 你正在观战 —— 只能看，不能入座 / 下注 / 要牌（坐下打的人自己看自己的牌）</div>`;
+  }
+
   // 结算横幅：把「等桌主决定 / 本轮已打完」摆在最显眼处，别让人顺手点了离席
   let notice = '';
   if (g.phase === 'result') {
@@ -4722,7 +4853,7 @@ function gambleHtml() {
         ${bjDealerRow(g)}
         ${(g.seats || []).map((s) => bjSeatRow(g, s)).join('')}
       </div>
-      <div class="bj-meta">🎡 奖池 ${fmt(S.pot)}　·　我的现金 ${fmt(me.money)}</div>
+      <div class="bj-meta">🎡 奖池 ${fmt(S.pot)}　·　${watching ? '👀 观战中' : `我的现金 ${fmt(meV.money)}`}</div>
       <div class="bj-meta">${myProg.open
         ? `领奖：本次踩中已赢 <b>${myProg.wins}/${jp.wins}</b> 把 · 本桌赢够 ${jp.wins} 把领走全部奖池（最多 ${jp.rounds} 把）`
         : `领奖：本次还没踩中游乐场 —— 踩中后从 0 重新数，赢 ${jp.wins} 把领走全部奖池`}
@@ -5294,6 +5425,14 @@ function pkLeave() {
   socket.emit('poker:leave');
   renderBackTableFab();
 }
+/** 👀 观战者收起牌桌窗口：只关窗，不发任何牌桌指令（浮标还能再点开） */
+function pkClose() {
+  pokerDismissed = true;
+  casinoKind = null;
+  stopPokerTicker();
+  closeModal();
+  renderBackTableFab();
+}
 
 // ⛔ 「回棋盘筹钱（pkAway）」已删除（2026-10-19 用户拍板）：
 //    冻结买入后桌上的钱补不进来，牌桌期间棋盘回合也挂起，这个按钮唯一的效果是让人
@@ -5636,7 +5775,14 @@ function pokerHtml() {
       </div>`;
   }
 
-  const left = Math.max(0, (g.deadline || 0) - Date.now());
+  // 👀 观战者（players 里查不到我）：牌桌照常看，但不给入座 / 下注按钮 ——
+  //    前面那些分支是按「玩家」写的，观战者点下去只会被服务端 toast 拒。
+  if (!me) {
+    actions = `<div class="mc-actions"><button class="btn btn-ghost" onclick="pkClose()">关闭</button></div>
+      <div class="bj-quick">👀 你正在观战 —— 只能看，不能入座 / 下注（底牌只有坐下打的人自己看得到）</div>`;
+  }
+
+  const left = Math.min(g.ms || 25000, leftMs(g.deadline));   // ⏱ 服务端时钟 + 封顶
   // 庄家这一手赢走的净额（已记进游乐场奖池）—— 结算时点明钱的去向
   const botPotIn = g.phase === 'result'
     ? (g.results || []).reduce((n, r) => n + (r.potIn || 0), 0)
@@ -5647,7 +5793,7 @@ function pokerHtml() {
       <div class="bj-meta">${g.phase === 'ready'
         ? `等待入座中 · 盲注 ${fmt(g.sb)} / ${fmt(g.bb)} · 奖池 ${fmt(S.pot)}`
         : `第 ${g.handNo}/${g.maxHands} 手 · 盲注 ${fmt(g.sb)} / ${fmt(g.bb)} · 奖池 ${fmt(S.pot)}`}</div>
-      <div class="bj-meta">桌主已赢 <b>${g.ownerWins || 0}/${g.needWins}</b> 手${(g.ownerWins || 0) >= g.needWins ? ' · 已领奖' : ' · 赢满即可领奖池'} · 我的现金 ${fmt(me ? me.money : 0)}</div>
+      <div class="bj-meta">桌主已赢 <b>${g.ownerWins || 0}/${g.needWins}</b> 手${(g.ownerWins || 0) >= g.needWins ? ' · 已领奖' : ' · 赢满即可领奖池'} · ${me ? `我的现金 ${fmt(me.money)}` : '👀 观战中'}</div>
       <div class="bj-timerrow">
         <div class="bj-timer"><span id="pkTimerFill"></span></div>
         <span class="pk-timertext" id="pkTimerText">${Math.ceil(left / 1000)} 秒</span>
@@ -6393,6 +6539,7 @@ socket.on('state', (state) => {
 
   $('#lobby').classList.add('hidden');
   $('#game').classList.remove('hidden');
+  syncWatchMode();                       // 👀 观战者：藏掉道具 / 银行 / 托管 / GM
   if (!boardBuilt) { buildBoard(); }
   requestAnimationFrame(() => { fitBoard(); positionTokens(); });
   syncTopbarVar();                       // 顶栏可能刚从隐藏变可见，量一次真实高度
@@ -6471,6 +6618,14 @@ socket.on('toast', (text) => toast(text, 'bad'));
 socket.on('kicked', () => {
   forgetRoom();
   toast('你已被房主请出房间', 'bad');
+  setTimeout(() => { location.replace(location.pathname); }, 900);
+});
+
+// 👀 房间解散（玩家全走光 / 房间被回收）：观战席一并关闭。
+// 不处理的话观战者会停在一张服务端已经不存在的棋盘上 —— 点什么都没反应，只能自己刷新。
+socket.on('room:closed', ({ reason } = {}) => {
+  forgetRoom();
+  toast(reason || '房间已结束，观战席关闭', 'bad');
   setTimeout(() => { location.replace(location.pathname); }, 900);
 });
 

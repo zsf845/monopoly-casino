@@ -299,15 +299,31 @@ function registerRoom(room) {
   return room;
 }
 
+/**
+ * 没有玩家了 → 把观战者请出去并回收房间（返回是否真的收了）。
+ * 不做这一步的后果很具体：服务端把房间删了、观战者的界面还挂在旧棋盘上，
+ * 点什么都「查无此房」—— 和之前那种「假死」体感一模一样。
+ */
+function closeIfDead(room) {
+  if (room.players.some((p) => !p.left)) return false;
+  room.clearTimers();
+  room.closeSpectators('房间已结束，观战席关闭');
+  rooms.delete(room.id);
+  return true;
+}
+
 // 清理空房间 + 掉线的大厅玩家
 setInterval(() => {
   for (const [code, room] of rooms) {
     room.prune();
     const active = room.players.filter((p) => !p.left);
+    // 一个玩家都没有了 → 立刻收房（顺手把观战席请走，别让他们盯着一局已经不存在的牌局）
+    if (active.length === 0) { closeIfDead(room); continue; }
     const recentlyActive = Date.now() - room.createdAt < 1000 * 60 * 30;
     // 只剩机器人也算空房
-    if ((active.length === 0 || !room.hasHumans()) && !recentlyActive) {
+    if (!room.hasHumans() && !recentlyActive) {
       room.clearTimers();
+      room.closeSpectators('房间已结束，观战席关闭');
       rooms.delete(code);
     }
   }
@@ -338,6 +354,25 @@ io.on('connection', (socket) => {
     room.sendState();
   };
 
+  /**
+   * 👀 观战者入驻：**不碰 players**（座次就是 players 的下标，混进去会带偏一切）。
+   * `playerId` 仍然下发（= 观战者自己的 id），前端拿它当 `myId` 用，
+   * 于是所有 `players.find(id === myId)` 自然落空 —— 这就是「观战视角」的实现方式。
+   */
+  const bindSpectator = (room, sp) => {
+    joined = { code: room.id, spectatorId: sp.id };
+    socket.join(room.id);
+    sp.socketId = socket.id;
+    socket.emit('joined', { roomId: room.id, playerId: sp.id, token: sp.token, spectator: true });
+    room.sendState();
+  };
+
+  /**
+   * 没有玩家了 → 把观战者请出去并回收房间。
+   * 不做这一步的话，服务端已经把房间删了、观战者的界面还挂在旧棋盘上，点什么都「查无此房」。
+   * （定义在模块作用域，server.js 的清理定时器也要用它）
+   */
+
   socket.on('room:create', ({ name, emoji, color, token } = {}, cb) => {
     const code = newCode();
     const room = registerRoom(new Room(code, io));
@@ -361,21 +396,107 @@ io.on('connection', (socket) => {
         // restored：这一局是刚从快照里接回来的（服务端刚重启过）→ 客户端给一句更贴切的提示
         return cb && cb({ ok: true, roomId: room.id, token: exist.token, reconnected: true, restored: !!room.restoredFromSnapshot });
       }
+      // 👀 兜底：token 命中观战席 → 按观战接回来。
+      //    刷新 / 切后台 / 发版重启后客户端都只发 room:join，不额外加事件 —— 观战身份也走这条路。
+      const sp = room.attachSpectator(token, socket.id);
+      if (sp) {
+        bindSpectator(room, sp);
+        return cb && cb({
+          ok: true, roomId: room.id, token: sp.token, spectator: true,
+          reconnected: true, restored: !!room.restoredFromSnapshot,
+        });
+      }
     }
 
     const { player, error } = room.addPlayer({ name, emoji, color, token });
-    if (error) return cb && cb({ error });
+    if (error) {
+      // 坐不进去（满员 / 已经开局）→ 直接安排到观战席，别把人挡在门外。
+      // 「加入房间」对用户就是「进这个房间」，能不能坐下由房间的状态说了算；
+      // 大厅里也随时可以点「👀 观战」主动让座（见 room:spectate）。
+      const sp = room.addSpectator({ name, emoji, token });
+      if (sp.error) return cb && cb({ error: sp.error });
+      bindSpectator(room, sp.spectator);
+      return cb && cb({
+        ok: true, roomId: room.id, token: sp.spectator.token,
+        spectator: true, fallback: error,     // 前端拿这句解释「为什么我进来了却没坐下」
+      });
+    }
     bind(room, player);
     cb && cb({ ok: true, roomId: room.id, token: player.token });
+  });
+
+  /**
+   * 👀 观战席：大厅准备阶段、对局中、终局 —— **全程都能加入**（用户口径）。
+   * 观战者只有两件事能做：收公共视图、聊天；所有玩法指令被 `withRoom` 的角色守卫挡住。
+   */
+  socket.on('room:watch', ({ roomId, name, emoji, token } = {}, cb) => {
+    const room = getRoom(roomId);
+    if (!room) return cb && cb({ error: '房间不存在，请检查房间号' });
+    // 重连：同一个 token 再进来 = 挂回原观战席，不重复占位
+    if (token) {
+      const sp = room.attachSpectator(token, socket.id);
+      if (sp) {
+        bindSpectator(room, sp);
+        return cb && cb({ ok: true, roomId: room.id, token: sp.token, spectator: true, reconnected: true });
+      }
+    }
+    const { spectator, error } = room.addSpectator({ name, emoji, token });
+    if (error) return cb && cb({ error });
+    bindSpectator(room, spectator);
+    cb && cb({ ok: true, roomId: room.id, token: spectator.token, spectator: true });
+  });
+
+  /**
+   * 🪑 一键入座：观战席 → 玩家席（**只有大厅**能坐，见 `sitDownFromSpectator` 的注释）。
+   * 入座后重新 `bind` 一次：`joined` 带新的 playerId（token 不变），前端 `myId` 跟着换，
+   * 观战视角立刻变成玩家视角 —— 不用刷新、也不用重新拿链接进房。
+   */
+  socket.on('room:sit', (_, cb) => {
+    // 兼容两种调用：emit('room:sit') / emit('room:sit', cb)
+    if (typeof _ === 'function') { cb = _; }
+    if (!joined) return cb && cb({ error: '还没进房间' });
+    if (!joined.spectatorId) return cb && cb({ error: '你已经坐在玩家席上了' });
+    const room = getRoom(joined.code);
+    if (!room) return cb && cb({ error: '房间不存在' });
+    const { player, error } = room.sitDownFromSpectator(joined.spectatorId);
+    if (error) return cb && cb({ error });
+    bind(room, player);
+    cb && cb({ ok: true, playerId: player.id, token: player.token });
+  });
+
+  /**
+   * 👀 加入房间之后再选择观战：玩家席 → 观战席（**只有大厅**）。
+   * 身份不变（id / token / 昵称 / 头像全沿用），所以前端 `myId` 不用换，
+   * 只要把 `joined` 的角色从 playerId 改成 spectatorId —— 玩法指令立刻被 `withRoom` 挡住。
+   */
+  socket.on('room:spectate', (_, cb) => {
+    if (typeof _ === 'function') { cb = _; }
+    if (!joined) return cb && cb({ error: '还没进房间' });
+    if (joined.spectatorId) return cb && cb({ error: '你已经在观战席上了' });
+    const room = getRoom(joined.code);
+    if (!room) return cb && cb({ error: '房间不存在' });
+    const { spectator, error } = room.standUpToSpectate(joined.playerId);
+    if (error) return cb && cb({ error });
+    joined = { code: room.id, spectatorId: spectator.id };
+    room.sendState();                     // 座位空出来了，其他人要立刻看到
+    cb && cb({ ok: true, spectator: true, playerId: spectator.id });
   });
 
   socket.on('room:leave', () => {
     if (!joined) return;
     const room = getRoom(joined.code);
-    if (!room) return;
+    if (!room) { joined = null; return; }
+    // 👀 观战者离开：直接从观战席摘掉（不参与玩法，不需要像玩家那样留在名单里等托管）
+    if (joined.spectatorId) {
+      room.markSpectatorDisconnected(joined.spectatorId, true);
+      socket.leave(room.id);
+      if (!closeIfDead(room)) room.sendState();
+      joined = null;
+      return;
+    }
     const result = room.markDisconnected(joined.playerId, true);
     socket.leave(room.id);
-    if (result === 'empty') rooms.delete(room.id);
+    if (result === 'empty') closeIfDead(room);
     else room.sendState();
     joined = null;
   });
@@ -462,17 +583,26 @@ io.on('connection', (socket) => {
   socket.on('room:mode', (mode) => withRoom((room) => room.setMode(joined.playerId, mode)));
 
   // 🎛 GM 调试台（GM 版专用，房间内任何人都能操作；传送一律作用于当前回合玩家）
+  // 👀 **观战者也能用**（用户 2026-10-21 口径）：观战席没有 playerId，给一个只有 name 的
+  //    伪身份去写战报，绝不参与资金 / 产权判定。所以这几个事件都放行 allowWatch。
+  const gmActor = (room) => {
+    if (!joined.spectatorId) return null;
+    const sp = room.getSpectator(joined.spectatorId);
+    return { name: sp ? `👀 ${sp.name}` : '👀 观战者' };
+  };
+  const gmRoom = (fn) => withRoom((room) => fn(room, gmActor(room)), { allowWatch: true });
+
   // gm:dice 可带 targetId：给了就只改该玩家的骰子，不给则改「所有人」的全局设置
   socket.on('gm:dice', ({ d1, d2, lock, targetId } = {}) =>
-    withRoom((room) => room.gmSetDice(joined.playerId, { d1, d2, lock, targetId })));
-  socket.on('gm:tp', (idx) => withRoom((room) => room.gmTeleport(joined.playerId, Number(idx))));
-  socket.on('gm:deck', (ranks) => withRoom((room) => room.gmSetDeck(joined.playerId, ranks)));
+    gmRoom((room, who) => room.gmSetDice(joined.playerId, { d1, d2, lock, targetId }, who)));
+  socket.on('gm:tp', (idx) => gmRoom((room, who) => room.gmTeleport(joined.playerId, Number(idx), who)));
+  socket.on('gm:deck', (ranks) => gmRoom((room, who) => room.gmSetDeck(joined.playerId, ranks, who)));
   // gm:item 发道具：{ kind: 'ticket'|'landmark', count: ±n, targetId }；不给 targetId 则发给当前回合玩家
   socket.on('gm:item', ({ kind, count, targetId } = {}) =>
-    withRoom((room) => room.gmGrantItem(joined.playerId, { kind, count, targetId })));
+    gmRoom((room, who) => room.gmGrantItem(joined.playerId, { kind, count, targetId }, who)));
   // gm:money 加钱：{ amount: ±n, targetId }；amount 为负即扣钱，不给 targetId 则给当前回合玩家
   socket.on('gm:money', ({ amount, targetId } = {}) =>
-    withRoom((room) => room.gmAdjustMoney(joined.playerId, { amount, targetId })));
+    gmRoom((room, who) => room.gmAdjustMoney(joined.playerId, { amount, targetId }, who)));
 
   socket.on('build', (idx) => withRoom((room) => room.build(joined.playerId, Number(idx))));
   socket.on('passBuild', () => withRoom((room) => room.passBuild(joined.playerId)));
@@ -512,18 +642,31 @@ io.on('connection', (socket) => {
   // 交易窗关掉 / 刷新页面后重新拉开：清单不在 state 里，必须让服务端补推一份
   socket.on('trade:sync', () => withRoom((room) => room.pushTrade(joined.playerId)));
 
-  socket.on('chat', (text) => withRoom((room) => room.chat(joined.playerId, text)));
+  // 观战者也能发言（用户口径）：消息带 `watch: true`，前端会加 👀 标识
+  socket.on('chat', (text) =>
+    withRoom((room) => room.chat(joined.spectatorId || joined.playerId, text), { allowWatch: true }));
   socket.on('player:tomato', (toId, count) => withRoom((room) => room.throwTomato(joined.playerId, toId, count)));
 
   socket.on('player:rose', (toId, count) => withRoom((room) => room.throwRose(joined.playerId, toId, count)));
 
-  function withRoom(fn) {
+  function withRoom(fn, { allowWatch = false } = {}) {
     if (!joined) return;
     const room = getRoom(joined.code);
     // 房间没了（最常见：服务端刚发版重启，而这个房间不在快照里）→ 必须出声。
     // 以前这里直接 return，玩家的每次点击都被静默吞掉，界面上毫无反应 —— 那就是「卡死」的体感，
     // 而且从日志里完全看不出发生过什么。现在至少给一条提示，客户端也会把人从旧棋盘里请出来。
     if (!room) return socket.emit('toast', '这个房间已经结束了，请回到首页重新开始');
+    // 👀 观战者只能看和说：所有玩法指令一律拒绝（2 秒内只提示一次，连点不会刷屏）。
+    //    下面每个方法其实也会因为 getPlayer(undefined) 落空而 return，但那是「碰巧安全」——
+    //    显式挡在这里，将来新加方法时不会忘记守卫。聊天走 withRoom(fn, { allowWatch: true })。
+    if (joined.spectatorId && !allowWatch) {
+      const now = Date.now();
+      if (now - (socket.watchToastAt || 0) > 2000) {
+        socket.watchToastAt = now;
+        socket.emit('toast', '👀 观战中只能看，不能操作');
+      }
+      return;
+    }
     try {
       fn(room);
     } catch (err) {
@@ -536,6 +679,12 @@ io.on('connection', (socket) => {
     if (!joined) return;
     const room = getRoom(joined.code);
     if (!room) return;
+    // 👀 观战者掉线：只标掉线，等 prune() 90 秒后清；人回来照样接得上
+    if (joined.spectatorId) {
+      const sp = room.getSpectator(joined.spectatorId);
+      if (sp && sp.socketId === socket.id) room.markSpectatorDisconnected(joined.spectatorId, false);
+      return;
+    }
     // ⚠️ 只有「这条连接正好是他当前那条」才算掉线。
     //    socket.io 每次重连都是新连接，而旧连接的 disconnect 要等 ping 超时（默认 20 秒）才到 ——
     //    弱网重连 / 切后台 / WiFi↔4G / 同 token 多开时，都会出现「新连接已经 join 完、旧连接的
@@ -544,8 +693,7 @@ io.on('connection', (socket) => {
     if (!room.isCurrentSocket(joined.playerId, socket.id)) return;
     const result = room.markDisconnected(joined.playerId, false);
     if (result === 'empty') {
-      room.clearTimers();
-      rooms.delete(room.id);
+      closeIfDead(room);
     } else {
       room.sendState();
     }

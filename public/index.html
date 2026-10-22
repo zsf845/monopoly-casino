@@ -56,7 +56,7 @@
         <button id="btnJoin" class="btn btn-ghost">加入</button>
       </div>
     </div>
-    <p class="hint">把链接发给朋友即可一起玩 · 最多 8 人 · 人不够可以加人机</p>
+    <p class="hint">把链接发给朋友即可一起玩 · 最多 8 人 · 人不够可以加人机<br>进房之后再决定「参战」还是「👀 观战」</p>
   </div>
 
   <div id="lobbyRoom" class="lobby-card hidden">
@@ -68,7 +68,9 @@
           <button id="btnCopyCode" class="mini-btn" title="复制房间号">复制</button>
         </div>
       </div>
-      <button id="btnLeaveRoom" class="mini-btn danger">离开</button>
+      <div class="room-head-btns">
+        <button id="btnLeaveRoom" class="mini-btn danger">离开</button>
+      </div>
     </div>
 
     <div class="room-players-head">
@@ -76,6 +78,8 @@
       <span id="readyHint" class="muted">等待房主开始</span>
     </div>
     <div id="roomPlayers" class="room-players"></div>
+    <!-- 👀 观战席：不占座位、不算 8 人上限，只在这里露一行名字 -->
+    <div id="roomSpectators" class="room-spec hidden"></div>
 
     <div id="diffPick" class="diff-pick hidden">
       <div class="diff-head">
@@ -100,8 +104,12 @@
     </button>
 
     <div class="lobby-actions">
+      <!-- 🪑 一键入座：只有观战者在大厅、且还有空位时才出现（见 renderLobby） -->
+      <button id="btnSit" class="btn btn-primary btn-sit hidden">🪑 入座参战</button>
       <button id="btnReady" class="btn btn-ghost">准备</button>
       <button id="btnStart" class="btn btn-primary">开始游戏</button>
+      <!-- 👀 进房之后再选择观战：坐下的人一键退到观战席，座位立刻让出来 -->
+      <button id="btnSpectate" class="btn btn-watch hidden">👀 观战</button>
     </div>
     <p class="hint" id="roomHint">至少需要 2 名玩家才能开始</p>
   </div>

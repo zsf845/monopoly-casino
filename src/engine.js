@@ -12,6 +12,9 @@ const DICE_MS = Number(process.env.MP_DICE_MS || 900);   // 骰子动画时长
 const HOP_MS = Number(process.env.MP_HOP_MS || 165);     // 棋子每格移动耗时
 const CARD_MS = Number(process.env.MP_CARD_MS || 1500);  // 抽到机会/命运后停留时长（让玩家看清卡面）
 const MAX_PLAYERS = 8;
+// 👀 观战席：**不限人数**（用户口径），但掉线超过这个时长就从名单里清掉 ——
+// 与大厅玩家的 prune 同口径，避免「关掉页面的人」永远挂在观战席上。
+const SPECTATOR_IDLE_MS = 90000;
 const START_MONEY = 1500;
 
 /* ---------------- ⚖️ 座次补偿：首次掷骰的双数概率按出发顺序递增 ----------------
@@ -417,6 +420,10 @@ class Room {
     this.io = io;
     this.phase = 'lobby'; // lobby | playing | ended
     this.players = [];
+    // 👀 观战席：**独立于 players**（座次 = players 的下标，观战者绝不能混进去）。
+    //    结构：{ id, token, name, emoji, color, connected, disconnectedAt, socketId, left, joinedAt }
+    //    观战者只做两件事：收公共视图的 state、发言；一切玩法指令都会被拒（见 server.js 的角色白名单）。
+    this.spectators = [];
     this.board = BOARD.map(() => ({ owner: null, houses: 0, mortgaged: false, landmark: 0 }));
     this.turnIndex = 0;
     this.round = 1;
@@ -663,6 +670,8 @@ class Room {
       board: this.board,
       logs: this.logs.slice(-60),
       chats: this.chats.slice(-60),
+      // 👀 观战席：只给公开身份（没有现金 / 资产 / 座位数），前端用它渲染「围观 N」和判定自己是不是观战者
+      spectators: this.spectators.map((s) => ({ id: s.id, name: s.name, emoji: s.emoji, color: s.color })),
       players: this.players.map((p) => ({
         id: p.id,
         name: p.name,
@@ -812,7 +821,7 @@ class Room {
 
   /* ---------------- 玩家进出 ---------------- */
 
-  addPlayer({ token, name, emoji, color, isBot = false, style = 'balanced' }) {
+  addPlayer({ token, name, emoji, color, isBot = false, style = 'balanced', joinLog }) {
     if (this.phase !== 'lobby') return { error: '游戏已经开始了' };
     const used = this.players.filter((p) => !p.left);
     if (used.length >= MAX_PLAYERS) return { error: '房间已满（最多 8 人）' };
@@ -846,8 +855,151 @@ class Room {
       shark: null            // 🦈 高利贷：amount 从借出起就已含 40% 一次性利息，只数还剩几回合
     };
     this.players.push(player);
-    this.log(`${player.emoji} ${player.name} 加入了房间`, 'join');
+    this.log(joinLog || `${player.emoji} ${player.name} 加入了房间`, 'join');
     return { player };
+  }
+
+  /* ---------------- 👀 观战席 ----------------
+     为什么单独一个数组、而不是给 players 加个 spectator 标记：
+       · `players` 的**下标就是座次**（`turnIndex` / 前端卡条 / 开局洗座全按它取），
+         观战者一旦混进去，人数校验、洗座、AI 代打、netWorth 全会被带偏；
+       · 观战者唯一的特权就是「收公共视图」——`sendState()` 本来就会给非玩家 socket
+         发 `serialize(null)`（见那边的注释），所以这里不需要动广播。
+     ⛔ 别把观战者塞进 players，也别让他们走 addPlayer。 */
+
+  /** 观战者入席。大厅 / 对局中都能进；同一个 token 再进一次 = 重连，不重复占位 */
+  addSpectator({ token, name, emoji } = {}) {
+    if (token) {
+      const exist = this.spectators.find((s) => s.token === token && !s.left);
+      if (exist) return { spectator: exist, reused: true };
+    }
+    // 同一个人开了第二个标签页来围观：给他发一个**独立的观战 token**，
+    // 否则刷新时 `room:join` 会先命中玩家座位（players 优先），观战身份就再也回不来了。
+    const tk = token && !this.players.some((p) => p.token === token && !p.left) ? token : null;
+    const s = {
+      id: nextId(),
+      token: tk || nextId(),
+      name: String(name || '围观群众').slice(0, 10),
+      emoji: emoji || '👀',
+      color: '#94a3b8',           // 中性灰蓝：聊天区里一眼能认出「这是观战的」
+      connected: true,
+      disconnectedAt: null,
+      socketId: null,
+      left: false,
+      joinedAt: Date.now(),
+    };
+    this.spectators.push(s);
+    this.log(`👀 ${s.name} 进入观战席`, 'join');
+    return { spectator: s };
+  }
+
+  getSpectator(id) { return this.spectators.find((s) => s.id === id) || null; }
+
+  /** 观战者重连（刷新 / 切后台）：把连接挂回原观战席，token 是唯一凭据 */
+  attachSpectator(token, socketId) {
+    const s = this.spectators.find((x) => x.token === token && !x.left);
+    if (!s) return null;
+    s.socketId = socketId;
+    s.connected = true;
+    s.disconnectedAt = null;
+    return s;
+  }
+
+  /**
+   * 🪑 一键入座：观战者坐进玩家席（围观转参战）。
+   *
+   * 为什么只在**大厅**开放：座位不是个标签 —— 开局要洗座、发钱、按 `turnIndex` 轮转，
+   * 中途插进来的人既没参与本局的起始资产，也会把座次/名次/托管判断全带歪。
+   * 想玩就等这一局结束（`restart` 回大厅后按钮会自动亮起来）。
+   *
+   * 复用 `addPlayer` 建号，**token 沿用观战 token**：客户端 localStorage 里存的就是它，
+   * 入座之后刷新页面仍然落在这个座位上，不会变成一个新身份。
+   */
+  sitDownFromSpectator(spectatorId) {
+    const s = this.getSpectator(spectatorId);
+    if (!s) return { error: '你不在观战席上，请重新进房间' };
+    if (this.phase !== 'lobby') return { error: '这局已经开始了，等下一局再入座' };
+    const used = this.players.filter((p) => !p.left);
+    if (used.length >= MAX_PLAYERS) return { error: '房间已满（最多 8 人）' };
+
+    const { player, error } = this.addPlayer({
+      token: s.token,
+      name: s.name,
+      // 观战席的默认形象是 👀，坐进玩家席后交给 addPlayer 按座次分配一个
+      emoji: s.emoji && s.emoji !== '👀' ? s.emoji : undefined,
+      joinLog: `🪑 ${s.emoji || '👀'} ${s.name} 从观战席入座，参战了`,
+    });
+    if (error) return { error };
+
+    // 摘掉观战身份（addPlayer 成功后再摘：失败时人还留在观战席上，不能凭空消失）
+    this.spectators = this.spectators.filter((x) => x.id !== spectatorId);
+    return { player };
+  }
+
+  /**
+   * 👀 反过来：已经坐在玩家席上的人退到观战席（「进房之后再选择观战」）。
+   *
+   * 同样只在大厅开放；**座位立刻让出来**（players 少一个，别人能补进来）。
+   * 身份不换人：观战者沿用同一个 id / token / 昵称 / 头像 —— 前端 `myId` 不用动，
+   * 刷新之后 `room:join` 的 token 兜底会把他接回观战席。
+   * 想再打就点「🪑 入座参战」，来回切换不产生新身份。
+   */
+  standUpToSpectate(playerId) {
+    const p = this.getPlayer(playerId);
+    if (!p) return { error: '你不在玩家席上' };
+    if (this.phase !== 'lobby') return { error: '对局中不能改成观战，等这一局打完' };
+
+    // 房主是「第一个在线真人」的动态 getter：他要是唯一的真人，退下去就没人能开局了
+    const others = this.players.filter((x) => !x.left && x.id !== playerId);
+    if (this.hostId === playerId && !others.some((x) => !x.isBot)) {
+      return {
+        error: others.length
+          ? '除了你只有人机，没人能开局 —— 等个真人进来再观战'
+          : '房间里只有你一个人，改成观战房间就散了',
+      };
+    }
+
+    this.players = this.players.filter((x) => x.id !== playerId);   // 大厅里座次会在 start() 重洗
+    const s = {
+      id: p.id,
+      token: p.token,
+      name: p.name,
+      emoji: p.emoji,
+      color: p.color,          // 玩家色：聊天里还是他原来那个颜色，只是名字前多了 👀
+      connected: p.connected,
+      disconnectedAt: null,
+      socketId: p.socketId,
+      left: false,
+      joinedAt: Date.now(),
+    };
+    this.spectators.push(s);
+    this.log(`👀 ${p.name} 退到观战席，座位让出来了`, 'leave');
+    return { spectator: s };
+  }
+
+  /** 观战者掉线 / 主动离开。force=true 直接从名单移除（主动离开），否则只标掉线等 prune 清 */
+  markSpectatorDisconnected(spectatorId, force = false) {
+    const s = this.getSpectator(spectatorId);
+    if (!s) return;
+    s.connected = false;
+    s.disconnectedAt = Date.now();
+    s.socketId = null;
+    if (force) {
+      this.spectators = this.spectators.filter((x) => x.id !== spectatorId);
+      this.log(`👀 ${s.name} 离开了观战席`, 'leave');
+    }
+  }
+
+  /**
+   * 房间要解散了（大厅里玩家全走光 / 房间被回收）：把观战者请出去。
+   * 不做这一步的后果很具体 —— 服务端把房间删了、观战者的界面还挂着旧棋盘，
+   * 点什么都「查无此房」，和之前那种「假死」体感一模一样。
+   */
+  closeSpectators(reason = '房间已解散') {
+    for (const s of this.spectators) {
+      if (s.socketId) this.io.to(s.socketId).emit('room:closed', { reason });
+    }
+    this.spectators = [];
   }
 
   /** 房主添加一名机器人 */
@@ -976,15 +1128,21 @@ class Room {
     return 'ok';
   }
 
-  /** 清理长时间掉线的大厅玩家 */
+  /** 清理长时间掉线的大厅玩家（+ 任何阶段都清理掉线的观战者） */
   prune() {
-    if (this.phase !== 'lobby') return;
     const now = Date.now();
-    const before = this.players.length;
-    this.players = this.players.filter(
-      (p) => p.connected || !p.disconnectedAt || now - p.disconnectedAt < 90000
+    const before = this.players.length + this.spectators.length;
+    // 👀 观战者不参与玩法，掉线就直接清 —— 不需要像玩家那样等「回合结束」这类时机
+    this.spectators = this.spectators.filter(
+      (s) => s.connected || !s.disconnectedAt || now - s.disconnectedAt < SPECTATOR_IDLE_MS
     );
-    return before !== this.players.length;
+    // 玩家只在**大厅**清：对局中掉线的人还占着座位，要靠回合托管把人等回来
+    if (this.phase === 'lobby') {
+      this.players = this.players.filter(
+        (p) => p.connected || !p.disconnectedAt || now - p.disconnectedAt < 90000
+      );
+    }
+    return before !== this.players.length + this.spectators.length;
   }
 
   kick(byId, targetId) {
@@ -1145,6 +1303,8 @@ class Room {
       // socketId 是进程内的连接句柄，重启后必然失效；connected 一律存 false，等玩家自己连回来。
       // token 必须留着 —— 那是玩家重连回座位的唯一凭据。
       players: this.players.map((p) => ({ ...p, socketId: null, connected: false })),
+      // 👀 观战席也入档：发版后他们靠 token 自动回到观战席（旧快照没有这个字段 → 缺省空数组）
+      spectators: this.spectators.map((s) => ({ ...s, socketId: null, connected: false })),
       board: this.board,
       turnIndex: this.turnIndex,
       round: this.round,
@@ -1188,6 +1348,12 @@ class Room {
       ...p,
       socketId: null,
       connected: false,               // 进程刚起来，谁都还没连上
+      disconnectedAt: Date.now(),
+    }));
+    r.spectators = (snap.spectators || []).map((s) => ({
+      ...s,
+      socketId: null,
+      connected: false,
       disconnectedAt: Date.now(),
     }));
     // 旧存档的格子没有 landmark 字段（v1 之前），补 0 —— 不补的话 rentOf 里要到处兜底
@@ -2649,7 +2815,7 @@ class Room {
         : `🎡 ${p.name} 入座了牌桌`,
       watch ? 'info' : 'action'
     );
-    if (watch) this.io.to(this.id).emit('toast', '🔒 你在监狱里 —— 本桌只能观战，不能下注 / 加价');
+    if (watch) this.io.to(this.id).emit('toast', '🔒 你在监狱里 —— 本桌只能观战，不能下注 / 加注');
     this.sendState();
   }
 
@@ -2723,7 +2889,7 @@ class Room {
     if (!p || !g || g.type !== 'gamble' || !seat || g.phase !== 'bet') return;
     // 🔒 监狱里只能观战：定注 / 跟注 / 加价一律不参与（前端按钮也不给，这里是服务端兜底）
     if (this.gambleWatchOnly(p)) {
-      return this.io.to(this.id).emit('toast', '🔒 你在监狱里 —— 这张桌子只能观战，不能下注 / 加价');
+      return this.io.to(this.id).emit('toast', '🔒 你在监狱里 —— 这张桌子只能观战，不能下注 / 加注');
     }
     const limit = this.gambleBetLimit(p);
     if (limit < GAMBLE_MIN_BET) {
