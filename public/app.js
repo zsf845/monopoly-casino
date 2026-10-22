@@ -1162,7 +1162,21 @@ function playerInfoHtml(id) {
     return sum + v;
   }, 0);
   const mortgagedCount = props.filter((x) => x.c.mortgaged).length;
-  // 🍅 丢番茄 / 🌹 送玫瑰：只能对别人，且双方都还在局里；按钮挂在面板右上角，一打开就看得见。
+  // 🎒 道具（2026-10-21 用户口径）：主界面玩家卡底部放不下，统一挪到个人信息面板 ——
+  //    就在「地皮」下面，别人的道具也在这里看（只读，不能替别人使用 / 挂牌）。
+  const itemChips = [
+    tickets ? `<span class="pi-item">🎫 车票 ×${tickets}</span>` : '',
+    landmarks ? `<span class="pi-item">🏛 地标凭证 ×${landmarks}</span>` : '',
+    (p.jailCards || 0) > 0 ? `<span class="pi-item">🎟 出狱卡 ×${p.jailCards}</span>` : '',
+    tkList ? '<span class="pi-item listed" title="正在市场挂牌出售">🎫 1 张挂牌中</span>' : '',
+    lmkList ? '<span class="pi-item listed" title="正在市场挂牌出售">🏛 1 张凭证挂牌中</span>' : ''
+  ].filter(Boolean);
+  const bagHtml = `<div class="pi-group pi-bag">
+      <div class="pi-glabel"><i style="background:#f5c451"></i>🎒 道具${itemChips.length ? `<span>${bagCount} 件</span>` : ''}</div>
+      <div class="pi-list">${itemChips.join('') || '<span class="pi-empty">没有道具</span>'}</div>
+    </div>`;
+
+
   // 冷却期间按钮上直接显示剩余秒数（首帧在这里给，之后由 paintGiftBtns 的 ticker 实时走）。
   // 两套冷却**各自独立**：丢完番茄不影响送玫瑰，反之亦然。
   const me = S.players.find((x) => x.id === myId);
@@ -1203,20 +1217,16 @@ function playerInfoHtml(id) {
     ${canManage && props.length ? '<p class="mc-sub pi-tip">👆 点任意一块地，就能<b>抵押换钱</b>、<b>赎回</b>、<b>拆房</b>、<b>出售（一口价 / 拍卖）</b>或<b>🏛 立地标</b></p>' : ''}
     ${!canManage && props.some((x) => listingOf(x.i)) ? '<p class="mc-sub pi-tip">🏷 带此标记的地正在挂牌出售，点开可以直接买下</p>' : ''}
     ${props.length ? `<div class="pi-groups">${rows}</div>` : '<p class="mc-sub">还没有任何地产</p>'}
+    <div style="margin-top:9px">${bagHtml}</div>
     ${p.id === myId && bagCount > 0
-      ? `<p class="mc-sub pi-tip">🎒 道具：${[
-        tickets ? `🎫 车票 ×${tickets}` : '',
-        landmarks ? `🏛 地标凭证 ×${landmarks}` : '',
-        tkList ? '🎫 1 张挂牌中' : '',
-        lmkList ? '🏛 1 张挂牌中' : ''
-      ].filter(Boolean).join(' · ')} —— 在下方<b>道具栏</b>里使用或挂牌</p>`
+      ? `<p class="mc-sub pi-tip" style="margin-top:8px">👆 车票 / 凭证在下方<b>道具栏</b>里使用或挂牌</p>`
       : ''}
     <div class="mc-actions" style="margin-top:16px">
       ${p.id === myId && !p.bankrupt
         ? `<button class="btn btn-primary" onclick="openItems()" title="车票与地标凭证：使用 / 挂牌出售">🎒 道具栏${bagCount ? ` · ${bagCount}` : ''}</button>`
         : ''}
       ${p.id === myId && !p.bankrupt ? '<button class="btn btn-blue" onclick="openBank()">🏦 银行</button>' : ''}
-      ${(p.id !== myId && !p.bankrupt && !p.left && !p.isBot && S.phase === 'playing')
+      ${(p.id !== myId && !p.bankrupt && !p.left && !p.isBot && S.phase === 'playing' && !isWatcher())
         ? `<button class="btn btn-good" onclick="openTradeInvite('${p.id}')" title="${tradingWith(p.id) ? '回到刚才的交易窗（交易还有效）' : '私下交易：双方各自上架，双方都锁定后成交'}">🤝 ${tradingWith(p.id) ? '返回交易窗' : '私下交易'}</button>`
         : ''}
       <button class="btn btn-primary" onclick="closeModal()">知道了</button>

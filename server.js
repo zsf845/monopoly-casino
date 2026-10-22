@@ -1,7 +1,9 @@
 'use strict';
 
 const path = require('path');
+const fs = require('fs');
 const http = require('http');
+const crypto = require('crypto');
 const express = require('express');
 const { Server } = require('socket.io');
 const { Room, MAX_PLAYERS, SNAPSHOT_VERSION } = require('./src/engine');
@@ -10,6 +12,31 @@ const store = require('./src/store');
 
 const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
+/**
+ * `/status` 的「看完整房间号」口令（可选）。设了它，访问 `/status?k=口令`（或直接
+ * `/api/status?k=口令`）才返回完整房间号；没设 = 这条口子根本不存在，永远是脱敏的。
+ * 口令只比长度 + timingSafeEqual，不做日志。
+ *
+ * 两个来源，环境变量优先：
+ *   1. `MP_STATUS_KEY`（本地 / 能配 env 的环境）；
+ *   2. `data/status-key.txt`（托管平台配不了 env，把口令写文件里随代码一起发）。
+ *      ⚠️ 必须是 `data/` 而不是 `public/` —— `public/` 是静态目录，放那儿等于把口令挂在网上。
+ */
+const STATUS_KEY = (function () {
+  const fromEnv = String(process.env.MP_STATUS_KEY || '').trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const s = fs.readFileSync(path.join(__dirname, 'data', 'status-key.txt'), 'utf8').trim();
+    if (!s) return '';
+    if (s.length > 64 || !/^[\x21-\x7e]+$/.test(s)) {
+      console.warn('[status] data/status-key.txt 的口令不合法（只允许可见 ASCII、≤64 字符），已忽略');
+      return '';
+    }
+    return s;
+  } catch (err) {
+    return '';               // 没有这个文件 = 没配口令，页面永远脱敏
+  }
+})();
 
 const app = express();
 const server = http.createServer(app);
@@ -35,21 +62,36 @@ function maskCode(id) {
   return s ? s[0] + '•'.repeat(s.length - 1) : '—';
 }
 
-/** 给 `/status` 页面用的房间摘要 —— 刻意不含玩家名、不含完整房间号 */
-function roomBrief(r) {
+/** 口令校验。长度不同直接否（timingSafeEqual 要求等长，且顺手挡掉空口令 / 未配置） */
+function statusKeyOk(k) {
+  if (!STATUS_KEY) return false;
+  const a = Buffer.from(String(k == null ? '' : k));
+  const b = Buffer.from(STATUS_KEY);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * 给 `/status` 页面用的房间摘要 —— 刻意不含玩家名。
+ * `withCode` = 口令通过，才下发明文房间号（默认永远脱敏）。
+ * ⛔ 不再有 IP 省份：平台是「EdgeOne → 腾讯云转发 → STGW → 沙箱」多层网关，
+ *    客户端真实 IP 在链路上就被覆盖掉了（本机广东 → 判成山东/山西，且同一台机
+ *    连续两次请求换一个省），做不出来。详见 .workbuddy/memory 2026-10-21。
+ */
+function roomBrief(r, withCode) {
   const act = r.players.filter((p) => !p.left);
+  const humansLive = act.filter((p) => !p.isBot && p.connected);
   return {
-    code: maskCode(r.id),
+    code: withCode ? r.id : maskCode(r.id),
     phase: r.phase,          // lobby | playing | ended
     mode: r.mode,            // classic | casino
     live: r.hasConnectedHuman(),
-    humans: act.filter((p) => !p.isBot && p.connected).length,
+    humans: humansLive.length,
     bots: act.filter((p) => p.isBot).length,
     seated: act.length,
   };
 }
 
-function statusPayload() {
+function statusPayload(withCode) {
   const list = [...rooms.values()];
   const playing = list.filter((r) => r.phase === 'playing');
   // 「正在进行」= 还有一个在线真人。被遗弃的对局（人早关了页面）不算 ——
@@ -62,7 +104,9 @@ function statusPayload() {
     playing: live.length,
     idleGames: playing.length - live.length,   // 进行中但已无人连接（遗弃局，发版不必顾虑）
     humans,
-    list: list.map(roomBrief),  // 房间明细（房间号已脱敏），给 /status 页面用
+    list: list.map((r) => roomBrief(r, !!withCode)),  // 房间明细（默认房间号脱敏），给 /status 页面用
+    full: !!withCode,           // 页面据此提示「已解锁完整房间号」
+    keySet: !!STATUS_KEY,       // 配了口令才提示「可加 ?k=」
     snapEnabled: SNAP_ENABLED,
     boot,                       // 本次启动恢复了几个房间、读的是哪份快照
     snap: SNAP_ENABLED ? store.info() : null,   // 快照落在哪、多新（ageMs=null 表示那个目录还没有文件）
@@ -71,7 +115,8 @@ function statusPayload() {
 /**
  * `/status`：给人看的中文在线情况页（手机友好），每 5 秒自己刷新一次 /api/status。
  * 只想回答一个问题 ——「现在线上有没有人在玩」，所以数据全部脱敏：
- * 房间号只露首字符、不列玩家名。（`/api/status` 仍是给脚本用的 JSON 原样接口）
+ * 房间号只露首字符（配了 `MP_STATUS_KEY` 时可用 `?k=` 看完整），不列玩家名。
+ * （`/api/status` 是同一份数据，给脚本用）
  */
 function statusPage() {
   return `<!DOCTYPE html>
@@ -122,6 +167,8 @@ function statusPage() {
   .more{font-size:12px;color:var(--muted);padding:2px 2px 0}
   .note{margin-top:18px;font-size:11.5px;line-height:1.7;color:var(--muted)}
   .note b{color:#c7d2ea}
+  .note code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;
+    background:rgba(255,255,255,.07);border-radius:4px;padding:1px 5px;color:#c7d2ea}
   .err{color:var(--bad)}
 </style>
 </head>
@@ -151,7 +198,7 @@ function statusPage() {
     <div class="list" id="list"><div class="empty">读取中…</div></div>
 
     <div class="note">
-      每 5 秒自动刷新。<b>房间号只显示首字符</b> —— 这是公开页面，完整房间号会被人拿来直接进你的局。<br>
+      <span id="codeNote">每 5 秒自动刷新。<b>房间号只显示首字符</b> —— 这是公开页面，完整房间号会被人拿来直接进你的局。</span><br>
       「进行中对局」只算<b>还有真人在线</b>的局，人已全掉线的归到「遗弃局」。
     </div>
   </div>
@@ -159,13 +206,20 @@ function statusPage() {
 (function () {
   var PH = { lobby: '等待中', playing: '进行中', ended: '已结束' };
   var MD = { classic: '经典版', casino: '游乐场 21 点' };
+  // 🔑 口令从地址里读：/status?k=xxx → 请求也跟着带上，服务端才下发明文房间号
+  var K = '';
+  try { K = new URLSearchParams(location.search).get('k') || ''; } catch (e) { K = ''; }
   function $(id) { return document.getElementById(id); }
   function pad(n) { return n < 10 ? '0' + n : '' + n; }
   function fmt(t) {
     var d = new Date(t);
     return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
   }
-
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
   function render(d) {
     var on = d.playing > 0;
     $('hero').className = 'hero' + (on ? ' on' : '');
@@ -181,6 +235,11 @@ function statusPage() {
     $('mHumans').className = 'v ' + (d.humans ? 'good' : 'muted');
     $('mPlaying').className = 'v ' + (d.playing ? 'gold' : 'muted');
 
+    $('codeNote').innerHTML = d.full
+      ? '已解锁完整房间号（口令有效）—— 带 <code>?k=</code> 的链接别外发。<b>每 5 秒自动刷新。</b>'
+      : ('每 5 秒自动刷新。<b>房间号只显示首字符</b> —— 这是公开页面，完整房间号会被人拿来直接进你的局。'
+        + (d.keySet ? ' 房主可在地址后加 <code>?k=口令</code> 查看完整。' : ''));
+
     var all = d.list || [];
     // 只列「还有真人在线」的房间 —— 纯机器人 / 人都跑光的局对「有没有人在玩」没意义
     var rows = all.filter(function (r) { return r.live; });
@@ -195,8 +254,8 @@ function statusPage() {
         var mid = (PH[r.phase] || r.phase) + ' · ' + (MD[r.mode] || r.mode || '')
           + (r.bots ? ' · 含 ' + r.bots + ' 机器人' : '');
         return '<div class="row">'
-          + '<span class="code">' + r.code + '</span>'
-          + '<span class="mid">' + mid + '</span>'
+          + '<span class="code">' + esc(r.code) + '</span>'
+          + '<span class="mid">' + esc(mid) + '</span>'
           + '<span class="n">' + r.humans + ' 人</span>'
           + '</div>';
       }).join('') + (others
@@ -208,7 +267,7 @@ function statusPage() {
   }
 
   function tick() {
-    fetch('/api/status', { cache: 'no-store' })
+    fetch('/api/status' + (K ? '?k=' + encodeURIComponent(K) : ''), { cache: 'no-store' })
       .then(function (r) { return r.json(); })
       .then(render)
       .catch(function () {
@@ -224,8 +283,8 @@ function statusPage() {
 </html>`;
 }
 
-app.get('/api/status', (req, res) => res.json(statusPayload()));
-app.get('/healthz', (req, res) => res.json(statusPayload()));
+app.get('/api/status', (req, res) => res.json(statusPayload(statusKeyOk(req.query.k))));
+app.get('/healthz', (req, res) => res.json(statusPayload(false)));   // 探活不需要口令，永远脱敏
 app.get('/status', (req, res) => res.type('html').send(statusPage()));
 
 /** @type {Map<string, Room>} */

@@ -5023,8 +5023,17 @@ class Room {
   /** 设置 / 清除固定点数：d1、d2 为 null 即恢复随机。
    *  targetId 省略 / 空 → 作用于「所有人」（全局，下一个掷骰的人吃）；
    *  传 targetId → 只作用于该玩家（他掷骰 / 监狱掷骰都吃）。 */
-  gmSetDice(playerId, { d1, d2, lock, targetId } = {}) {
-    const p = this.getPlayer(playerId);
+  /**
+   * 🎛 GM 操作人（2026-10-21 用户口径：**观战者也能开调试台**）。
+   * 观战席没有 player 对象，server 会传一个只有 name 的伪身份进来 —— 它**只用来写战报**，
+   * 不参与任何资金 / 产权判定（GM 的作用对象永远是「当前回合玩家」或显式 targetId）。
+   */
+  gmOperator(playerId, actor) {
+    return this.getPlayer(playerId) || (actor && actor.name ? actor : null);
+  }
+
+  gmSetDice(playerId, { d1, d2, lock, targetId } = {}, actor = null) {
+    const p = this.gmOperator(playerId, actor);
     if (!p) return;
     const target = targetId ? this.getPlayer(targetId) : null;
     if (d1 == null || d2 == null) {
@@ -5056,10 +5065,10 @@ class Room {
 
   /** 传送：把当前回合玩家直接挪到 idx 格并触发落点结算（不结算途经 GO 的工资）。
    *  谁点的都行 —— 一律作用于「当前回合玩家」，避免多人联调时互相把棋子挪乱。 */
-  async gmTeleport(playerId, idx) {
+  async gmTeleport(playerId, idx, actor = null) {
     if (this.phase !== 'playing' || this.busy) return;
     const cur = this.currentPlayer();
-    const who = this.getPlayer(playerId);
+    const who = this.gmOperator(playerId, actor);
     const p = cur;
     if (!p || !who) return;
     const target = ((Math.round(Number(idx)) || 0) % BOARD.length + BOARD.length) % BOARD.length;
@@ -5077,8 +5086,8 @@ class Room {
   }
 
   /** 指定 21 点的发牌序列：'A,K,10' 或 ['A','K','10']；留空 = 恢复随机 */
-  gmSetDeck(playerId, ranks) {
-    const p = this.getPlayer(playerId);
+  gmSetDeck(playerId, ranks, actor = null) {
+    const p = this.gmOperator(playerId, actor);
     if (!p) return;
     const list = (Array.isArray(ranks) ? ranks : String(ranks || '').split(/[\s,，、]+/))
       .map((r) => String(r).trim().toUpperCase())
@@ -5100,8 +5109,8 @@ class Room {
   /** 发放 / 回收道具（GM 专用）：kind = 'ticket' | 'landmark'，count 可为负（负数 = 收回）。
    *  targetId 省略 / 空 → 当前回合玩家。
    *  车票故意不受 PARK_TICKET_MAX 限制 —— 调试要看「满仓之后」的行为时得有办法塞进去。 */
-  gmGrantItem(playerId, { kind, count, targetId } = {}) {
-    const who = this.getPlayer(playerId);
+  gmGrantItem(playerId, { kind, count, targetId } = {}, actor = null) {
+    const who = this.gmOperator(playerId, actor);
     if (!who) return;
     const target = (targetId ? this.getPlayer(targetId) : null) || this.currentPlayer();
     if (!target) return;
@@ -5127,8 +5136,8 @@ class Room {
 
   /** 加 / 扣现金（GM 专用）：amount 正数 = 加钱，负数 = 扣钱（最低扣到 0，不会变负数）。
    *  targetId 省略 / 空 → 当前回合玩家。 */
-  gmAdjustMoney(playerId, { amount, targetId } = {}) {
-    const who = this.getPlayer(playerId);
+  gmAdjustMoney(playerId, { amount, targetId } = {}, actor = null) {
+    const who = this.gmOperator(playerId, actor);
     if (!who) return;
     const target = (targetId ? this.getPlayer(targetId) : null) || this.currentPlayer();
     if (!target) return;
@@ -7467,10 +7476,20 @@ class Room {
 
   /* ---------------- 聊天 ---------------- */
 
+  /**
+   * 聊天。👀 观战者也能发言（用户口径）—— 唯一的区别是消息带 `watch: true`，
+   * 前端据此在名字前加「👀」、用中性色显示，免得把围观群众误当成同桌玩家。
+   */
   chat(playerId, text) {
     const p = this.getPlayer(playerId);
-    if (!p || !text) return;
-    const msg = { t: Date.now(), id: p.id, name: p.name, color: p.color, emoji: p.emoji, text: String(text).slice(0, 200) };
+    const s = p ? null : this.getSpectator(playerId);
+    const who = p || s;
+    if (!who || !text) return;
+    const msg = {
+      t: Date.now(), id: who.id, name: who.name, color: who.color, emoji: who.emoji,
+      text: String(text).slice(0, 200),
+      ...(s ? { watch: true } : {}),
+    };
     this.chats.push(msg);
     if (this.chats.length > 200) this.chats.shift();
     this.io.to(this.id).emit('chat', msg);

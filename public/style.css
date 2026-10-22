@@ -879,6 +879,14 @@ input { font-family: inherit; }
 .pi-prop.can::after { content: '›'; margin-left: 4px; opacity: .55; font-weight: 700; }
 .pi-tip { margin: 0 0 10px; }
 .pi-tip b { color: #e7eefc; }
+/* 🎒 道具行：个人信息面板里「地皮」下面那一块。别人的道具也在这里看（只读），
+   主界面玩家卡底部不再摆道具 —— 那里横排一多就换行，卡片高度压不住。 */
+.pi-item {
+  font-size: 11.5px; padding: 4px 9px; border-radius: 7px; white-space: nowrap;
+  background: rgba(245, 196, 81, .12); border: 1px solid rgba(245, 196, 81, .3); color: #f2dfb2;
+}
+.pi-item.listed { border-style: dashed; color: var(--gold); }
+.pi-empty { font-size: 11.5px; color: var(--muted); }
 
 /* ---- 资产操作页（抵押 / 赎回 / 拆房） ---- */
 .am-head { display: flex; align-items: center; gap: 11px; }
