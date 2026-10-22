@@ -648,6 +648,10 @@ class Room {
         shark: { min: SHARK_MIN, max: SHARK_MAX, rate: SHARK_RATE, terms: SHARK_TERMS },
       },
       canRollAgain: this.canRollAgain,
+      // ⏱ 服务端当前时刻：前端拿它校准自己的钟（`srvSkew`）。手机 / 电脑的系统时间常常
+      //    和服务器差好几秒，前端用本机 Date.now() 去减绝对 deadline，差值会原样跑到倒计时上
+      //    （10 秒显示成 12、60 秒显示成 63）。这个字段只做校时，不参与任何判定。
+      now: Date.now(),
       turnDeadline: this.turnDeadline,
       turnMs: this.turnMs,
       turnExtendMs: TURN_EXTEND_MS,

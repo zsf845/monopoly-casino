@@ -61,6 +61,67 @@ const el = (tag, cls, html) => {
   return e;
 };
 
+/* =========================================================
+   ⏱ 服务端时钟校准
+   ---------------------------------------------------------
+   所有倒计时都是「服务端绝对 deadline − 现在」。如果「现在」用本机的 Date.now()，
+   一旦手机 / 电脑的系统时间比服务器快或慢几秒，这个差值就会**原样**跑到屏幕上：
+   10 秒的入座窗显示成 12、13 秒，60 秒的回合显示成 63、62 秒（ceil 让边界再多吃一秒）。
+
+   服务端每帧 state 都带 `now`，收到时记下 `state.now − 本机到达时刻`：
+     · 本机慢 k 秒 → state.now 比本机大 k，这条差值 ≈ k + 单向网络延迟
+     · 单向延迟永远 ≥ 0，所以**取近 60 秒内的最大值**就等于「延迟最小的那次」≈ 真实钟差
+   校准后 `srvNow() = Date.now() + srvSkew`，直接可用服务端的 deadline 相减。
+   冷启动没样本时 srvSkew = 0，退化成原来的行为（不会更差）。
+
+   ⛔ 只给倒计时用。丢番茄 / 送玫瑰的冷却、动画、音效那些是本机自己的计时，
+      走 Date.now() 才对，别一起换掉。
+   ========================================================= */
+const SRV_SKEW_WINDOW_MS = 25000;   // 只信最近 25 秒的样本（手机被系统校时后旧样本要尽快作废）
+// 钟被**往回调**（自动对时 / 手动改时间 / 时区跳变）时，「取最大值」会抱着旧样本不放，得推倒重来。
+// 单向延迟抖动一般不到 1 秒，所以「连续 3 帧都比现值低 1.5 秒以上」判为钟变了、不是网络慢。
+// （反向 —— 钟变慢 —— 不需要这个：取最大值天然会挑到新的、更大的样本。）
+const SRV_SKEW_RESET_MS = 1500;
+const SRV_SKEW_RESET_N = 3;
+let srvSkew = 0;
+let srvSkewSamples = [];            // [{ at, skew }]，按时间顺序进
+let srvSkewLowStreak = 0;
+/** 收到 state 时调用：state.now 是服务端「发这一帧」的时刻 */
+function noteServerClock(state, arrivedAt) {
+  if (!state || typeof state.now !== 'number' || !Number.isFinite(state.now)) return;
+  const skew = state.now - arrivedAt;
+  if (srvSkew !== 0 && skew < srvSkew - SRV_SKEW_RESET_MS) {
+    if (++srvSkewLowStreak >= SRV_SKEW_RESET_N) { srvSkewSamples = []; srvSkewLowStreak = 0; }
+  } else {
+    srvSkewLowStreak = 0;
+  }
+  srvSkewSamples.push({ at: arrivedAt, skew });
+  const cut = arrivedAt - SRV_SKEW_WINDOW_MS;
+  while (srvSkewSamples.length && srvSkewSamples[0].at < cut) srvSkewSamples.shift();
+  let best = -Infinity;
+  for (const s of srvSkewSamples) if (s.skew > best) best = s.skew;
+  srvSkew = best === -Infinity ? 0 : best;
+}
+// 📱 手机切回前台 = 很可能刚被系统校过时（尤其iOS 锁屏期间）：
+//    旧样本一律作废，下一帧 state 直接按新钟重算，别让「少 2 秒」撑满整个样本窗口。
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  srvSkewSamples = [];
+  srvSkewLowStreak = 0;
+});
+/** 服务端时钟的「现在」 */
+function srvNow() { return Date.now() + srvSkew; }/** deadline → 剩余毫秒（按服务端时钟） */
+function leftMs(deadline) { return Math.max(0, (deadline || 0) - srvNow()); }
+/**
+ * deadline → 屏幕上的秒数，并**封顶到总时长**。
+ * 封顶是最后一道保险：就算钟差估偏了、或者服务端多给了几毫秒，10 秒的窗口也绝不会冒出 11、12。
+ */
+function secLeft(deadline, totalMs) {
+  const sec = Math.ceil(leftMs(deadline) / 1000);
+  if (!totalMs) return sec;
+  return Math.min(sec, Math.ceil(totalMs / 1000));
+}
+
 function toast(text, kind = '', ms = 2200) {
   const t = el('div', 'toast ' + kind, text);
   $('#toasts').appendChild(t);
@@ -1326,11 +1387,12 @@ function showTradeInvite(info) {
   card.querySelector('.tr-no').onclick = () => { closeNotice('TRADE'); socket.emit('trade:reply', false); };
   pushNotice(n);
 
-  const endAt = info.endAt || (Date.now() + (info.ms || 15000));
+  const invTotal = info.ms || 15000;
+  const endAt = info.endAt || (srvNow() + invTotal);
   const tick = () => {
     const b = card.querySelector('[data-trinv]');
     if (!b) return;                                   // 卡被关掉了 → 收工
-    const left = Math.max(0, endAt - Date.now());
+    const left = Math.min(invTotal, leftMs(endAt));    // ⏱ 封顶：钟差再大也不会显示成 15.3
     b.textContent = (left / 1000).toFixed(1);
     if (left <= 0) return;                            // 到点由服务端的 trade:inviteEnd 收摊
     n.timer = setTimeout(tick, 100);
@@ -1610,8 +1672,8 @@ function startTradeTurnTicker() {
       if (ext) { ext.disabled = true; ext.title = '托管 / 机器人回合没有倒计时，无法延时'; }
       return;
     }
-    const left = Math.max(0, dl - Date.now());
     const total = S.turnMs || 60000;
+    const left = Math.min(total, leftMs(dl));          // ⏱ 走服务端时钟 + 封顶到总时长
     bar.style.width = Math.max(0, Math.min(100, (left / total) * 100)) + '%';
     bar.classList.toggle('low', left <= 15000);
     if (txt) txt.textContent = `${mine ? '你的回合' : esc(cur.name) + '的回合'} ${Math.ceil(left / 1000)}s`;
@@ -2178,7 +2240,7 @@ function startTurnTicker() {
     const fill = document.getElementById('turnTimerFill');
     const txt = document.getElementById('turnTimerText');
     if (!fill || !txt) { stopTurnTicker(); return; }   // 面板已消失
-    const left = Math.max(0, deadline - Date.now());
+    const left = Math.min(total, leftMs(deadline));     // ⏱ 服务端时钟 + 封顶
     txt.textContent = `剩余 ${Math.ceil(left / 1000)} 秒`;
     fill.style.width = Math.max(0, Math.min(100, (left / total) * 100)) + '%';
     fill.classList.toggle('low', left <= 15000);
@@ -3535,7 +3597,7 @@ function startAucTicker() {
     const noBid = cur.endAt == null;
     const total = noBid ? (S.auctionNoBidMs || 60000) : (cur.window || S.auctionBidMs || 20000);
     const dl = noBid ? cur.noBidEndAt : cur.endAt;
-    const left = Math.max(0, dl - Date.now());
+    const left = Math.min(total, leftMs(dl));       // ⏱ 服务端时钟 + 封顶到当前窗口
     txt.textContent = noBid ? `${Math.ceil(left / 1000)} 秒后撤回` : `${Math.ceil(left / 1000)} 秒`;
     fill.style.width = Math.max(0, Math.min(100, (left / total) * 100)) + '%';
     fill.classList.toggle('low', left <= (noBid ? 15000 : 8000));
@@ -4487,8 +4549,8 @@ function startBjTicker() {
     const fill = document.getElementById('bjTimerFill');
     const txt = document.getElementById('bjTimerText');
     if (!fill || !txt) { stopBjTicker(); return; }
-    const now = Date.now();
-    const left = Math.max(0, g.deadline - now);
+    const now = srvNow();                                // ⏱ 服务端时钟
+    const left = Math.min(total, Math.max(0, g.deadline - now));
     // 🪑 入座窗口**归零的那一刻**：把「入座倒计时」整块换成「等待 N 位玩家下注」。
     //    ⛔ 不能只把秒数刷到 0 就完事 —— 那样按钮会一直挂着「入座倒计时 0 秒」，
     //       要等服务端下一次推 state 才变，玩家会以为卡住了（2026-10-20 用户反馈）。
@@ -4502,7 +4564,8 @@ function startBjTicker() {
     }
     // 🪑 入座倒计时的实时秒数：按钮上和说明行里可能同时有两处，统一刷新
     if (g.seatUntil) {
-      const sec = String(Math.max(0, Math.ceil((g.seatUntil - now) / 1000)));
+      // ⏱ 封顶到入座窗口标称时长（S.gambleSeatMs=10s）：钟差再离谱也不会冒出 12、13 秒
+      const sec = String(secLeft(g.seatUntil, S.gambleSeatMs || 10000));
       document.querySelectorAll('[data-seatleft]').forEach((el) => { el.textContent = sec; });
     }
     txt.textContent = `${Math.ceil(left / 1000)} 秒`;
@@ -4636,7 +4699,9 @@ function gambleHtml() {
   // 🪑 入座倒计时（2026-10-20）：21 点靠「下注入座」，牌桌刚摆好这 10 秒谁都不能开牌 ——
   //    桌主要是能马上开，就等于把还没看到牌桌的人排除在外。
   const seatMs = S.gambleSeatMs || 10000;
-  const seatLeft = Math.max(0, (g.seatUntil || 0) - Date.now());
+  const seatLeft = leftMs(g.seatUntil);
+  // ⏱ 入座秒数封顶到标称时长（10 秒）—— 钟差 / ceil 余量都别让它冒出 11、12
+  const seatSecTxt = secLeft(g.seatUntil, S.gambleSeatMs || 10000);
   const seatOpen = g.phase === 'bet' && seatLeft > 0;
   const idleNames = idle.map((s) => seatName(s.playerId)).join('、');
   // 参战座位（已跟注）
@@ -5029,7 +5094,7 @@ function startPokerTicker() {
     const fill = document.getElementById('pkTimerFill');
     const txt = document.getElementById('pkTimerText');
     if (!fill || !txt) { stopPokerTicker(); return; }
-    const left = Math.max(0, g.deadline - Date.now());
+    const left = Math.min(total, leftMs(g.deadline));   // ⏱ 服务端时钟 + 封顶
     txt.textContent = `${Math.ceil(left / 1000)} 秒`;
     fill.style.width = Math.max(0, Math.min(100, (left / total) * 100)) + '%';
     fill.classList.toggle('low', left <= 8000);
@@ -5039,22 +5104,22 @@ function startPokerTicker() {
       el.textContent = String(Math.ceil(left / 1000));
     });
     if (g.seatUntil) {
-      const seatSec = String(Math.max(0, Math.ceil((g.seatUntil - Date.now()) / 1000)));
+      const seatSec = String(secLeft(g.seatUntil, (S.poker && S.poker.seatMs) || 10000));
       document.querySelectorAll('[data-pkseat]').forEach((el) => { el.textContent = seatSec; });
     }
-    // 💰 「继续入座 · 剩 N 秒」按钮上的买入窗剩余（去筹钱回来的人看这个）
+    // 💰 「继续入座 · 剩 N 秒」按钮上的买入窗剩余（去筹钱回来的人看这个；窗口可延时，不封顶）
     if (g.buyInPending && g.buyInPending[myId]) {
-      const buySec = String(Math.max(0, Math.ceil((g.buyInPending[myId] - Date.now()) / 1000)));
+      const buySec = String(Math.ceil(leftMs(g.buyInPending[myId]) / 1000));
       document.querySelectorAll('[data-pkbuy]').forEach((el) => { el.textContent = buySec; });
     }
     // 🎬 确认窗倒计时（说明行里的数字；到点服务端会推 state 发牌 / 回结算，无需前端翻转）
     if (g.phase === 'confirm' && g.confirmUntil) {
-      const cSec = String(Math.max(0, Math.ceil((g.confirmUntil - Date.now()) / 1000)));
+      const cSec = String(secLeft(g.confirmUntil, (S.poker && S.poker.confirmMs) || 10000));
       document.querySelectorAll('[data-pkconfirm]').forEach((el) => { el.textContent = cSec; });
     }
     // 🎬 入座倒计时归零：解锁桌主的「♠ 开始第 1 手」（别人的入座不受这 10 秒限制，无需翻）
     const flipKey = g.seatUntil ? `${g.tid || 0}:${g.handNo || 0}` : null;
-    if (flipKey && pkSeatFlip !== flipKey && g.phase === 'ready' && Date.now() >= g.seatUntil) {
+    if (flipKey && pkSeatFlip !== flipKey && g.phase === 'ready' && srvNow() >= g.seatUntil) {
       pkSeatFlip = flipKey;
       if (!refreshLiveModal()) flipPokerStartUi();
       return;   // 重绘换掉了计时条元素，这一拍到此为止（refreshLiveModal 会自己重挂 ticker）
@@ -5143,8 +5208,8 @@ function startPickTicker() {
     if (!fill || !txt) { stopPickTicker(); return; }      // 弹窗被顶掉/关掉 → 自动停
     const g = S && S.pending;
     if (!g || g.type !== 'pick' || !g.deadline) { stopPickTicker(); return; }
-    const left = Math.max(0, g.deadline - Date.now());
     const total = Math.max(1, g.ms || 30000);
+    const left = Math.min(total, leftMs(g.deadline));    // ⏱ 服务端时钟 + 封顶
     fill.style.width = Math.max(0, Math.min(100, (left / total) * 100)) + '%';
     fill.classList.toggle('low', left <= 8000);
     txt.textContent = `${Math.ceil(left / 1000)} 秒`;
@@ -5243,12 +5308,12 @@ function stopJoinTicker() { if (joinTicker) { clearInterval(joinTicker); joinTic
 function startJoinTicker() {
   stopJoinTicker();
   // ⏳ 满格时长取「历史最大窗口」：点了延时窗口变长，进度条重新满格往前走，不会一上来就画半截
-  const total = Math.max((S && S.poker && S.poker.buyInMs) || 20000, Math.max(0, joinBuyUntil - Date.now()));
+  const total = Math.max((S && S.poker && S.poker.buyInMs) || 20000, Math.max(0, leftMs(joinBuyUntil)));
   const tick = () => {
     const fill = document.getElementById('pkJoinTimerFill');
     const txt = document.getElementById('pkJoinTimerText');
     if (!fill || !txt) { stopJoinTicker(); return; }
-    const left = Math.max(0, joinBuyUntil - Date.now());
+    const left = leftMs(joinBuyUntil);                  // ⏱ 服务端时钟（joinBuyUntil 也按它算）
     fill.style.width = Math.max(0, Math.min(100, (left / total) * 100)) + '%';
     fill.classList.toggle('low', left <= 5000);
     txt.textContent = `${Math.ceil(left / 1000)} 秒`;
@@ -5305,7 +5370,8 @@ function pkJoinOpen() {
   //    服务端同一口径计时；钱不够点「回棋盘筹钱」+30 秒（发牌时刻跟着顺延）。
   //    💰 已经在买入流程里的人（回去筹钱后又回来）沿用服务端剩下的时间，不重新满格。
   const mineUntil = (g.buyInPending || {})[myId] || 0;
-  joinBuyUntil = mineUntil > Date.now() ? mineUntil : Date.now() + buyMs;
+  // ⚠️ joinBuyUntil 统一按**服务端时钟**记（mineUntil 就是服务端的绝对时刻），别混用本机 Date.now()
+  joinBuyUntil = mineUntil > srvNow() ? mineUntil : srvNow() + buyMs;
   const chips = [100, 200, 300, 500, 1000, 2000, 3000, maxBuy]
     .filter((v, i, a) => v >= minBuy && v <= maxBuy && a.indexOf(v) === i);
   openModal(`
@@ -5378,7 +5444,7 @@ function pkJoinCancel() {
  */
 function pkJoinExtend() {
   const ext = (S && S.poker && S.poker.extendMs) || 30000;
-  joinBuyUntil = Math.max(joinBuyUntil, Date.now()) + ext;
+  joinBuyUntil = Math.max(joinBuyUntil, srvNow()) + ext;
   socket.emit('poker:extend');
   startJoinTicker();
 }
@@ -5477,7 +5543,7 @@ function pokerHtml() {
   const hostBuyIn = g.hostBuyIn == null ? null : g.hostBuyIn;
   const myMaxBuy = Math.floor(Math.min(Math.max(0, myCash), hostBuyIn == null ? Math.max(0, myCash) : hostBuyIn));
   // 正在定买入的人（桌主按钮要灰着等他们，对齐 21 点「开牌（N 人未表态）」）
-  const waiters = Object.keys(g.buyInPending || {}).filter((pid) => (g.buyInPending[pid] || 0) > Date.now());
+  const waiters = Object.keys(g.buyInPending || {}).filter((pid) => (g.buyInPending[pid] || 0) > srvNow());
   const waitNames = waiters.map((pid) => seatName(pid)).join('、');
   const pot = (g.pot || 0) + (g.seats || []).reduce((n, s) => n + (s.bet || 0), 0);
   const bb = g.bb || 20;
@@ -5628,14 +5694,16 @@ function pokerHtml() {
       // ✅ 2026-10-20 二次改版（用户口径）：这 10 秒**只锁「开始第 1 手」按钮**，走完就解锁，
       //    什么时候开由桌主决定；**别人的入座不受它限制**（桌主按开始之前随时能坐进来）。
       //    桌主一直不点 → POKER_START_WAIT_MS 兜底自动开手（ready 阶段回合计时是挂起的，没兜底会卡死）。
-      const seatLeftMs = Math.max(0, (g.seatUntil || 0) - Date.now());
-      const openLeftMs = Math.max(0, (g.deadline || 0) - Date.now());
+      const seatLeftMs = leftMs(g.seatUntil);
+      const openLeftMs = leftMs(g.deadline);
+      // ⏱ 入座秒数封顶到标称 10 秒：钟差修正后仍可能因 ceil / 毫秒余量冒出 11，直接掐死
+      const seatSecTxt = secLeft(g.seatUntil, (S.poker && S.poker.seatMs) || 10000);
       actions = waiters.length
         ? `<div class="mc-actions"><button class="btn btn-ghost btn-wait" disabled title="TA 们正在定买入，牌桌等 TA 确认；TA 可以点「延时」回棋盘筹钱">⏳ 等 ${esc(waitNames)} 定买入 · <b data-pkleft>${Math.ceil(openLeftMs / 1000)}</b> 秒</button></div>
            <div class="bj-quick">牌桌在等 <b>${esc(waitNames)}</b> 确认买入 —— TA 们能点「延时」回棋盘筹钱，筹够了再确认（买入上限 ${hostBuyIn == null ? '无' : fmt(hostBuyIn)}）</div>`
         : seatLeftMs > 0
-          ? `<div class="mc-actions"><button class="btn btn-ghost btn-wait" data-pkstart disabled title="入座倒计时走完才能开手 —— 这 10 秒是留给大家入座的">⏳ 入座倒计时 <b data-pkseat>${Math.ceil(seatLeftMs / 1000)}</b> 秒</button></div>
-           <div class="bj-quick">这 ${Math.round(seatLeftMs / 1000)} 秒里不能开手 —— 走完就能点「开始第 1 手」，<b>等你开手的这段时间别人照样能入座</b>（买入上限 ${hostBuyIn == null ? '无' : fmt(hostBuyIn)}）</div>`
+          ? `<div class="mc-actions"><button class="btn btn-ghost btn-wait" data-pkstart disabled title="入座倒计时走完才能开手 —— 这 10 秒是留给大家入座的">⏳ 入座倒计时 <b data-pkseat>${seatSecTxt}</b> 秒</button></div>
+           <div class="bj-quick">这 ${seatSecTxt} 秒里不能开手 —— 走完就能点「开始第 1 手」，<b>等你开手的这段时间别人照样能入座</b>（买入上限 ${hostBuyIn == null ? '无' : fmt(hostBuyIn)}）</div>`
           : `<div class="mc-actions"><button class="btn btn-blue" data-pkstart onclick="pkBegin()" title="点下去开 10 秒确认窗 —— 其他人各自选参战 / 观战，倒计时结束按各人状态发牌">♠ 开始第 1 手</button></div>
            <div class="bj-quick">入座倒计时已经结束 —— 点「开始」开确认窗（你的状态随之定下，<b>其他人 10 秒内自由切换</b>；<b data-pkleft>${Math.ceil(openLeftMs / 1000)}</b> 秒不点就自动开窗）</div>`;
     } else if (mySeat) {
@@ -5685,7 +5753,7 @@ function pokerHtml() {
     // 🎬 确认窗（2026-10-20 六改）：窗口永远走满 10s —— 不因全员表态提前发牌（点错要留反悔余地），
     //    到点按各人**当时**状态定参战 / 观战。**桌主也能改**（不再锁死），**没有「未选」态**。
     //    ⛔ 文案只讲人话：不摆「还有 N 人没选」这种计数。
-    const cd = `<b data-pkconfirm>${Math.ceil(Math.max(0, ((g.confirmUntil || 0) - Date.now())) / 1000)}</b> 秒后开始`;
+    const cd = `<b data-pkconfirm>${secLeft(g.confirmUntil, (S.poker && S.poker.confirmMs) || 10000)}</b> 秒后开始`;
     const pick = mySeat && mySeat.confirmIn ? '♠ 参战' : '👀 观战';
     if (mySeat && mySeat.confirmLock) {
       actions = `<div class="bj-quick">🎬 这一手你只能观战 —— ${cd}<br>${sitOutHint()}</div>`;
@@ -5945,8 +6013,8 @@ function renderBackTableFab() {
   const tick = () => {
     // ⚠️ pick 阶段的 deadline 会随延时变，必须每次重读 S.pending，不能闭包旧 g
     const cur = (S && S.pending) || g;
-    const left = Math.max(0, (cur.deadline || 0) - Date.now());
-    const sec = Math.ceil(left / 1000);
+    const left = leftMs(cur.deadline);                  // ⏱ 服务端时钟
+    const sec = cur.ms ? secLeft(cur.deadline, cur.ms) : Math.ceil(left / 1000);
     const tag = $('#backTableT');
     if (tag) tag.textContent = cur.deadline ? `${sec}s` : '';
     btn.classList.toggle('low', cur.deadline ? left <= 10000 : false);
@@ -6526,6 +6594,8 @@ socket.on('joined', ({ roomId: rid, playerId, token }) => {
 let lastAuto = false;      // 上一帧的托管状态，用来提示「已开启 / 已接管」
 
 socket.on('state', (state) => {
+  const arrivedAt = Date.now();
+  noteServerClock(state, arrivedAt);   // ⏱ 先校时，再让后面所有倒计时用 srvNow()
   const prevPhase = S && S.phase;
   S = state;
   if (state.id) rememberRoom(state.id);      // 任何一次状态同步都顺手把房间号存档
