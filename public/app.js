@@ -4752,7 +4752,7 @@ function gambleHtml() {
     if (seated && jailed) {
       // 监狱观战座：整块下注 UI 全部收起，只留「离席 / 关闭」
       actions = `
-        <div class="bj-watch">🔒 你在监狱里 —— 本桌只能观战，不能下注 / 跟注 / 加价</div>
+        <div class="bj-watch">🔒 你在监狱里 —— 本桌只能观战，不能下注 / 跟注 / 加注</div>
         <div class="mc-actions">
           ${leaveBtn(false)}
           <button class="btn btn-ghost" onclick="bjClose()">关闭</button>
@@ -4775,7 +4775,12 @@ function gambleHtml() {
         : (uni != null
           ? Math.min(uni, limit)
           : (isOwner && lastStake ? Math.min(lastStake, limit) : ''));
+      // 🎯 「加注到」的开关（2026-10-21 用户口径）：跟注有专门的「跟注」按钮，
+      //    这颗按钮只负责**把全桌注额抬上去** —— 输入额没有超过当前注额就一直是灰的，
+      //    只有「自己想加注」时才点得动。以前只要不比注额低就能点，点下去等于跟注，语义很含糊。
+      const raiseLocked = uni != null && !(Math.floor(Number(prefill)) > uni);
       const betLocked = broke || lockBet || tooPoor;
+      const betBtnLocked = betLocked || raiseLocked;
       // 操作区下方那行说明，按当前处境挑一句最贴切的（只留当下该做什么）
       let betHint;
       if (lockBet) {
@@ -4786,7 +4791,7 @@ function gambleHtml() {
         betHint = `已跟注 <b>${fmt(seat.stake)}</b>`
           + (seat.stake > limit
             ? `，但现金只剩 <b>${fmt(limit)}</b> —— 开牌时会被转成观战，快去筹钱`
-            : ' —— 想加价就改上面的数字（下过注，这一把不能旁观、也不能离席）');
+            : ' —— 想抬注就把上面的数字改大，再点「加注到」（下过注，这一把不能旁观、也不能离席）');
       } else if (broke) {
         betHint = `现金只剩 ${fmt(limit)}，凑够 <b>${fmt(minBet)}</b> 才能下注 —— 点「回棋盘筹钱」抵押 / 拆房 / 挂牌 / 贷款都行`;
       } else if (tooPoor) {
@@ -4798,19 +4803,19 @@ function gambleHtml() {
         betHint = `你是桌主 —— <b>这一把的注额由你定</b>（下限 ${fmt(minBet)}，上限 ${fmt(limit)} = 现金）`
           + (lastStake ? `；上把 <b>${fmt(lastStake)}</b> 已填好，沿用就点「定注」` : '');
       } else {
-        betHint = `跟注 <b>${fmt(uni)}</b> 参战；不押就点「本把旁观」`;
+        betHint = `点「跟注 <b>${fmt(uni)}</b>」参战；想抬注就改数字点「加注到」；不押点「本把旁观」`;
       }
       actions = `
         <div class="bj-quick">本桌统一注额：<b>${uni == null
             ? (isOwner ? '这一把还没定 —— 你来定' : `这一把还没定 —— 等 ${esc(ownerName)} 定`)
             : fmt(uni)}</b>${uni == null
             ? (isOwner ? `　下限 ${fmt(minBet)} / 上限 ${fmt(limit)}` : '')
-            : (tooPoor ? '　全场一致；你现金不够，先筹钱或本把旁观' : '　全场一致；点「跟注」，或加价把全桌抬上去')}</div>
+            : (tooPoor ? '　全场一致；你现金不够，先筹钱或本把旁观' : '　全场一致；跟注点「跟注」，加注就把上面的数字改大')}</div>
         <div class="bj-betrow">
           <input id="bjAmount" class="bj-input" type="number" inputmode="numeric" min="${minBet}" max="${limit}"
-                 value="${prefill}"
+                 value="${prefill}" oninput="bjRaiseCheck()"
                  placeholder="${uni == null ? minBet : Math.min(uni, limit)}"${betLocked ? ' disabled' : ''}>
-          <button class="btn btn-blue" onclick="bjBet()"${betLocked ? ' disabled' : ''}>${uni == null ? '定注' : '加价'}</button>
+          <button id="bjBetBtn" class="btn btn-blue" onclick="bjBet()"${betBtnLocked ? ' disabled' : ''}>${uni == null ? '定注' : '加注到'}</button>
           ${(uni != null && !called && !tooPoor)
             ? `<button class="btn btn-primary" onclick="bjCall()">跟注 ${fmt(uni)}</button>`
             : ''}
@@ -4828,7 +4833,7 @@ function gambleHtml() {
         <div class="mc-actions">
           ${isOwner
             ? (seatOpen
-              ? `<button data-seatbtn class="btn btn-ghost btn-wait" disabled title="入座倒计时走完才能开牌 —— 谁都不能提前，也不能延时">⏳ 入座倒计时 <b data-seatleft>${Math.ceil(seatLeft / 1000)}</b> 秒</button>`
+              ? `<button data-seatbtn class="btn btn-ghost btn-wait" disabled title="入座倒计时走完才能开牌 —— 谁都不能提前，也不能延时">⏳ 入座倒计时 <b data-seatleft>${seatSecTxt}</b> 秒</button>`
               : idle.length
                 ? `<button data-seatbtn class="btn btn-ghost" disabled title="${esc(idleNames)} 还没下注 —— 全员下注后才能开牌">等待 ${idle.length} 位玩家下注</button>`
                 : '<button data-seatbtn class="btn btn-primary" onclick="bjDeal()">开牌</button>')
@@ -4844,7 +4849,7 @@ function gambleHtml() {
           <button class="btn btn-blue" onclick="bjJoin()">🔒 入座观战</button>
           <button class="btn btn-ghost" onclick="bjClose()">关闭</button>
         </div>
-        <div class="bj-quick">🔒 你在监狱里 —— 可以坐下<b>观战</b>，但<b>不能下注 / 跟注 / 加价</b>（本局不参与）</div>`;
+        <div class="bj-quick">🔒 你在监狱里 —— 可以坐下<b>观战</b>，但<b>不能下注 / 跟注 / 加注</b>（本局不参与）</div>`;
     } else {
       actions = `
         <div class="mc-actions">
@@ -4854,7 +4859,7 @@ function gambleHtml() {
         <div class="bj-quick">发牌后就进不去了 —— 想玩趁现在；入座跟注到本桌注额
           （${uni == null ? `下限 ${fmt(minBet)}，等桌主定` : `当前 <b>${fmt(uni)}</b>`}），
           <b>全场（含庄家）最大者通吃、同点平分</b>${seatOpen
-            ? `<br>🪑 <b>入座倒计时 <span data-seatleft>${Math.ceil(seatLeft / 1000)}</span> 秒</b> —— 走完就能开牌了，趁现在点「加入牌桌」`
+            ? `<br>🪑 <b>入座倒计时 <span data-seatleft>${seatSecTxt}</span> 秒</b> —— 走完就能开牌了，趁现在点「加入牌桌」`
             : ''}
           <br>🂠 半暗牌：自己看自己的整手，对手只亮首张 + 张数，结算才全翻</div>`;
     }
@@ -5770,10 +5775,15 @@ function pokerHtml() {
     if (g.voided) {
       // 🌀 本手流局（2026-10-20 六改）：确认窗到点全员观战 → 不发牌、不扣盲注，本手直接作废。
       //    牌桌保留，桌主点「开始下一手」重新开窗（服务端 confirmHold 挡住自动开窗，防无限循环）。
-      actions = `<div class="bj-quick">🌀 <b>本手流局</b> —— 大家都选了观战，这一手没发牌、一分钱没扣<br>${host
-        ? '想打就点下面的「开始下一手」'
-        : `等 <b>${esc(hostName)}</b> 开下一手`}</div>
-        ${host ? `<div class="mc-actions"><button class="btn btn-blue" onclick="pkNext()" title="重新开 10 秒确认窗 —— 想打就把自己的状态切回「♠ 参战」">♠ 开始下一手</button></div>` : ''}`;
+      //    ⚠️ 2026-10-21：流局**也占一手**（一共三手就是三次开手）→ 落最后一手时直接散场。
+      actions = `<div class="bj-quick">🌀 <b>本手流局</b> —— 大家都选了观战，这一手没发牌、一分钱没扣${g.done
+        ? `；这也是本桌第 <b>${g.handNo}/${g.maxHands}</b> 手，牌桌到此结束`
+        : `（记为第 <b>${g.handNo}/${g.maxHands}</b> 手）`}<br>${g.done
+        ? (host ? '本桌手数已用完，点下面散场' : `等 <b>${esc(hostName)}</b> 散场`)
+        : (host ? '想打就点下面的「开始下一手」' : `等 <b>${esc(hostName)}</b> 开下一手`)}</div>
+        ${host ? `<div class="mc-actions">${g.done
+          ? '<button class="btn btn-gold" onclick="pkCloseTable()">散场</button>'
+          : '<button class="btn btn-blue" onclick="pkNext()" title="重新开 10 秒确认窗 —— 想打就把自己的状态切回「♠ 参战」">♠ 开始下一手</button>'}</div>` : ''}`;
     } else if (g.done) {
       actions = host
         ? `<div class="mc-actions"><button class="btn btn-gold" onclick="pkCloseTable()">散场</button></div>`
@@ -5818,7 +5828,7 @@ function pokerHtml() {
     const joinBtn = `<div class="mc-actions"><button class="btn btn-blue" onclick="pkJoinOpen()">♠ 入座</button></div>`;
     const closedBtn = `<div class="mc-actions"><button class="btn btn-ghost" disabled title="买入已截止 —— 这桌第 ${g.handNo} 手已经开始，只能等下一桌">♠ 入座（已截止）</button></div>`;
     // 💰 去筹钱但**没放弃**这次入座：服务端还留着我的买入标记，牌桌在等我回来确认
-    const buyLeftMs = Math.max(0, ((g.buyInPending || {})[myId] || 0) - Date.now());
+    const buyLeftMs = leftMs((g.buyInPending || {})[myId]);
     const keepBtn = `<div class="mc-actions"><button class="btn btn-blue" onclick="pkJoinOpen()">♠ 继续入座 · 剩 <b data-pkbuy>${Math.ceil(buyLeftMs / 1000)}</b> 秒</button></div>
        <div class="bj-quick">你正在<b>筹钱</b>（买入窗还没关）—— 筹够了点上面继续确认买入；到点没确认就算这次不入座（一分钱不扣）</div>`;
     if (iJailed) {
@@ -5933,6 +5943,9 @@ function pokerHtml() {
         <div class="bj-pot-num">${fmt(pot)}</div>
         ${botPotIn > 0 ? `<div class="pk-jackpot">🏦 庄家赢走的 ${fmt(botPotIn)} 已进游乐场奖池（现 ${fmt(S.pot)}）</div>` : ''}
         <div class="bj-row pk-board">${board}</div>
+        ${g.runout && g.phase === 'result'
+          ? `<div class="pk-runout">🃏 其他人都弃牌 —— 剩余 ${g.runout} 张公共牌已补发公示（不影响结果）</div>`
+          : ''}
       </div>
       <div class="bj-seats pk-seats">${seats}</div>
       ${actions}
@@ -6553,7 +6566,7 @@ function showRules() {
         <h4 class="rule-sec-h">💰 钱、卡片与监狱</h4>
         <ol class="rule-list">
           <li><b>机会 / 命运</b>抽卡；<b>所得税 / 奢侈税</b>进奖池。</li>
-          <li><b>游乐场 🎡</b>：停在左上角开一张 <b>21 点</b>桌，<b>庄家陪打</b>（注额同全场、钱由银行出）—— <b>全场（含庄家）比点数，最大者通吃整池、同点平分</b>。注额<b>全桌统一</b>，点「跟注」跟上（上限 = 现金），<b>其他人也能入座</b>；牌桌开着时<b>点棋盘左上角「游乐场」格</b>随时能进桌（关掉过弹窗也回得来）。一桌最多 <b>3 把</b>，发牌后进不去。钱账：<b>庄家赢 → 玩家注金进奖池</b>；<b>玩家赢 → 分走整池，奖池不动</b>。<b>踩中这一桌赢够 2 把 → 当场领走全部奖池</b> —— 只有<b>踩中游乐场的那个人</b>有资格领，<b>通吃 / 黑杰克 / 打平</b>（并列最大）各算一把；他中途退桌这桌就作废，别人赢再多也拿不到。<b>在监狱里的玩家可以入座观战，但不能下注 / 跟注 / 加价</b>。</li>
+          <li><b>游乐场 🎡</b>：停在左上角开一张 <b>21 点</b>桌，<b>庄家陪打</b>（注额同全场、钱由银行出）—— <b>全场（含庄家）比点数，最大者通吃整池、同点平分</b>。注额<b>全桌统一</b>，点「跟注」跟上（上限 = 现金），<b>其他人也能入座</b>；牌桌开着时<b>点棋盘左上角「游乐场」格</b>随时能进桌（关掉过弹窗也回得来）。一桌最多 <b>3 把</b>，发牌后进不去。钱账：<b>庄家赢 → 玩家注金进奖池</b>；<b>玩家赢 → 分走整池，奖池不动</b>。<b>踩中这一桌赢够 2 把 → 当场领走全部奖池</b> —— 只有<b>踩中游乐场的那个人</b>有资格领，<b>通吃 / 黑杰克 / 打平</b>（并列最大）各算一把；他中途退桌这桌就作废，别人赢再多也拿不到。<b>在监狱里的玩家可以入座观战，但不能下注 / 跟注 / 加注</b>。</li>
           <li>两张<b>去游乐场</b>的牌：<b>机会</b>里抽到「<b>游乐场车票 🎫</b>」—— 轮到自己、掷骰前在<b>个人信息面板</b>使用，走去游乐场开桌（最多存 3 张，多的折 ¥100）；不想用的也能在信息面板<b>挂牌卖给别的玩家</b>（详见「交易市场」）。<b>命运</b>里抽到「<b>乘坐发财车，直达游乐场</b>」—— 抽到即开桌。</li>
           <li>进监狱：缴 <b>¥50</b> 保释、用<b>出狱卡</b>、或掷<b>双数</b>出狱；蹲满 3 回合强制缴保释金。在押期间收不到租。</li>
           <li>付不起账时<b>系统不碰你的地</b> —— 租金、税、卡片乃至<b>贷款到期</b>，都弹<b>筹钱面板</b>，自己抵押 / 拆房 / 挂牌凑够再点「<b>付清</b>」；欠款期间不能掷骰、不能结束回合，倒计时归零才代为变卖，还不清就<b>破产出局</b>（资产归债主）。</li>

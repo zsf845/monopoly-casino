@@ -633,6 +633,8 @@ class Room {
         actionMs: POKER_ACTION_MS, maxSeats: POKER_MAX_SEATS,
         minBuyIn: POKER_MIN_BUYIN,          // 🧊 参战门槛（5BB）—— 低于这个数只能观战，不划账
         buyInMs: POKER_BUYIN_MS,            // 🪙 入座定买入窗口时长（超时 = 放弃入座，不扣钱；可点延时 +30 秒筹钱）
+        seatMs: POKER_SEAT_MS,              // 🪑 入座窗口时长（前端给秒数封顶用，别让显示冒出 12 秒）
+        confirmMs: POKER_CONFIRM_MS,        // 🎬 确认窗口时长（同上）
         extendMs: POKER_EXTEND_MS,          // 🪙 买入窗 / 行动倒计时点一次「延时」加多少
       },
       pending: this.pending && this.pending.type === 'poker'
@@ -4472,6 +4474,7 @@ class Room {
     g.currentBet = 0;
     g.minRaise = POKER_BB;
     g.results = null;
+    g.runout = 0;               // 上一手「弃牌后补发公共牌」的标记，新一手清零
     g.phase = 'play';
     for (const s of g.seats) {
       s.hole = []; s.folded = false; s.allIn = false;
@@ -4604,10 +4607,13 @@ class Room {
         this.io.to(this.id).emit('toast', '当前无需跟注，请点「过牌」');
         return false;
       }
-      const pay = this.pokerPayIn(seat, Math.min(toCall, stack));
+      this.pokerPayIn(seat, Math.min(toCall, stack));
       seat.acted = true;
       if (this.pokerStack(seat) <= 0) seat.allIn = true;
-      seat.lastAction = seat.allIn ? `全下 ¥${pay}` : `跟注 ¥${pay}`;
+      // 📌 座椅脚注的数字一律 = **本街投到多少**（2026-10-22 用户口径）：
+      //    SB 补齐大盲（掏 10、街内到 20）写「跟注到 ¥20」，写成「跟注 ¥10」会被读成
+      //    「这条街他才投了 10、比大盲还少」。按钮那边仍显示「这次要掏多少」，分工不同。
+      seat.lastAction = seat.allIn ? `全下 ¥${seat.bet}` : `跟注到 ¥${seat.bet}`;
       this.log(`🃏 ${this.pokerName(seat)} ${seat.lastAction}`, 'info');
     } else if (act === 'raise' || act === 'allin') {
       const wantTotal = act === 'allin' ? seat.bet + stack : Math.floor(Number(amount) || 0);
@@ -4623,11 +4629,14 @@ class Room {
         this.io.to(this.id).emit('toast', `最小加注要再加 ¥${g.minRaise}`);
         return false;
       }
-      const pay = this.pokerPayIn(seat, finalTotal - seat.bet);
+      this.pokerPayIn(seat, finalTotal - seat.bet);
       seat.acted = true;
       if (this.pokerStack(seat) <= 0) seat.allIn = true;
       if (finalTotal > g.currentBet) {
         const raiseInc = finalTotal - g.currentBet;
+        // 🃏 本街还没人下注时这是「下注」不是「加注」（2026-10-22 用户口径：
+        //    四个动词 下注 / 跟注到 / 加注到 / 全下 覆盖所有投钱动作，别再用「加注到」说首注）
+        const verb = g.currentBet > 0 ? '加注到' : '下注';
         // 合法加注才重开别人的行动权；短码全下不足一个最小加注时不重开
         if (raiseInc >= g.minRaise) {
           g.minRaise = raiseInc;
@@ -4636,9 +4645,11 @@ class Room {
           }
         }
         g.currentBet = finalTotal;
-        seat.lastAction = `加注到 ¥${finalTotal}${seat.allIn ? '（全下）' : ''}`;
+        // ⛔ 不再拼「（全下）」—— 座位头部已有 `全下` 角标，脚注重复一遍只是多字
+        seat.lastAction = `${verb} ¥${finalTotal}`;
       } else {
-        seat.lastAction = `全下 ¥${pay}`;
+        // 短码全下、够不上当前注额：同样写**本街投到**（= finalTotal），不是本次掏出
+        seat.lastAction = `全下 ¥${seat.bet}`;
       }
       this.log(`🃏 ${this.pokerName(seat)} ${seat.lastAction}`, 'action');
     } else {
@@ -4769,6 +4780,18 @@ class Room {
     if (!g || g.type !== 'poker' || g.phase !== 'play') return;
     this.clearPokerTimers();
     const live = g.seats.filter((s) => !s.folded);
+    // 🎴 只剩一家（其他人都弃牌）= 本手到不了摊牌。真实德扑这里就收牌了、不发剩余公共牌，
+    //    但界面里那 2 格「半透明牌背」会被读成「牌盖着没翻」—— 2026-10-20 用户反馈的正是这个。
+    //    做法：把剩余公共牌**补发到底并公示**（run-out）。池子已经定了，补牌不影响任何人，
+    //    只是把「这手到底什么牌面」摊开给人看。牌堆每手重洗，补牌不会泄漏下一手。
+    let runout = 0;
+    if (live.length === 1 && (g.board || []).length < 5) {
+      g.board = g.board || [];
+      while (g.board.length < 5) { g.board.push(this.dealCard()); runout++; }
+      g.runout = runout;                 // 前端据此写「补发公示」说明，别让人以为这是正常发牌
+    } else {
+      g.runout = 0;
+    }
     const entries = [];
     for (const s of g.seats) {
       const cards = [...(s.hole || []), ...g.board];
@@ -4797,7 +4820,8 @@ class Room {
       const won = wins.get(e.id) || 0;
       e.seat.profit = won - (e.seat.total || 0);
       e.seat.result = won > 0 ? 'win' : (e.folded ? 'fold' : 'lose');
-      e.seat.handName = e.best ? PK.describeHand(e.best) : null;
+      // 🃏 弃牌收池没有摊牌 → 不报牌型：补发的公共牌只是公示，拿它算牌型会像「比过牌」
+      e.seat.handName = live.length === 1 ? null : (e.best ? PK.describeHand(e.best) : null);
       if (!e.folded) e.seat.reveal = true;
       let potIn = 0;
       if (won > 0) {
@@ -4834,7 +4858,11 @@ class Room {
     // 播报：谁赢了、什么牌、赢多少
     const winners = results.filter((r) => r.won > 0).sort((a, b) => b.won - a.won);
     if (live.length === 1) {
-      this.log(`🃏 ${winners[0] ? winners[0].name : this.pokerName(live[0])} 直接收下底池 ¥${pot}（其他人都弃牌）`, 'good');
+      this.log(
+        `🃏 ${winners[0] ? winners[0].name : this.pokerName(live[0])} 直接收下底池 ¥${pot}（其他人都弃牌）` +
+        (g.runout ? `；剩余 ${g.runout} 张公共牌补发公示（不影响结果）` : ''),
+        'good'
+      );
     } else if (winners.length) {
       const tip = winners.map((w) => `${w.name} ${w.handName || ''} 赢 ¥${w.won}`).join('；');
       this.log(`🃏 摊牌（${this.cardsLabel(g.board)}）：${tip}`, 'good');
@@ -5026,9 +5054,21 @@ class Room {
       g.phase = 'result';
       g.confirmHold = true;
       g.voided = true;
+      // 🌀 **流局也占一手**（2026-10-20 用户口径）：「一共三手」就是三次开手 —— 流局不发牌、
+      //    不扣盲注，但要把手数记上。不记的话「全员观战」能把牌桌无限拖长（每次都重开确认窗），
+      //    最后一手到底打没打完全看不出来。
+      g.handNo = (g.handNo || 0) + 1;
+      this.io.to(this.id).emit(
+        'toast',
+        `🌀 全员观战 —— 本手流局（没发牌、没扣盲注），记为第 ${g.handNo}/${g.maxHands} 手`
+      );
+      this.log(
+        `🌀 确认窗到点全员观战 —— 本手流局（不发牌、不扣盲注），计为第 ${g.handNo}/${g.maxHands} 手`,
+        'warn'
+      );
+      // 流局正好是最后一手 → 直接收摊（和打完一手同样的收尾）
+      if (g.handNo >= g.maxHands) return this.pokerFinishRound(g);
       this.refreshGambleTimer(POKER_RESULT_MS);
-      this.io.to(this.id).emit('toast', '🌀 全员观战 —— 本手自动流局（没发牌、没扣盲注）；想打就点「♠ 开始下一手」');
-      this.log('🌀 确认窗到点全员观战 —— 本手流局（不发牌、不扣盲注），等桌主再发起', 'warn');
       return this.sendState();
     }
     const seat = g.seats[g.actor];
@@ -5082,6 +5122,9 @@ class Room {
     const g = this.pending;
     if (!g || g.type !== 'poker') return g;
     const revealAll = g.phase === 'result';
+    // 🃏 弃牌收池（runout）没有摊牌 → 不算牌型：补发的公共牌只是公示，
+    //    拿它去算「同花 / 顺子」会让人误以为这手是比过牌才赢的。
+    const showdown = revealAll && !g.runout;
     // 🔁 rejoin 表是内部账本（谁离席时带走了多少），不进 state —— 只给本人一个 rejoinBuyIn
     const { rejoin, ...rest } = g;
     return {
@@ -5096,7 +5139,7 @@ class Room {
           hole: shown,
           holeCount: (s.hole || []).length,
           hiddenCount: (s.hole || []).length - shown.length,
-          handName: reveal && cards.length >= 5 ? PK.describeHand(PK.evaluateBest(cards)) : null,
+          handName: reveal && showdown && cards.length >= 5 ? PK.describeHand(PK.evaluateBest(cards)) : null,
         };
       }),
     };

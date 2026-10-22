@@ -1930,6 +1930,8 @@ html.gm-off #btnGM { display: none !important; }
 /* 庄家（AI 常驻座）不挂标签：名字自带 🤖、筹码位写「🏦 银行」，足够辨识（.pk-tag.house 已移除） */
 /* 结算时点明「庄家赢走的钱进奖池」 */
 .pk-jackpot { margin-top: 4px; font-size: 11.5px; font-weight: 700; color: var(--gold); }
+/* 🎴 弃牌收池时补发的公共牌：说明这是「公示」而不是正常发牌，别让人以为牌没翻 */
+.pk-runout { margin-top: 5px; font-size: 11.5px; color: var(--muted); }
 /* 🏦 庄家座位不显示筹码数字，改挂「银行」二字：它的深度永远盖得住最富的真人 */
 .pk-bank { font-size: 12px; font-weight: 800; color: #7dd3fc; letter-spacing: .5px; }
 /* 本手观战：座位留人、但整张卡片压暗，一眼能和参战的人分开 */
