@@ -4301,7 +4301,8 @@ const DEED_STYLE = {
   rent: { tag: '💰 支付租金', cls: 'an-rent' },
   tax: { tag: '🧾 缴纳税款', cls: 'an-tax' },
   jackpot: { tag: '🅿️ 摸空奖池', cls: 'an-jackpot' },
-  gamble: { tag: '🎡 游乐场', cls: 'an-gamble' },
+  gambleWin: { tag: '🏆 本把赢家', cls: 'an-gamble' },
+  gambleLose: { tag: '💸 本把输了', cls: 'an-gamble' },
   monopoly: { tag: '👑 集齐街区', cls: 'an-monopoly' },
   jail: { tag: '🚔 送进监狱', cls: 'an-jail' },
   jailout: { tag: '🎉 重获自由', cls: 'an-jailout' },
@@ -4407,9 +4408,27 @@ function showActionNotice(n) {
     sub = `${esc(n.taxName || '税款')} <b>-${fmt(n.amount)}</b>　已进游乐场奖池　余额 ${fmt(n.money)}`;
   } else if (n.kind === 'jackpot') {
     sub = `摸空整个奖池 <b>+${fmt(n.amount)}</b>　余额 ${fmt(n.money)}`;
-  } else if (n.kind === 'gamble') {
-    const resTxt = { blackjack: '黑杰克赢', win: '赢了', push: '打平', lose: '输了', void: '退回本金' }[n.result] || '结算';
-    sub = `下注 ${fmt(n.stake)} · ${resTxt} · <b>${n.profit >= 0 ? '+' : ''}${fmt(n.profit)}</b>　余额 ${fmt(n.money)}`;
+  } else if (n.kind === 'gambleWin') {
+    // 🏆 全房间只有这一张：这把谁赢了多少（自己赢也是这一张，不再另发）
+    if (n.mode === 'void') {
+      tag = '🎡 全场爆牌';
+      sub = `庄家也爆（${n.value} 点）· 注金各自退回，谁都不赔`;
+    } else if (n.mode === 'tied') {
+      sub = `并列最大 <b>${n.value}</b> 点 · 整池 ${fmt(n.pool)} 由 ${n.count} 家平分（各 <b>${fmt(n.share)}</b>）`;
+    } else if (n.mode === 'dealer') {
+      sub = `<b>${n.value}</b> 点 · 通吃整池 ${fmt(n.pool)}　玩家注金进奖池（现 ${fmt(n.pot)}）`;
+    } else {
+      if (n.blackjack) tag = '🏆 黑杰克通吃';
+      sub = `<b>${n.value}</b> 点 · 通吃整池 ${fmt(n.pool)}` +
+        `　净赢 <b>+${fmt(n.profit)}</b>　余额 ${fmt(n.money)}`;
+    }
+  } else if (n.kind === 'gambleLose') {
+    // 💸 定向卡：只发给输家本人，说清这把输了多少（别人收不到）
+    const rank = n.tied
+      ? `最大并列 ${n.bestValue} 点`
+      : (n.byDealer ? `最大是庄家 ${n.bestValue} 点` : `最大 ${n.bestValue} 点`);
+    sub = `下注 ${fmt(n.stake)} · <b>${n.value}</b> 点${n.bust ? '（爆牌）' : ''} · ${rank}` +
+      ` · 输 <b>${fmt(n.lost)}</b>　余额 ${fmt(n.money)}`;
   } else if (n.kind === 'monopoly') {
     sub = `集齐「<b>${esc(n.group || '')}</b>」整条街区　所有档位过路费翻倍（含旅馆）`;
   } else if (n.kind === 'jail') {
@@ -4606,6 +4625,8 @@ function bjSeatRow(g, s) {
   // 手里只有首张牌，算出来的是假点数。
   const v = (typeof s.value === 'number') ? s.value : null;
   const watch = !!p.jail;                  // 🔒 监狱观战座：坐着看，不参战
+  // 🂡 本人手里的天然黑杰克（两张 21）：服务端已自动停牌，标一下让玩家知道不是 bug
+  const myBJ = mine && !s.result && !s.bust && count === 2 && v === 21;
   let foot;
   if (g.phase === 'bet') {
     const stakeTxt = watch ? '🔒 观战（监狱中，不能下注）'
@@ -4627,6 +4648,9 @@ function bjSeatRow(g, s) {
     foot = `${v == null ? '' : `${v} 点 · `}${label}　<span class="${cls}">${bjSigned(s.profit)}</span>`;
   }
   else if (s.bust) foot = `${v == null ? '' : `${v} 点 · `}爆牌`;
+  // 🂡 天然黑杰克：服务端会自动停牌（不用玩家点），本人这里说清楚「为什么已经停了」——
+  //    对手那边服务端**不会**下发 stood（否则牌一发下来就停 = 一眼看出是黑杰克）。
+  else if (myBJ) foot = `21 点 · 黑杰克（自动停牌）`;
   else if (v != null) foot = `${v} 点 · ${s.stood ? '已停牌' : '要牌中'}`;
   else foot = `${count} 张牌 · ${s.stood ? '已停牌' : '要牌中'}`;
   const isWin = s.result === 'win' || s.result === 'blackjack';
@@ -4635,7 +4659,7 @@ function bjSeatRow(g, s) {
   return `
     <div class="bj-seat${mine ? ' mine' : ''}${s.away ? ' away' : ''}${s.sitOut ? ' out' : ''}${isBust ? ' bust' : ''}${isWin ? ' win' : ''}${isPush ? ' push' : ''}">
       <div class="bj-seat-head">
-        <span class="bj-who">${p.emoji} ${esc(p.name)}${mine ? ' <span class="bj-tag">我</span>' : ''}${s.playerId === g.ownerId ? ' <span class="bj-tag host">桌主</span>' : ''}${isBust ? ' <span class="bj-tag bust">爆</span>' : ''}${isWin ? ' <span class="bj-tag crown">最大</span>' : ''}${isPush ? ' <span class="bj-tag push">打平</span>' : ''}${watch ? ' <span class="bj-tag watch">🔒 观战</span>' : ''}</span>
+        <span class="bj-who">${p.emoji} ${esc(p.name)}${mine ? ' <span class="bj-tag">我</span>' : ''}${s.playerId === g.ownerId ? ' <span class="bj-tag host">桌主</span>' : ''}${isBust ? ' <span class="bj-tag bust">爆</span>' : ''}${isWin ? ' <span class="bj-tag crown">最大</span>' : ''}${isPush ? ' <span class="bj-tag push">打平</span>' : ''}${myBJ ? ' <span class="bj-tag">🂡 黑杰克</span>' : ''}${watch ? ' <span class="bj-tag watch">🔒 观战</span>' : ''}</span>
         <span class="bj-stake">${s.stake == null ? '—' : fmt(s.stake)}</span>
       </div>
       <div class="bj-row">${s.sitOut ? `<span class="bj-none">${watch ? '🔒 监狱观战中' : '👀 本把观战中'}</span>` : (bjCast(shown, hiddenN) || '<span class="bj-none">未发牌</span>')}</div>
@@ -4710,9 +4734,9 @@ function gambleHtml() {
   // 本把底池 = 参战座位注金 + 庄家那份（银行出）
   const stakeTotal = (g.seats || []).filter((s) => s.stake != null && !s.sitOut).reduce((n, s) => n + (s.stake || 0), 0) + (uni || 0);
   const jp = (S.jackpot || { wins: 2, rounds: 3 });
-  const myProg = me.casino || { wins: 0, open: false };
+  const myProg = meV.casino || { wins: 0, open: false };
   // 🔒 监狱里：能入座观战，但下注 / 跟注 / 加价一律不给（服务端也拦）
-  const jailed = !!me.jail;
+  const jailed = !!meV.jail;
   // 「离席」在两种身份下是两件事（2026-10-16 用户口径）：
   //   桌主点它 = **解散本场**，整桌一起收摊 → 文案直接叫「散场」；
   //   其他人点它 = 让出座位，下注阶段随时能再点「加入牌桌」坐回来。
@@ -4964,7 +4988,30 @@ function bjCloseTable() { socket.emit('gamble:close'); }
 function bjExtend() { socket.emit('gamble:extend'); }
 function bjSetAmount(v) {
   const inp = document.getElementById('bjAmount');
-  if (inp) { inp.value = v; inp.focus(); }
+  if (inp) { inp.value = v; inp.focus(); bjRaiseCheck(); }
+}
+/**
+ * 「加注到」按钮的实时开关：**只有输入额 > 本桌当前注额**时才亮。
+ * · 跟注走专门的「跟注 ¥X」按钮，这颗按钮只干「把全桌注额抬上去」这一件事；
+ * · 所以填了个跟注数（或者干脆没填 / 填小了）就该是灰的 —— 以前它能点，
+ *   点下去实际上是跟注，玩家分不清「跟注」和「加注到」的区别（2026-10-21 用户口径）；
+ * · 只改 disabled，绝不重绘弹窗 —— 重绘会把输入框里的数字和焦点一起冲掉。
+ * 「定注」阶段（uni == null，桌主定这一把的注额）不归这里管，交给服务端夹下限。
+ */
+function bjRaiseCheck() {
+  const g = S && S.pending;
+  const inp = document.getElementById('bjAmount');
+  const btn = document.getElementById('bjBetBtn');
+  if (!g || g.type !== 'gamble' || g.phase !== 'bet' || !inp || !btn) return;
+  if (inp.disabled) return;          // 整块下注 UI 被锁（没定注 / 跟不起 / 监狱）→ 不许被解锁
+  const uni = (g.stake == null ? null : g.stake);
+  if (uni == null) return;
+  const v = Math.floor(Number(inp.value));
+  const ok = Number.isFinite(v) && v > uni;
+  btn.disabled = !ok;
+  btn.title = ok
+    ? `把全桌注额抬到 ¥${v} —— 其他人要重新跟注`
+    : `加注要把数量填到超过当前注额 ¥${uni}；只想跟注就点旁边的「跟注」`;
 }
 /** 跟注：把注额跟到本桌统一注额（全桌必须一致） */
 function bjCall() {

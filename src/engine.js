@@ -596,9 +596,14 @@ class Room {
         const hand = s.hand || [];
         const reveal = revealAll || s.playerId === viewerId || !!s.bust;
         const shown = reveal ? hand : hand.slice(0, GAMBLE_OPEN_CARDS);
+        // 🂡 天然黑杰克是**自动停牌**的（checkGambleTable），而「已停牌」三个字本身就是情报：
+        //    牌刚发下来就停，对手一眼就能反推出「他手里是黑杰克」。所以对手视角一律按
+        //    「还在要牌」下发，结算（revealAll）时才如实亮出来。本人视角照旧。
+        const maskStand = !revealAll && s.playerId !== viewerId && !!s.stood && isBlackjack(hand);
         return {
           ...s,
           hand: shown,
+          stood: maskStand ? false : s.stood,
           handCount: hand.length,
           hiddenCount: hand.length - shown.length,
           value: reveal ? handValue(hand) : null,
@@ -1507,6 +1512,10 @@ class Room {
    */
   ensureTurnTimer() {
     if (this.turnDeadline) return false;
+    // 🎡 牌桌接管计时期间绝不能挂回合倒计时：重连（attachSocket）/ 取消托管（releaseAuto）
+    //    都会走到这里，挂上 60 秒后到点就是 armTurnTimeout 的「casino pending → finishGamble」，
+    //    玩家正在要牌却突然被散场。牌桌散场时才由 finishGamble → resumeTurnTimer 补回来。
+    if (this.pending && this.isCasinoPending(this.pending)) return false;
     const p = this.currentPlayer();
     if (this.phase !== 'playing' || !this.isManual(p)) return false;
     this.armTurnTimer();
@@ -1643,7 +1652,13 @@ class Room {
         const tid = cur.tid;
         this.pending = null;
         this.clearGambleTimer();
-        if (p) this.openGamble(p, tid);
+        // ⚠️ 桌主这会儿可能已经掉线 / 开了托管 —— openGamble 会直接拒（isManual 不过），
+        //    而 openCasino 时回合倒计时已经被 suspendTurnTimer 摘掉了。这里不补回来，
+        //    就是「没有牌桌、也没有倒计时」的永久卡死。所以开不出来就把回合接回去。
+        if (!p || !this.openGamble(p, tid)) {
+          this.resumeTurnTimer(PANEL_GRACE_MS);
+          this.finishTurnIfReady(false);
+        }
         return;
       }
       this.timeoutGamble();
@@ -1729,6 +1744,16 @@ class Room {
 
   async autoActInner(p) {
     if (this.phase !== 'playing' || !p) return;
+    // 🎡 牌桌 / 选项目还开着 → **一律不许碰 pending**。
+    //    gamble / poker / pick 根本没有 `playerId` 字段（用的是 `ownerId`），下面那句
+    //    「遗留的他人待办」防御会把它们当成别人的待办直接抹掉 —— 牌桌当场无声消失、
+    //    AI 接着 rollDice / endTurn，玩家看到的就是「牌刚发完、回合突然就结束」。
+    //    （2026-10-22 用户反馈「第二把刚开始要牌就结束回合」，复现见 .workbuddy/probe-bj-autonuke.js）
+    //    牌桌自带绝对 deadline（下注 90s / 要牌 25s / 结算 20s），交给它自己收尾就够了。
+    if (this.pending && this.isCasinoPending(this.pending)) {
+      this.log(`🎡 ${p.name} 的牌桌还开着 —— 这次不代打，等牌桌自己的倒计时收尾`, 'info');
+      return;
+    }
     // 防御：遗留的他人待办不应让当前回合卡死
     if (this.pending && this.pending.playerId !== p.id) this.pending = null;
 
@@ -2663,11 +2688,12 @@ class Room {
     if (this.currentPlayer() && this.currentPlayer().id === playerId) this.releaseAuto(playerId);
   }
 
+  /** 开一张 21 点牌桌；返回是否真的开了（人机 / 托管 / 掉线会被拒，见 isManual） */
   openGamble(p, presetTid) {
     // 人机 / 托管中 / 掉线玩家：直接跳过（已拍板——机器人不玩 21 点）
     if (!this.isManual(p)) {
       this.log(`${p.name} 路过游乐场，没有开桌（${this.whyNotPlayable(p) || '不可操作'}）`, 'info');
-      return;
+      return false;
     }
     const tid = presetTid != null ? presetTid : ++this.gambleSeq;   // 本张桌的编号：领奖窗口绑定它
     if (presetTid == null) this.bumpCasinoVisit(p, tid);            // 从选项目进来时已经记过窗口了
@@ -2703,6 +2729,7 @@ class Room {
       'action'
     );
     this.sendState();
+    return true;
   }
 
   /**
@@ -3078,8 +3105,10 @@ class Room {
       playing.map((s) => `${this.getPlayer(s.playerId).name} ¥${s.stake}`).join('、'),
       'action'
     );
-    this.checkGambleTable();          // 起手就 21 点的座位直接停，可能当场开完
+    // ⚠️ 顺序不能反：checkGambleTable 可能当场结算（起手全黑杰克 / 全员已停），
+    //    结算会把计时切成 GAMBLE_RESULT_MS；先挂要牌计时再检查，才不会把 20 秒结算窗盖成 25 秒。
     this.refreshGambleTimer(GAMBLE_PLAY_MS);
+    this.checkGambleTable();          // 起手就 21 点的座位直接停，可能当场开完
     return true;
   }
 
@@ -3252,9 +3281,12 @@ class Room {
         `🎡 ${x.p.name} ${resLabel}：${detail}，${x.s.profit >= 0 ? '+' : ''}¥${x.s.profit}`,
         x.s.result === 'lose' ? 'warn' : (x.s.result === 'push' ? 'info' : 'good')
       );
-      this.notifyDeed('gamble', x.p, 20, { result: x.s.result, profit: x.s.profit, stake: x.s.stake });
       this.settleCasinoRound(x.p, won);                      // 记胜局 / 结算领奖池进度
     }
+
+    // 🏆 结算气泡：全房间只发一张「赢家赢多少」，输的人再各收一张定向的「你输了多少」。
+    //    以前是按座位一家发一张（3 人桌 = 3 张卡叠在顶上），正好糊住牌桌。
+    this.notifyGambleSettle(seats, { winners, dealerV, dealerOn, pool, bestValue, tied });
 
     g.round++;
     g.phase = 'result';
@@ -3268,6 +3300,58 @@ class Room {
         'toast',
         `第 ${g.round}/${g.maxRounds} 把结束 —— 等 ${host ? host.name : '桌主'} 决定要不要再来一把（还剩 ${leftRounds} 把）`
       );
+    }
+  }
+
+  /**
+   * 🏆 一把结束的播报（2026-10-21 用户口径）：**全房间只发两张卡，自己赢就只发一张**。
+   *   1. 广播一张「这把谁赢了多少」（赢家是谁、几点、赢多少）；
+   *   2. 输的人各自**定向**收到一张「你输了多少」（`io.to(socketId)`，别人看不见）。
+   * 以前是按座位一家一张全房间广播 —— 3 人桌就是 3~4 张卡叠在顶部，正好压住牌桌。
+   * 战报（this.log）照旧逐座位写，那是侧栏文字，不挡操作。
+   */
+  notifyGambleSettle(seats, ctx) {
+    const { winners, dealerV, dealerOn, pool, bestValue, tied } = ctx;
+    const dealerIn = winners.some((w) => w.dealer);
+    const playerWins = winners.filter((w) => !w.dealer);
+    // 公共字段：挂在游乐场格上，前端渲染成「地块卡」（tile 20 = 左上角游乐场）
+    const card = { kind: 'gambleWin', tile: 20, tileName: '游乐场', playerId: null, emoji: '', name: '' };
+
+    if (!winners.length) {
+      // 全场爆牌（庄家也爆）：没人赢，本金各自退回 —— 只发这一张，谁都不发「输了」
+      this.notice({ ...card, emoji: '🃏', name: '全场', mode: 'void', value: dealerV });
+    } else if (tied) {
+      const names = winners.map((w) => (w.dealer ? '庄家' : w.p.name)).join('、');
+      this.notice({
+        ...card, emoji: '🏆', name: names, mode: 'tied',
+        value: bestValue, pool, count: winners.length,
+        share: Math.floor(pool / winners.length),
+      });
+    } else if (dealerIn) {
+      this.notice({
+        ...card, emoji: '🏦', name: '庄家（银行）', mode: 'dealer',
+        value: dealerV, pool, pot: this.pot,
+      });
+    } else {
+      const w = playerWins[0];
+      this.notice({
+        ...card, emoji: w.p.emoji, name: w.p.name, color: w.p.color, playerId: w.p.id,
+        mode: 'player', value: w.v, pool, profit: w.s.profit,
+        blackjack: w.s.result === 'blackjack', money: w.p.money,
+      });
+    }
+
+    // 输家的定向卡：一家一张，只发给本人（赢家 / 打平 / 退回本金的都不发）
+    for (const x of seats) {
+      if (winners.includes(x) || !(x.s.profit < 0)) continue;
+      const p = x.p;
+      if (!p.socketId) continue;
+      this.io.to(p.socketId).emit('notice', {
+        kind: 'gambleLose', tile: 20, tileName: '游乐场',
+        playerId: p.id, name: p.name, emoji: p.emoji, color: p.color, money: p.money,
+        stake: x.s.stake || 0, value: x.v, bust: !!x.bust, lost: -x.s.profit,
+        bestValue, tied, byDealer: dealerIn,
+      });
     }
   }
 
