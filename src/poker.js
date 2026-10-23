@@ -485,6 +485,33 @@ function rangeThreshold(nOpp, pct) {
   return (1 / (n + 1)) * 0.97 * shape;
 }
 
+/**
+ * 翻前**面对加注**时打算守住多少范围（GTO 参考值），按「加注额 / 大盲」查表。
+ *
+ * 为什么必须按尺寸给：加注越大，跟注需要的胜率越高，能继续的范围就越窄。
+ * 旧版这里是一条固定地板（`rangeThreshold(nOpp, 58)`），与对手加多少完全无关 ——
+ * 实测代价（`.workbuddy/sim/probe-poker-preflop.js`）：
+ *   2BB 弃 58.2% / 2.5BB 弃 59.8% / 3BB 弃 58.8%（三档几乎一样 → 证明地板在绑定），
+ *   4BB 突然跳到 76.2%、5BB 84.4%。玩家随便加注就能把 AI 打飞，体验极差。
+ *
+ * 数值口径：单挑 BB 位对 3BB 开池，GTO 继续率约 57%（跟 ~47% + 3bet ~10%）。
+ * ⚠️ 改这张表必须重跑探针，目标：3BB 继续 55~60%、4BB 47~52%、5BB 42~46%。
+ */
+const DEFEND_CURVE = [
+  [2.0, 0.74], [2.5, 0.70], [3.0, 0.57], [4.0, 0.48], [5.0, 0.44], [8.0, 0.40],
+];
+
+function defendBySize(mult) {
+  const m = Math.max(1.2, Number(mult) || 3);
+  if (m <= DEFEND_CURVE[0][0]) return DEFEND_CURVE[0][1];
+  for (let i = 0; i < DEFEND_CURVE.length - 1; i++) {
+    const [m0, v0] = DEFEND_CURVE[i];
+    const [m1, v1] = DEFEND_CURVE[i + 1];
+    if (m >= m0 && m <= m1) return v0 + ((m - m0) / (m1 - m0)) * (v1 - v0);
+  }
+  return DEFEND_CURVE[DEFEND_CURVE.length - 1][1];
+}
+
 /** 翻前打算入池（加注或平跟）的比例：位置越靠后越宽，人越多越紧 */
 function openTarget(nSeats, pos) {
   if (nSeats <= 2) return pos === 'bb' ? 0.50 : 0.85;   // 单挑：按钮位几乎什么都打（GTO ~85%）
@@ -586,8 +613,14 @@ function aiDecide(ctx) {
     minRaise = 0, opponents = 1, difficulty = 'normal',
     // ⚠️ 大盲必须由调用方传入（2026-10-19）：下注额要取整到 BB 的倍数，
     //    客户端把盲注调成 10/20 后，这里再写死 50 会让最小下注粒度比大盲还大。
-    bb = 50, pos = 'mid', nPlayers = 0, currentBet = 0, seatBet = 0,
+    bb = 50, pos = 'mid', nPlayers = 0, currentBet: currentBetRaw = 0, seatBet = 0,
   } = ctx;
+  // ⚠️ `currentBet` 缺省（= 0）而 `toCall > 0` 是**自相矛盾**的上下文：前者说「本街还没人下注」，
+  //    后者说「你还要掏钱才能继续」。旧版会静默走进「没人加注」的首入分支，把「面对 3BB 加注」
+  //    当成「大盲免费看牌」→ 拿着任意两张牌加注（实测弃牌率 11%、加注 61%，与真实牌桌完全不符）。
+  //    引擎侧 `pokerBotAct` 一直是正确传值的，但模拟脚本漏传就会悄悄测出假数据，
+  //    所以这里按 `seatBet + toCall` 兜底反推：宁可保守，也不许走错分支。
+  const currentBet = Math.max(0, currentBetRaw) || (toCall > 0 ? Math.max(0, seatBet) + Math.max(0, toCall) : 0);
   const BB = Math.max(1, bb || 50);
   const preset = AI_PRESETS[difficulty] || AI_PRESETS.normal;
   const nOpp = Math.max(1, opponents | 0);
@@ -611,31 +644,40 @@ function aiDecide(ctx) {
   /* ================= 翻前 ================= */
   if (street === 'preflop') {
     const target = openTarget(nSeats, pos);
-    // rangeThreshold 的第二个参数是**从最强开始累计的百分位**（85 = 开最强的 85%）。
-    // ⚠️ 写成 `100 - target` 会得到「开最弱的 15%」，实测单挑按钮位入池率掉到 33%。
-    const openTh = rangeThreshold(nOpp, target * 100);
+    // 入池线 / 加注线都用**分位**表达（rangeThreshold 第二参 = 从最强开始累计的百分位）。
+    // ⚠️ 旧版在分位门槛上叠加 `+0.15` / `+0.16` 这种**绝对偏移**：单挑 50 分位 ≈ 0.485，
+    //    加 0.15 等于把「开最强的 85%」直接砍成「开最强的 40%」，而且偏移量不随人数缩放
+    //    （8 人桌和单挑用同一个 +0.15，语义完全变形）。实测后果：按钮位加注 61%、
+    //    被加注后只守 41% —— 典型「宽开紧守」，玩家在 BB 位随便加注就能把它打飞。
+    const enterTh = rangeThreshold(nOpp, target * 100);
+    // 加注线取入池范围的**前 85%**（而不是平跟为主）：单挑按钮位实测「加注 49% / 平跟 43%」，
+    // 平跟太多等于把范围封顶在中等牌，玩家一加注就知道跑不跑 —— 抬到 85% 后实测「加注 66% / 平跟 27%」。
+    const raiseTh = rangeThreshold(nOpp, Math.max(8, target * 100 * 0.85));
     const opened = currentBet > BB * 1.001;             // 有人加注（超过大盲）
 
-    if (!opened) {
-      // 大盲位没人加注 → 免费看牌。强牌主动加注做隔离，垃圾牌过牌就行。
+    // ⚠️ `callAmt <= 0` 也必须走这里：桌上有人「加注过」但自己已经跟平（例如大盲位、
+    //    或前面全员平跟到我这）时 `currentBet > BB` 但无需掏钱 —— 旧版会掉进下面的
+    //    「面对加注」分支并返回 `call`（引擎再兜底改成 check），语义是错的。
+    if (!opened || callAmt <= 0) {
+      // 大盲位没人加注 → 免费看牌。够强就主动加注（留 15% 慢打），否则过牌。
       if (callAmt <= 0) {
-        if (eq >= openTh + 0.16 && canRaise && Math.random() < 0.6 * preset.mix) {
-          return { action: 'raise', amount: raiseTo(potNow, 0, 1.1, currentBet, minRaise, cap, BB) };
+        if (eq >= raiseTh && canRaise && Math.random() < 0.85 * preset.mix) {
+          return { action: 'raise', amount: raiseTo(potNow, 0, 1.0, currentBet, minRaise, cap, BB) };
         }
         return { action: 'check', amount: 0 };
       }
-      // 大幅领先：直接加注
-      if (eq >= openTh + 0.15 && canRaise) {
+      // 主动加注：够强直接开（尺度 3BB 上下）
+      if (eq >= raiseTh && canRaise && Math.random() < 0.80 * preset.mix) {
         return { action: 'raise', amount: raiseTo(potNow, callAmt, 1.3, currentBet, minRaise, cap, BB) };
       }
-      if (eq >= openTh) {
-        // 范围边缘：有位置就混合加注，没位置平跟（免得只用强牌加注被读出来）
-        if (canRaise && inPos && Math.random() < 0.42 * preset.mix) {
+      // 入池线以内：平跟为主，掺一小部分加注 —— 免得「加注 = 强牌」又被读死
+      if (eq >= enterTh) {
+        if (canRaise && inPos && Math.random() < 0.16 * preset.mix) {
           return { action: 'raise', amount: raiseTo(potNow, callAmt, 1.3, currentBet, minRaise, cap, BB) };
         }
         return { action: 'call', amount: callAmt };
       }
-      // 范围外：单挑 / 盲注便宜时留一手，把「只打强牌」这个漏洞补上
+      // 入池线外：单挑 / 盲注便宜时留一手，把「只打强牌」这个漏洞补上
       if (callAmt <= BB * 0.6 && Math.random() < 0.28 * preset.mix) {
         return { action: 'call', amount: callAmt };
       }
@@ -649,13 +691,37 @@ function aiDecide(ctx) {
     const rangeFactor = isShove ? 0.90 : currentBet > BB * 5 ? 0.72 : currentBet > BB * 3 ? 0.80 : 0.87;
     const eqR = eq * rangeFactor;
     const odds = callAmt / (potNow + callAmt || 1);
-    // 非全下时用「top 58% 的胜率」当地板：单挑面对 3BB 约 0.45，对应继续率 ~43%；
-    // 全下时地板就是赔率本身（不能再加溢价，否则变成「只跟 AA」）
-    const floor = isShove ? odds + 0.02 : rangeThreshold(nOpp, 58) + preset.foldAdj;
-    if (eqR >= 0.70 && canRaise && Math.random() < 0.62 * preset.mix) {
-      return { action: 'raise', amount: raiseTo(potNow, callAmt, 1.5, currentBet, minRaise, cap, BB) };
+    // 🎯 防守比例按加注尺寸给（2026-10-23 主修）：旧版是固定 `rangeThreshold(nOpp, 58)`
+    //    地板，且把打折后的 eqR 拿去比地板 → 双重打折，实际要求原始胜率 ≥ 0.52（top 35%）。
+    //    现在拆成两条独立判定、各管一段，取**更宽**的一条：
+    //      · floorRange：**未打折**的 eq 比范围分位（「我在这个分位该不该继续」）
+    //      · floorOdds ：打折后的 eqR 比赔率（「跟注值不值」）
+    const defendPct = isShove ? 0.40 : defendBySize(currentBet / BB);
+    const floorRange = rangeThreshold(nOpp, defendPct * 100) + preset.foldAdj;
+    const floorOdds = odds + (isShove ? 0.02 : 0.06);
+
+    // 3bet：价值（前 14 分位左右）+ 极化诈唬（中等牌里掺一小撮）
+    // 旧版门槛是 `eqR >= 0.70` → 反推原始胜率 0.80，实际只有 AA/KK/QQ，
+    // 实测加注率 0.6%：玩家每次加注只见「跟」或「弃」，永远不会被反击。
+    if (canRaise && !isShove) {
+      const valueFreq = 0.80 * preset.bluff;   // 休闲 0.28 / 标准 0.80 / 硬 0.92
+      const bluffFreq = 0.06 * preset.bluff;   // 极化诈唬，频率很低但必须存在
+      if (eq >= rangeThreshold(nOpp, 14) && Math.random() < valueFreq) {
+        return { action: 'raise', amount: raiseTo(potNow, callAmt, 1.05, currentBet, minRaise, cap, BB) };
+      }
+      const lo = rangeThreshold(nOpp, 45);
+      const hi = rangeThreshold(nOpp, 25);
+      if (eq >= lo && eq < hi && Math.random() < bluffFreq) {
+        return { action: 'raise', amount: raiseTo(potNow, callAmt, 1.15, currentBet, minRaise, cap, BB) };
+      }
     }
-    if (eqR >= Math.max(odds + (isShove ? 0.02 : 0.06), floor)) return { action: 'call', amount: callAmt };
+
+    // 全下：范围地板不能单独放行（否则「top 40% 就敢跟任何全下」），必须赔率也够
+    if (isShove) {
+      if (eq >= floorRange && eqR >= floorOdds) return { action: 'call', amount: callAmt };
+      return { action: 'fold', amount: 0 };
+    }
+    if (eq >= floorRange || eqR >= floorOdds) return { action: 'call', amount: callAmt };
     return { action: 'fold', amount: 0 };
   }
 
@@ -667,9 +733,26 @@ function aiDecide(ctx) {
   const need = Math.max(0.02, odds - implied);
   const draw = outs >= 7 && street !== 'river';
   // 对手既然下了注，范围就比随机手牌紧 —— 跟注要用折后的胜率。
-  // ⚠️ 漏掉这个折扣，「对随机手牌 54%」的中等牌会把三条街的注全跟完，
-  //    又变回旧版那个「什么都跟」的跟注站。
-  const eqCall = eq * 0.93;
+  // ⚠️ 漏掉这个折扣，「对随机手牌 54%」的中等牌会把三条街的注全跟完。
+  //
+  // 🔧 2026-10-23：折扣原来是**写死的 0.93**，与注额无关 —— 最贵的一档（2 倍池）和
+  //    最便宜的一档（1/3 池）用同一个折扣，等于「有对子就一路跟」。
+  //    现在按「跟注额 / 下注前底池」分档：小注比旧版更敢跟（0.97 / 0.95），
+  //    一个池维持原值，超过一个池才开始收（0.91 / 0.89）。
+  //    ⚠️ 为什么巨注段只收到 0.89、不按 MDF 一路收到 0.82：翻后 AI 本来就是**过度防守**的一方
+  //    （实测弃牌率全部低于 MDF 上限，见 `.workbuddy/sim/probe-poker-fold.js`），
+  //    按纯 MDF 收紧会变成「玩家一大注就走」，和本次「少弃牌」的目标相反。
+  //
+  //    注额口径用 `currentBet`（对手本街投到多少）而不是 `callAmt`（我还要补多少）：
+  //    AI 先下注、被反加时两者差一截，用 callAmt 会把「加注到 1.5 池」误判成「小注」。
+  const potBefore = Math.max(1, potNow - Math.max(0, currentBet) - Math.max(0, seatBet));
+  const betFrac = callAmt > 0 ? Math.max(0, currentBet) / potBefore : 0;
+  const rangeFactor = betFrac <= 0.4 ? 0.97
+    : betFrac <= 0.75 ? 0.95
+    : betFrac <= 1.15 ? 0.93
+    : betFrac <= 1.6 ? 0.91
+    : 0.89;
+  const eqCall = eq * rangeFactor;
 
   // 分档按人数缩放：人多时同样的胜率含金量更低，但也不能要求「8 人桌胜率 70%」
   const scale = Math.sqrt(2 / (nOpp + 1));
@@ -747,5 +830,7 @@ module.exports = {
   // v2 读牌层（模拟脚本与回归用例会直接用）
   fast7, equity, drawOuts, wetness,
   rangeThreshold, openTarget, raiseTo, AI_PRESETS,
+  // 翻前防守曲线（2026-10-23）：探针/回归用它核对「继续率 vs 加注尺寸」是否在目标区间
+  defendBySize, DEFEND_CURVE,
   SUITS, RANKS,
 };
