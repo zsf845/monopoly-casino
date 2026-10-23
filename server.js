@@ -42,6 +42,12 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: '*' },
+  // ⚠️ pingInterval 必须**短于托管网关的空闲超时**（2026-10-24 实测线上 15.9s 掐断长轮询）。
+  //    线上 WebSocket 升级被网关拒（engine.io 回 {code:3,Bad request}），客户端只能长轮询；
+  //    长轮询的 GET 要等「有数据」才返回，而 socket.io 默认 25s 才发心跳 —— 15.9s 先被网关掐掉：
+  //    浏览器报 524 → socket.io 判定 pollError → 断线重连，于是**每 16 秒卡一下**。
+  //    改成 10s 发一次心跳，GET 在 10s 内就带着 ping 正常返回，留 5.9s 余量。
+  pingInterval: 10000,
   pingTimeout: 20000
 });
 
