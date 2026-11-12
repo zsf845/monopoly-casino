@@ -21,7 +21,58 @@ const ROSE_BULK = 10;        // 与服务端 ROSE_BULK 保持一致：「🌹×1
 const ROSE_COOLDOWN_MS = 1500;         // 单朵送完的解禁时间（与番茄各自独立）
 const ROSE_BULK_COOLDOWN_MS = 8000;    // 连送一整束之后的解禁时间
 
-const socket = io({ reconnectionDelay: 600, reconnectionDelayMax: 4000 });
+/* ---------------------------------------------------------
+   私密链接的「入场券」：?sharecode=xxx
+   私密应用（*.app.workbuddy.host）就是个 403 门禁：
+     · 裸域名 / 只带 ?room=xxx  → 403（连 HTML 都不给）
+     · 带 ?sharecode=<应用码>   → 200，并下发 __wb_rsc cookie（30 天）
+     · 无 cookie 时连 app.js / style.css 都是 403
+   所以凡是要「交到别人手上」的 URL，都必须把 sharecode 一起带上。
+   房主自己靠 cookie 就能进，很容易在地址栏看不到这个参数 —— 这里用
+   localStorage 兜一层，记住第一次见到的应用码。
+   --------------------------------------------------------- */
+const SHARE_KEY = 'mpg_share';        // 兜底：记住本应用的分享码
+
+/** 取出网关参数；地址栏里没有（靠 cookie 进来 / 从收藏夹打开）就用记住的补上 */
+function gateParams() {
+  const p = new URLSearchParams(location.search);
+  const code = p.get('sharecode');
+  if (code) {
+    try { localStorage.setItem(SHARE_KEY, code); } catch (e) { /* 隐私模式忽略 */ }
+  } else {
+    let saved = '';
+    try { saved = localStorage.getItem(SHARE_KEY) || ''; } catch (e) { /* ignore */ }
+    if (saved) p.set('sharecode', saved);
+  }
+  return p;
+}
+
+/** 邀请链接：保留 sharecode 等网关参数，只把房间号换成当前的 */
+function shareUrl(rid) {
+  const p = gateParams();
+  p.delete('room');                   // 房间号以当前为准，避免旧值残留
+  if (rid) p.set('room', rid);
+  const qs = p.toString();
+  return `${location.origin}${location.pathname}${qs ? '?' + qs : ''}`;
+}
+
+/** 回首页：同样要留住网关参数，否则退房/退出后一刷新就是 403 */
+function goLobby() {
+  const p = gateParams();
+  p.delete('room');
+  const qs = p.toString();
+  const url = location.pathname + (qs ? '?' + qs : '');
+  if (url === location.pathname + location.search) location.reload();  // 地址没变也得重新载入
+  else location.href = url;
+}
+
+/* socket.io 的握手与轮询 URL 也带上 sharecode：网关在没有 cookie 时对子请求
+   一律 403，光靠浏览器 cookie 有极小概率赶不上首次握手。不带 sharecode 的
+   公开链接行为完全不变（不传 query）。 */
+const SOCK_OPTS = { reconnectionDelay: 600, reconnectionDelayMax: 4000 };
+const SHARE_CODE = gateParams().get('sharecode') || '';
+if (SHARE_CODE) SOCK_OPTS.query = { sharecode: SHARE_CODE };
+const socket = io(SOCK_OPTS);
 
 let BOARD = [];
 let GROUPS = {};
@@ -435,7 +486,7 @@ $('#btnResume').onclick = () => {
 };
 
 $('#btnCopyCode').onclick = () => {
-  const url = `${location.origin}${location.pathname}?room=${roomId}`;
+  const url = shareUrl(roomId);
   navigator.clipboard?.writeText(url).then(
     () => toast('已复制邀请链接，发给朋友吧', 'good'),
     () => toast('房间号：' + roomId, 'gold')
@@ -445,7 +496,7 @@ $('#btnCopyCode').onclick = () => {
 $('#btnLeaveRoom').onclick = () => {
   forgetRoom();                       // 先清存档再跳走，否则刷新后会被自动拉回房间
   socket.emit('room:leave');
-  location.href = location.pathname;
+  goLobby();
 };
 
 $('#btnReady').onclick = () => {
@@ -485,7 +536,7 @@ $('#btnQuit').onclick = () => {
   if (confirm('确定要退出本局吗？')) {
     forgetRoom();                     // 主动退出 = 不用再回来，存档一并清掉
     socket.emit('room:leave');
-    location.href = location.pathname;
+    goLobby();
   }
 };
 

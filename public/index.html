@@ -5,7 +5,23 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <title>地产大亨 · 多人联机</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎲</text></svg>" />
-<link rel="stylesheet" href="style.css" />
+<script>
+  /* 🎫 私密链接门禁：网关在没有 __wb_rsc cookie 时，连 style.css / app.js 都回 403。
+     浏览器请求子资源不会自动带上地址栏里的 ?sharecode=，所以这里把它拼进资源 URL。
+     地址栏没有就回退到上次记下的码；两者都没有（公开域名）时输出与原版完全一致。 */
+  (function () {
+    var sc = '';
+    try {
+      var u = new URLSearchParams(location.search);
+      sc = u.get('sharecode') || '';
+      if (sc) localStorage.setItem('mpg_share', sc);
+      else sc = localStorage.getItem('mpg_share') || '';
+    } catch (e) { sc = ''; }
+    var q = sc ? ('?sharecode=' + encodeURIComponent(sc)) : '';
+    window.__MP_SHARE_Q = q;
+    document.write('<link rel="stylesheet" href="style.css' + q + '" />');
+  })();
+</script>
 <script>
   /* 🎛 GM 调试台开关：只看地址栏 —— 带 ?gm=1 才开启，不带或 ?gm=0 都是普通模式。
      不记 localStorage：记住会让人在不知情的情况下一直停在调试模式。 */
@@ -225,7 +241,13 @@
 <!-- 飘字 -->
 <div id="fxLayer" class="fx-layer"></div>
 
-<script src="/socket.io/socket.io.js"></script>
-<script src="app.js"></script>
+<script>
+  /* 承上：把 sharecode 也带给 socket.io 客户端与 app.js 本体 */
+  (function () {
+    var q = window.__MP_SHARE_Q || '';
+    document.write('<script src="/socket.io/socket.io.js' + q + '"><\/script>');
+    document.write('<script src="app.js' + q + '"><\/script>');
+  })();
+</script>
 </body>
 </html>
