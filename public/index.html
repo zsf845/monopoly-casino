@@ -5,7 +5,35 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <title>地产大亨 · 多人联机</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎲</text></svg>" />
-<link rel="stylesheet" href="style.css" />
+<script>
+  /* 🎫 私密链接门禁：网关在没有 __wb_rsc cookie 时，连 style.css / app.js 都回 403。
+     浏览器请求子资源不会自动带上地址栏里的 ?sharecode=，所以这里把它拼进资源 URL。
+     地址栏没有就回退到上次记下的码；两者都没有（公开域名）时输出与原版完全一致。 */
+  (function () {
+    var sc = '';
+    try {
+      var u = new URLSearchParams(location.search);
+      sc = u.get('sharecode') || '';
+      if (sc) localStorage.setItem('mpg_share', sc);
+      else sc = localStorage.getItem('mpg_share') || '';
+    } catch (e) { sc = ''; }
+    var q = sc ? ('?sharecode=' + encodeURIComponent(sc)) : '';
+    window.__MP_SHARE_Q = q;
+    document.write('<link rel="stylesheet" href="style.css' + q + '" />');
+  })();
+</script>
+<script>
+  /* 🎛 GM 调试台开关：只看地址栏 —— 带 ?gm=1 才开启，不带或 ?gm=0 都是普通模式。
+     不记 localStorage：记住会让人在不知情的情况下一直停在调试模式。 */
+  (function () {
+    var on = false;
+    try { on = new URLSearchParams(location.search).get('gm') === '1'; }
+    catch (e) { on = /[?&]gm=1\b/.test(location.search); }
+    try { localStorage.removeItem('mpGM'); } catch (e) {}   // 清掉旧版本留下的记忆
+    window.MP_GM = !!on;
+    if (!on) document.documentElement.classList.add('gm-off');
+  })();
+</script>
 </head>
 <body>
 
@@ -44,7 +72,7 @@
         <button id="btnJoin" class="btn btn-ghost">加入</button>
       </div>
     </div>
-    <p class="hint">把链接发给朋友即可一起玩 · 最多 8 人 · 人不够可以加人机</p>
+    <p class="hint">把链接发给朋友即可一起玩 · 最多 8 人 · 人不够可以加人机<br>进房之后再决定「参战」还是「👀 观战」</p>
   </div>
 
   <div id="lobbyRoom" class="lobby-card hidden">
@@ -56,7 +84,9 @@
           <button id="btnCopyCode" class="mini-btn" title="复制房间号">复制</button>
         </div>
       </div>
-      <button id="btnLeaveRoom" class="mini-btn danger">离开</button>
+      <div class="room-head-btns">
+        <button id="btnLeaveRoom" class="mini-btn danger">离开</button>
+      </div>
     </div>
 
     <div class="room-players-head">
@@ -64,6 +94,8 @@
       <span id="readyHint" class="muted">等待房主开始</span>
     </div>
     <div id="roomPlayers" class="room-players"></div>
+    <!-- 👀 观战席：不占座位、不算 8 人上限，只在这里露一行名字 -->
+    <div id="roomSpectators" class="room-spec hidden"></div>
 
     <div id="diffPick" class="diff-pick hidden">
       <div class="diff-head">
@@ -88,8 +120,12 @@
     </button>
 
     <div class="lobby-actions">
+      <!-- 🪑 一键入座：只有观战者在大厅、且还有空位时才出现（见 renderLobby） -->
+      <button id="btnSit" class="btn btn-primary btn-sit hidden">🪑 入座参战</button>
       <button id="btnReady" class="btn btn-ghost">准备</button>
       <button id="btnStart" class="btn btn-primary">开始游戏</button>
+      <!-- 👀 进房之后再选择观战：坐下的人一键退到观战席，座位立刻让出来 -->
+      <button id="btnSpectate" class="btn btn-watch hidden">👀 观战</button>
     </div>
     <p class="hint" id="roomHint">至少需要 2 名玩家才能开始</p>
   </div>
@@ -108,6 +144,7 @@
         <span class="feed-ico">💬</span>
         <span id="feedDot" class="feed-dot hidden"></span>
       </button>
+      <button class="mini-btn" id="btnItems" title="道具栏（车票 / 地标凭证）">🎒</button>
       <button class="mini-btn" id="btnMarket" title="交易市场">
         <span>🏷</span>
         <span id="marketDot" class="feed-dot hidden"></span>
@@ -116,6 +153,7 @@
         <span>🏦</span>
         <span id="bankDot" class="feed-dot hidden"></span>
       </button>
+      <button class="mini-btn gm" id="btnGM" title="GM 调试台（自定义骰子 / 传送 / 牌序）">🎛</button>
       <button class="mini-btn" id="btnAuto" title="一键托管">🤖</button>
       <button class="mini-btn" id="btnSound" title="音效">🔊</button>
       <button class="mini-btn" id="btnHelp" title="玩法说明">规则</button>
@@ -146,12 +184,13 @@
                 <div class="die" id="die2"></div>
               </div>
               <div class="pot-line">
-                <span>🅿️ 免费停车奖池</span>
+                <span>🎡 游乐场奖池</span>
                 <b id="potValue">¥0</b>
               </div>
             </div>
           </div>
           <div id="tiles"></div>
+          <div id="lmkLayer"></div>
           <div id="tokenLayer"></div>
         </div>
       </div>
@@ -179,6 +218,10 @@
     </aside>
   </div>
 
+  <!-- 🎡 回牌桌浮标：在 21 点牌桌期间「回棋盘筹钱」时留在屏幕右下角，
+       点一下回桌接着押。牌桌弹窗开着 / 牌桌散了会自动隐藏。 -->
+  <button id="btnBackTable" class="fab-table hidden" title="回到 21 点牌桌">🎡 回牌桌 <b id="backTableT">--</b></button>
+
   <!-- 抽屉遮罩：#game 是 position:fixed，自成层叠上下文；
        遮罩必须留在 #game 内部，才能与 #sidePanel 比 z-index。
        若放到 body 下，它的 z-index 会盖住整个 #game —— 抽屉既发暗发糊，又点不动。 -->
@@ -198,7 +241,13 @@
 <!-- 飘字 -->
 <div id="fxLayer" class="fx-layer"></div>
 
-<script src="/socket.io/socket.io.js"></script>
-<script src="app.js"></script>
+<script>
+  /* 承上：把 sharecode 也带给 socket.io 客户端与 app.js 本体 */
+  (function () {
+    var q = window.__MP_SHARE_Q || '';
+    document.write('<script src="/socket.io/socket.io.js' + q + '"><\/script>');
+    document.write('<script src="app.js' + q + '"><\/script>');
+  })();
+</script>
 </body>
 </html>
