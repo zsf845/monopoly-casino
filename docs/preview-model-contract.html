@@ -7,7 +7,7 @@
 <style>
   html,body{margin:0;height:100%;background:#12181d;overflow:hidden;
     font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
-  canvas{display:block}
+  canvas{display:block;touch-action:none}   /* 手势全接管，禁掉页面滚动/缩放 */
   #hud{position:fixed;left:10px;top:8px;color:#cfd8de;font-size:12px;line-height:1.5;
     background:rgba(10,14,18,.72);padding:6px 10px;border-radius:8px;pointer-events:none}
   #hud b{color:#ffd27f;font-weight:600}
@@ -113,6 +113,29 @@ function addSign(s, cx, cz){
 /* ---------- 布局 / 相机 / 重建 ---------- */
 let layer = new T.Group(); scene.add(layer);
 
+/* S1 自由镜头：球坐标 {d, el, az, ty, tz}，rebuild 只管场景，相机独立应用 */
+const LIM = { d: [2.2, 40], el: [0.12, 1.38] };
+function presetView(){
+  const wide = innerWidth >= innerHeight * 1.05;
+  return wide ? { d: 7.6, el: 0.60, az: Math.PI, tx: 0, ty: 0.19, tz: 0.05 }
+              : { d: 15.0, el: 0.72, az: Math.PI, tx: 0, ty: -0.57, tz: 0.0 };
+}
+let view = presetView();
+function applyCam(){
+  const ce = Math.cos(view.el);
+  cam.position.set(view.tx + Math.sin(view.az) * ce * view.d,
+                   view.ty + Math.sin(view.el) * view.d,
+                   view.tz + Math.cos(view.az) * ce * view.d);
+  cam.lookAt(view.tx, view.ty, view.tz);
+  scene.fog.near = view.d * 0.95;           /* 雾跟距离走，拉远时远处照样渐隐 */
+  scene.fog.far  = view.d * 2.6;
+}
+let raf = 0;
+function requestRender(){                    /* 交互帧 rAF 节流；阴影是静态的，不用重烘 */
+  if (!raf) raf = requestAnimationFrame(() => { raf = 0; applyCam(); renderer.render(scene, cam); });
+}
+function resetView(){ view = presetView(); requestRender(); }
+
 function rebuild(){
   layer.traverse(o => {
     if (o.isMesh && o.geometry !== signGeo) o.geometry.dispose();
@@ -143,18 +166,14 @@ function rebuild(){
     addSign(s, cx, cz);
   }
 
-  const P = wide ? { d: 7.6, el: 0.60, ty: 0.19, tz: 0.05 }
-                 : { d: 15.0, el: 0.72, ty: -0.57, tz: 0.0 };
-  scene.fog = new T.Fog(BG, P.d * 0.95, P.d * 2.6);   // 远端融进背景，消掉"大片绿"的空洞感
-  const ce = Math.cos(P.el);
-  cam.position.set(0, P.ty + Math.sin(P.el) * P.d, P.tz - ce * P.d);
-  cam.lookAt(0, P.ty, P.tz);
+  scene.fog = new T.Fog(BG, view.d * 0.95, view.d * 2.6);   // 远端融进背景，消掉"大片绿"的空洞感
+  applyCam();
 
   renderer.shadowMap.needsUpdate = true;
   renderer.render(scene, cam);
   const r = renderer.info.render;
   hud.innerHTML = `模型契约 · 6 视觉态　drawcall <b>${r.calls}</b> · 三角形 <b>${r.triangles.toLocaleString()}</b>`
-    + `<br><span class="dim">改 docs/model-contract.js 的 REGISTRY，本页自动跟随（调用点零改动）</span>`;
+    + `<br><span class="dim">拖拽旋转 · 右键/双指平移 · 滚轮/捏合缩放 · 双击复位 ｜ 改 REGISTRY 本页自动跟随</span>`;
 }
 
 const hud = document.getElementById('hud');
@@ -162,11 +181,70 @@ addEventListener('resize', () => {
   renderer.setSize(innerWidth, innerHeight);
   cam.aspect = innerWidth / innerHeight;
   cam.updateProjectionMatrix();
+  view = presetView();                       /* 布局变了，取景回预设 */
   rebuild();
 });
 rebuild();
 
-window.__MP3D = { rebuild, scene, renderer, cam, models: M };
+/* ---------- S1 交互：拖拽旋转 / 右键平移 / 滚轮缩放 / 双指捏合+平移 / 双击复位 ---------- */
+const el = renderer.domElement;
+const HFOV = () => Math.tan(cam.fov * Math.PI / 360);
+let drag = null;                             // {mode:'rot'|'pan', x, y}
+function panBy(dx, dy){                      // 屏幕像素 → 地面平移（拖下=看向前方）
+  const k = view.d * 2 * HFOV() / innerHeight;
+  const sa = Math.sin(view.az), ca = Math.cos(view.az);
+  // right=(ca, -sa)，forward=(-sa, -ca)：target -= right*dx·k + forward*(-dy)·k
+  view.tx += (-ca * dx - sa * dy) * k;
+  view.tz += ( sa * dx - ca * dy) * k;
+}
+el.addEventListener('pointerdown', e => {
+  el.setPointerCapture(e.pointerId);
+  drag = { mode: (e.button === 2 || e.ctrlKey) ? 'pan' : 'rot', x: e.clientX, y: e.clientY };
+});
+el.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.mode === 'rot'){
+    view.az -= dx * 0.005;
+    view.el  = Math.min(LIM.el[1], Math.max(LIM.el[0], view.el - dy * 0.005));
+  } else panBy(dx, dy);
+  requestRender();
+});
+addEventListener('pointerup',     () => { drag = null; });
+addEventListener('pointercancel', () => { drag = null; });
+el.addEventListener('contextmenu', e => e.preventDefault());
+el.addEventListener('wheel', e => {
+  e.preventDefault();
+  view.d = Math.min(LIM.d[1], Math.max(LIM.d[0], view.d * (e.deltaY > 0 ? 1.12 : 0.89)));
+  requestRender();
+}, { passive: false });
+let pinch = null;                            // {d, mx, my}
+el.addEventListener('touchstart', e => {
+  if (e.touches.length === 2){
+    const [a, b] = e.touches;
+    pinch = { d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+              mx: (a.clientX + b.clientX) / 2, my: (a.clientY + b.clientY) / 2 };
+    drag = null;
+  }
+}, { passive: true });
+el.addEventListener('touchmove', e => {
+  if (!pinch || e.touches.length !== 2) return;
+  e.preventDefault();
+  const [a, b] = e.touches;
+  const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+  const mx = (a.clientX + b.clientX) / 2, my = (a.clientY + b.clientY) / 2;
+  view.d = Math.min(LIM.d[1], Math.max(LIM.d[0], view.d * pinch.d / Math.max(d, 1)));
+  panBy(mx - pinch.mx, my - pinch.my);
+  pinch = { d, mx, my };
+  requestRender();
+}, { passive: false });
+addEventListener('touchend', () => { pinch = null; });
+el.addEventListener('dblclick', e => { e.preventDefault(); resetView(); });
+
+window.__MP3D = { rebuild, scene, renderer, cam, models: M, view: () => view, resetView, requestRender,
+  /* headless 无 BeginFrame，rAF 不跑；测试走同步渲染，必须先 applyCam 再画 */
+  renderNow: () => { applyCam(); renderer.render(scene, cam); } };
 </script>
 </body>
 </html>
