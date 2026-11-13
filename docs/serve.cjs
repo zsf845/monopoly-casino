@@ -10,4 +10,4 @@ http.createServer((req,res)=>{
     res.writeHead(200,{'Content-Type':MIME[path.extname(f)]||'application/octet-stream','Access-Control-Allow-Origin':'*'});
     res.end(d);
   });
-}).listen(8100,'127.0.0.1',()=>console.log('serving',root,'on 8100'));
+}).listen(8101,'127.0.0.1',()=>console.log('serving',root,'on 8101'));
