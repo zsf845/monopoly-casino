@@ -13,7 +13,7 @@
 | 房子分几档 | **3 档模型 + 1 个空态**（低 / 中 / 地标），映射 `houses 1~2 / 3~4 / 5` |
 | 模型来源能否参考 ref-game | **能，且我们已经在做同构的事**；值得抄的是它的「Builder + 注册表 + 静动分离」契约层，不是具体造型 |
 | 要不要引入 GLTF | 骨架期**不引入**；房子/地标仍走程序化几何。Q 版人物是唯一例外，单列待定 |
-| 下一步 | S0 数据层已落地（`docs/model-contract.js`，6 态断言通过）；下一步做渲染层最小预览，仍不铺 40 格 |
+| 下一步 | S0 **已完成**（数据层 `docs/model-contract.js` + 渲染层 `docs/preview-model-contract.html`）；下一步 S1 自由镜头 |
 
 ---
 
@@ -73,7 +73,12 @@ function modelsFor(houses) {
 验收标准：**替换任一占位体时，调用点 diff = 0**（只改注册表），已由 `.workbuddy/sim/regress-model-contract.js` 断言。
 
 本轮只落**数据层**，严格守住 S0 边界：不铺 40 格、不接 state、不做镜头、不碰现有 `preview-*.html`。
-渲染层（让 6 个视觉态可见的最小预览）留到下一步。
+
+渲染层已跟进：`docs/preview-model-contract.html`——6 视觉态最小预览（桌面 6×1 / 手机 3×2），
+只消费 `MP3DModels`，**不硬编码任何 size / color**。端到端验收【实测】：
+把 `house.mid` 注册成红色圆柱（`geo:'cyl', color:'#c0504d'`）后 `rebuild()`，
+`h3`/`h4` 两格变圆柱、其余四格不变、`drawcall 26` 不变——**HTML 一行未改**。
+成本：`drawcall 26 · 三角形 242`（换成 12 段圆柱后 350）。
 
 ---
 

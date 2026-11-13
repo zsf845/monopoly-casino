@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>模型契约 · 6 视觉态（S0）</title>
+<style>
+  html,body{margin:0;height:100%;background:#12181d;overflow:hidden;
+    font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+  canvas{display:block}
+  #hud{position:fixed;left:10px;top:8px;color:#cfd8de;font-size:12px;line-height:1.5;
+    background:rgba(10,14,18,.72);padding:6px 10px;border-radius:8px;pointer-events:none}
+  #hud b{color:#ffd27f;font-weight:600}
+  #hud .dim{color:#8fa0ab;font-size:11px}
+  @media (max-width:700px){ #hud{font-size:11px;padding:5px 8px} #hud .dim{display:none} }
+</style>
+</head>
+<body>
+<div id="hud">加载中…</div>
+<!-- 契约数据层：本页唯一的模型来源，改 REGISTRY 本页自动跟随 -->
+<script src="./model-contract.js"></script>
+<script type="module">
+import * as T from './vendor/three.module.min.js';
+
+const M = window.MP3DModels;
+const renderer = new T.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = T.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate = false;        // 静态场景：只烘一帧阴影
+document.body.appendChild(renderer.domElement);
+
+const scene = new T.Scene();
+const BG = '#161d1a';                        // 深绿灰：与雾同色，地面渐隐不出现硬地平线
+scene.background = new T.Color(BG);
+const cam = new T.PerspectiveCamera(33, innerWidth / innerHeight, 0.1, 60);
+
+const sun = new T.DirectionalLight('#fff2dd', 2.4);
+sun.position.set(6, 10, 5);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+Object.assign(sun.shadow.camera, { left: -8, right: 8, top: 8, bottom: -8, near: 1, far: 30 });
+sun.shadow.camera.updateProjectionMatrix();
+scene.add(sun, new T.HemisphereLight('#9db8cc', '#41503c', 1.0));
+
+const ground = new T.Mesh(
+  new T.PlaneGeometry(60, 60),
+  new T.MeshLambertMaterial({ color: '#7fa95f' }));
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+/* ---------- 展示位 ---------- */
+const STEP = 1.15;
+const matCache = new Map();
+const matFor = c => (matCache.has(c)
+  ? matCache.get(c)
+  : matCache.set(c, new T.MeshLambertMaterial({ color: c })).get(c));
+
+function slab(cx, cz){                        // 统一 1×1 格板，提供边界感
+  const m = new T.Mesh(new T.BoxGeometry(0.96, 0.02, 0.96), matFor('#a9ba8e'));
+  m.position.set(cx, 0.011, cz);
+  m.receiveShadow = true;
+  layer.add(m);
+}
+
+function addHouse(desc, x, z, ry){            // 契约调用点：只读 desc，不写死任何造型
+  const [w, h, d] = desc.size;
+  const geo = desc.geo === 'cyl'
+    ? new T.CylinderGeometry(w / 2, w / 2, h, 12)
+    : new T.BoxGeometry(w, h, d);
+  const m = new T.Mesh(geo, matFor(desc.color));
+  m.position.set(x, h / 2, z);
+  m.rotation.y = ry;
+  m.castShadow = desc.castShadow !== false;
+  m.receiveShadow = true;
+  layer.add(m);
+}
+
+function cnv(w, h, draw){
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  draw(cv.getContext('2d'), w, h);
+  const t = new T.CanvasTexture(cv);
+  t.colorSpace = T.SRGBColorSpace; t.anisotropy = 4;
+  return t;
+}
+
+const TIER_CN = { empty: '空地', low: '小屋', mid: '大楼', landmark: '地标' };
+function signFor(s){                          // 精简文案：只在 ×2 时标数量
+  const text = s.tier === 'empty' ? TIER_CN.empty
+    : `h${s.houses} · ${TIER_CN[s.tier]}${s.count === 2 ? ' ×2' : ''}`;
+  return cnv(320, 72, (g, w, h) => {
+    g.fillStyle = '#26303a'; g.fillRect(0, 0, w, h);
+    g.strokeStyle = 'rgba(255,255,255,.22)'; g.lineWidth = 3; g.strokeRect(2, 2, w - 4, h - 4);
+    g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.font = '600 38px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+    g.fillText(text, w / 2, h / 2 + 2);
+  });
+}
+
+const signGeo = new T.PlaneGeometry(0.85, 0.19);
+function addSign(s, cx, cz){
+  const m = new T.Mesh(signGeo, new T.MeshBasicMaterial({ map: signFor(s) }));
+  m.position.set(cx, 0.15, cz - 0.42);   /* 收进格内前沿：伸出会压下排格板 */
+  m.rotation.set(-0.572, Math.PI, 0, 'YXZ');   // 复用已验证的倾角，朝向相机
+  layer.add(m);
+  const trim = new T.Mesh(new T.BoxGeometry(0.82, 0.02, 0.17), matFor('#cfc8b6'));
+  trim.position.set(cx, 0.045, cz - 0.40);
+  layer.add(trim);
+}
+
+/* ---------- 布局 / 相机 / 重建 ---------- */
+let layer = new T.Group(); scene.add(layer);
+
+function rebuild(){
+  layer.traverse(o => {
+    if (o.isMesh && o.geometry !== signGeo) o.geometry.dispose();
+  });
+  scene.remove(layer);
+  layer = new T.Group(); scene.add(layer);
+
+  const wide = innerWidth >= innerHeight * 1.05;
+  for (let i = 0; i < 6; i++){
+    let cx, cz;
+    if (wide){ cx = (5 * STEP) / 2 - i * STEP; cz = 0; }         // 横屏：6×1，左→右 h 递增
+    else {
+      const c = i % 3, r = (i / 3) | 0;
+      cx = STEP - c * STEP;                                       // 竖屏：3×2，首行最远
+      cz = 1.15 - r * 2.30;   /* 2.3：1.9 时上排会被下排地标透过去遮住 */
+    }
+    const s = Object.assign({ houses: i }, M.modelsFor(i));
+    slab(cx, cz);
+    if (s.key){
+      const d = M.Models.get('house', s.tier);
+      if (s.count === 1) addHouse(d, cx, cz, 0.08);
+      else {
+        const off = d.size[0] * 0.62 + 0.06;
+        addHouse(d, cx - off, cz, -0.14);
+        addHouse(d, cx + off, cz, 0.14);
+      }
+    }
+    addSign(s, cx, cz);
+  }
+
+  const P = wide ? { d: 7.6, el: 0.60, ty: 0.19, tz: 0.05 }
+                 : { d: 15.0, el: 0.72, ty: -0.57, tz: 0.0 };
+  scene.fog = new T.Fog(BG, P.d * 0.95, P.d * 2.6);   // 远端融进背景，消掉"大片绿"的空洞感
+  const ce = Math.cos(P.el);
+  cam.position.set(0, P.ty + Math.sin(P.el) * P.d, P.tz - ce * P.d);
+  cam.lookAt(0, P.ty, P.tz);
+
+  renderer.shadowMap.needsUpdate = true;
+  renderer.render(scene, cam);
+  const r = renderer.info.render;
+  hud.innerHTML = `模型契约 · 6 视觉态　drawcall <b>${r.calls}</b> · 三角形 <b>${r.triangles.toLocaleString()}</b>`
+    + `<br><span class="dim">改 docs/model-contract.js 的 REGISTRY，本页自动跟随（调用点零改动）</span>`;
+}
+
+const hud = document.getElementById('hud');
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  cam.aspect = innerWidth / innerHeight;
+  cam.updateProjectionMatrix();
+  rebuild();
+});
+rebuild();
+
+window.__MP3D = { rebuild, scene, renderer, cam, models: M };
+</script>
+</body>
+</html>
