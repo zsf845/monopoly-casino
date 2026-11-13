@@ -83,9 +83,12 @@
 
 ### 1. 静态几何合并优先于实例化
 
-代码证据：`mergeGeometries` 出现 8 次、`BufferGeometryUtils` 12 次；运行时 `drawElementsInstanced` 仅 20 次，而普通 `drawElements` 1,681 次。
+代码证据（**2026-11-13 复核更正**）：运行时 `drawElements` 1,681 次 vs `drawElementsInstanced` 仅 20 次；游戏里有**自建静态合并器 `By()`**（字符偏移 744140），按「材质 uuid + castShadow + receiveShadow + layers.mask」分桶，把每个几何 `clone().applyMatrix4(matrixWorld)` 烘焙到世界坐标后焊成 `level-merged`；标了 `noMerge` 的、SkinnedMesh / InstancedMesh / 多材质者跳过并挪到 `dynRoot`。
 
-**含义**：B 把「形状不同、材质相同、永远不动」的东西焊成一个大 BufferGeometry，一次画完。棋盘上与它对应的是「路面 + 斑马线 + 盲道 + 广场 + 水池」——这些现在走实例化（7 个批次），如果焊成一个 4 个批次能再省 3 次调用。
+> ⚠️ **更正**：初版写的「`mergeGeometries` 出现 8 次、`BufferGeometryUtils` 12 次」是**错的**。实测这 8 次全部落在 three.js **内联库** `BufferGeometryUtils` 的函数实现体里（字符偏移 737700~739802，全是 `console.error` 报错串和合并循环），不是游戏调用。静态关键字计数会把「库源码」当成「游戏行为」，凡引用压缩单文件的 API 计数都得先定位函数体再下结论。
+> 结论（静态合并优先于实例化）靠**运行时 GL 数据 + `By()` 函数体**仍然成立，但依据必须换成上面两条。
+
+**含义**：B 把「形状不同、材质相同、永远不动」的东西焊成一个大 BufferGeometry，一次画完。棋盘上与它对应的是「路面 + 斑马线 + 盲道 + 广场 + 水池」——这些现在走实例化（7 个批次），如果焊成一个 4 个批次能再省 3 次调用。**注意**：这条只适用于永不变化的静态件；棋盘每回合 `houses/owner` 都会变，格子建筑不能焊死（见决策记录 `frontend-3d-model-contract-decision-*.md`）。
 
 ### 2. 投影由配置决定，默认不投
 
