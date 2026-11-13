@@ -11,3 +11,6 @@ data/
 .workbuddy/
 .playwright-mcp/
 .wbapp_*.genie
+
+# 预览截图（本机验收产物，体积大，不进仓库）
+docs/shots/

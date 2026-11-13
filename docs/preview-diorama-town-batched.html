@@ -1,0 +1,929 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>地产大亨 · 立体小镇风格原型</title>
+<style>
+:root{--line:rgba(30,50,70,.12);--text:#22303e;--muted:#6b8091;--accent:#3f8e7a;
+  --font:"PingFang SC","Microsoft YaHei",-apple-system,"Segoe UI",sans-serif}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;font-family:var(--font);overflow:hidden;color:var(--text)}
+body{display:flex;flex-direction:column;
+  background:linear-gradient(#9ec9ec 0%,#c2dff5 26%,#dfeef9 46%,#e7f1f8 62%,#e7f1f8 100%)}
+#bar{flex:0 0 auto;display:flex;align-items:center;gap:6px;padding:8px 14px;
+  border-bottom:1px solid var(--line);background:rgba(255,255,255,.72);backdrop-filter:blur(8px);flex-wrap:wrap;z-index:5}
+#bar b{font-size:12px;color:var(--muted);font-weight:500}
+.btn{padding:5px 11px;border-radius:999px;border:1px solid var(--line);background:rgba(255,255,255,.6);
+  color:var(--text);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
+.btn.on{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:500}
+#hint{margin-left:auto;font-size:11.5px;color:var(--muted)}
+#stage{position:relative;flex:1 1 auto;min-height:0;overflow:hidden}
+#cv{display:block;width:100%;height:100%}
+#hud{position:absolute;left:12px;bottom:12px;font-size:11px;color:#5a6f80;line-height:1.5;
+  background:rgba(255,255,255,.7);border:1px solid var(--line);border-radius:8px;padding:5px 10px;pointer-events:none}
+#tag{position:absolute;right:12px;bottom:12px;font-size:11px;color:#5a6f80;
+  background:rgba(255,255,255,.7);border:1px solid var(--line);border-radius:8px;padding:5px 10px;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="bar">
+  <b>机位</b>
+  <button class="btn" data-p="town44">小镇 44°</button>
+  <button class="btn" data-p="town52">小镇 52°</button>
+  <button class="btn" data-p="town60">小镇 60°</button>
+  <button class="btn" data-p="ortho">读盘 · 正交 56°</button>
+  <button class="btn" data-p="close">参考同机位 · 近景</button>
+  <b style="margin-left:8px">尺寸</b>
+  <button class="btn" data-w="desk">桌面</button>
+  <button class="btn" data-w="phone">手机 512</button>
+  <div id="hint">真实 WebGL 渲染 · 40 格真实数据 · 全 3D 标牌，无 DOM 贴字</div>
+</div>
+<div id="stage">
+  <canvas id="cv"></canvas>
+  <div id="hud"></div>
+  <div id="tag">小镇原型 · 非最终资产</div>
+</div>
+<script type="module">
+import * as T from './vendor/three.module.min.js';
+
+/* ================= 棋盘数据（与 src/board.js 一致） ================= */
+const GC={brown:'#a16207',lightblue:'#38bdf8',pink:'#e879f9',orange:'#fb923c',
+  red:'#8b5cf6',yellow:'#facc15',green:'#06b6d4',darkblue:'#3b82f6'};
+// 小镇版把街区色降饱和，保留色相辨识
+const GS={brown:'#c08b4a',lightblue:'#61b6e0',pink:'#e295c4',orange:'#eda268',
+  red:'#9c8fdd',yellow:'#e5c258',green:'#4bbfae',darkblue:'#5f92d6'};
+const BOARD=[
+  {n:'起点',k:'go'},{n:'桂林',g:'brown',p:60},{n:'命运',k:'chest'},
+  {n:'丽江',g:'brown',p:60},{n:'所得税',k:'tax'},{n:'京广铁路',k:'rail',p:200},
+  {n:'兰州',g:'lightblue',p:100},{n:'机会',k:'chance'},{n:'银川',g:'lightblue',p:100},
+  {n:'西宁',g:'lightblue',p:120},{n:'监狱',k:'jail'},
+  {n:'哈尔滨',g:'pink',p:140},{n:'国家电网',k:'util',p:150},{n:'长春',g:'pink',p:140},
+  {n:'沈阳',g:'pink',p:160},{n:'京沪铁路',k:'rail',p:200},{n:'成都',g:'red',p:220},
+  {n:'命运',k:'chest'},{n:'重庆',g:'red',p:220},{n:'昆明',g:'red',p:240},
+  {n:'游乐场',k:'parking'},
+  {n:'郑州',g:'orange',p:180},{n:'机会',k:'chance'},{n:'济南',g:'orange',p:180},
+  {n:'青岛',g:'orange',p:200},{n:'陇海铁路',k:'rail',p:200},{n:'武汉',g:'yellow',p:260},
+  {n:'南京',g:'yellow',p:260},{n:'自来水',k:'util',p:150},{n:'苏州',g:'yellow',p:280},
+  {n:'入狱',k:'gotojail'},
+  {n:'广州',g:'green',p:300},{n:'深圳',g:'green',p:300},{n:'命运',k:'chest'},
+  {n:'东莞',g:'green',p:320},{n:'哈大铁路',k:'rail',p:200},{n:'机会',k:'chance'},
+  {n:'北京',g:'darkblue',p:350},{n:'奢侈税',k:'tax'},{n:'上海',g:'darkblue',p:400}
+];
+const OWNER={1:0,3:0,6:1,9:1,13:2,16:2,26:3,29:3,31:0,37:1,39:2};
+const PCOL=['#f0a05a','#6c8cf0','#4cc0a0','#e8829a'];
+const HOUSES={1:1,3:2,6:3,9:4,26:3,39:5};
+const LMK={37:3,31:2};
+const PAWNS={2:0,6:1,13:2,20:3};
+const MORT={16:1};
+
+/* ================= 几何常量 ================= */
+const HALF=6.05, PARK=3.35, LOTA=4.25, LOTB=HALF, PR=(PARK+LOTA)/2;
+const EDGE_W=(i)=>(i%10===0||i===0)?1.55:1;
+
+function tileBox(i){
+  if(i<=10){ // 底边 S：从右往左
+    let acc=0;for(let k=0;k<i;k++)acc+=EDGE_W(k);
+    const w=EDGE_W(i);return{side:'S',x0:HALF-acc-w,x1:HALF-acc,z0:LOTA,z1:LOTB,w,d:LOTB-LOTA};
+  }
+  if(i<=20){ // 左边 W：从下往上
+    let acc=1.55;for(let k=11;k<i;k++)acc+=EDGE_W(k);
+    const w=EDGE_W(i);return{side:'W',z0:HALF-acc-w,z1:HALF-acc,x0:-HALF,x1:-LOTA,w:LOTB-LOTA,d:w};
+  }
+  if(i<=30){ // 上边 N：从左往右
+    let acc=1.55;for(let k=21;k<i;k++)acc+=EDGE_W(k);
+    const w=EDGE_W(i);return{side:'N',x0:-HALF+acc,x1:-HALF+acc+w,z0:-HALF,z1:-LOTA,w,d:LOTB-LOTA};
+  }
+  let acc=1.55;for(let k=31;k<i;k++)acc+=EDGE_W(k); // 右边 E：从上往下
+  const w=EDGE_W(i);return{side:'E',z0:-HALF+acc,z1:-HALF+acc+w,x0:LOTA,x1:HALF,w:LOTB-LOTA,d:w};
+}
+const ROT={S:Math.PI,N:0,W:Math.PI/2,E:-Math.PI/2};
+function tileCenter(i){const b=tileBox(i);return{cx:(b.x0+b.x1)/2,cz:(b.z0+b.z1)/2,b};}
+function at(i,radius,along){ // 地块内按半径/沿边坐标取点
+  const b=tileBox(i),s=b.side;
+  const mid=(((s==='S'||s==='N')?(b.x0+b.x1):(b.z0+b.z1))/2)+ (along||0);
+  if(s==='S')return{x:mid,z:+radius};
+  if(s==='N')return{x:mid,z:-radius};
+  if(s==='W')return{x:-radius,z:mid};
+  return{x:+radius,z:mid};
+}
+
+/* ================= 渲染器 / 场景 ================= */
+const stage=document.getElementById('stage'), canvas=document.getElementById('cv');
+const hud=document.getElementById('hud');
+const renderer=new T.WebGLRenderer({canvas,antialias:true,alpha:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.shadowMap.enabled=true;
+renderer.shadowMap.type=T.PCFSoftShadowMap;
+renderer.outputColorSpace=T.SRGBColorSpace;
+renderer.toneMapping=T.ACESFilmicToneMapping;
+renderer.toneMappingExposure=1.05;
+
+const scene=new T.Scene();
+scene.fog=new T.FogExp2('#e7f1f8',0.0105);
+
+const hemi=new T.HemisphereLight(0xd2e8ff,0x7d9268,1.15);scene.add(hemi);
+const sun=new T.DirectionalLight(0xffeec2,2.6);
+sun.position.set(-6.5,13,10.5);
+sun.castShadow=true;
+sun.shadow.mapSize.set(2048,2048);
+Object.assign(sun.shadow.camera,{left:-9,right:9,top:9,bottom:-9,near:2,far:44});
+sun.shadow.bias=-0.0004;sun.shadow.normalBias=0.015;
+sun.shadow.camera.updateProjectionMatrix();
+// 静态场景：阴影贴图只算一次（棋盘不会自己动，只有盖房/破产时才需要 needsUpdate）
+const STATIC_SHADOW=new URLSearchParams(location.search).get('shadow')!=='live';
+if(STATIC_SHADOW)renderer.shadowMap.autoUpdate=false;
+scene.add(sun);
+const fill=new T.DirectionalLight(0xa8c8f0,0.30);fill.position.set(8,6,-8);scene.add(fill);
+
+/* ================= 程序化贴图 ================= */
+function cnv(w,h,draw){
+  const c=document.createElement('canvas');c.width=w;c.height=h;
+  draw(c.getContext('2d'),w,h);
+  const t=new T.CanvasTexture(c);t.colorSpace=T.SRGBColorSpace;t.anisotropy=4;return t;
+}
+function noiseTex(base,spot,amt,rep){
+  const t=cnv(256,256,(g,w,h)=>{
+    g.fillStyle=base;g.fillRect(0,0,w,h);
+    for(let i=0;i<amt;i++){
+      g.fillStyle=spot;g.globalAlpha=Math.random()*0.35;
+      const r=Math.random()*2.4;
+      g.beginPath();g.arc(Math.random()*w,Math.random()*h,r,0,7);g.fill();
+    }
+    g.globalAlpha=1;
+  });
+  t.wrapS=t.wrapT=T.RepeatWrapping;t.repeat.set(rep,rep);return t;
+}
+const texGrass=noiseTex('#86c063','#458334',2400,10);
+const texRoad=noiseTex('#9ba1ab','#6f757f',2600,7);
+const texWalk=noiseTex('#ddd6c4','#c0b7a2',1800,9);
+const texSoil=noiseTex('#b08a63','#8a6a49',1400,4);
+
+const M4=new T.Matrix4(),QT=new T.Quaternion(),EU=new T.Euler(),PV=new T.Vector3(),SV=new T.Vector3(),CC=new T.Color();
+
+/* ================= 静态合批系统（对齐 ref-game 的组织方式） =================
+   所有静态体块不再各建一个 Mesh，而是按「单位几何 + 材质大类 + 是否投影」
+   分桶，最后一次性生成 InstancedMesh，颜色走 instanceColor 逐实例上色。 */
+const GEOS={
+  box:new T.BoxGeometry(1,1,1),
+  cone4:new T.ConeGeometry(0.5,1,4),
+  cone5:new T.ConeGeometry(0.5,1,5),
+  cone14:new T.ConeGeometry(0.5,1,14),
+  cyl6:new T.CylinderGeometry(0.5,0.5,1,6),
+  cyl8:new T.CylinderGeometry(0.5,0.5,1,8),
+  cyl14:new T.CylinderGeometry(0.5,0.5,1,14),
+  circle:(()=>{const g=new T.CircleGeometry(0.5,40);g.rotateX(-Math.PI/2);return g;})(),
+  torus:new T.TorusGeometry(1,0.06,8,40),
+  plane:(()=>{const g=new T.PlaneGeometry(1,1);g.rotateX(-Math.PI/2);return g;})()
+};
+const MATS={
+  matte:new T.MeshStandardMaterial({color:'#ffffff',roughness:.85}),
+  roof :new T.MeshStandardMaterial({color:'#ffffff',roughness:.70}),
+  semi :new T.MeshStandardMaterial({color:'#ffffff',roughness:.45,metalness:.25}),
+  metal:new T.MeshStandardMaterial({color:'#ffffff',roughness:.50,metalness:.40})
+};
+const IB=new Map();
+let MID=0;
+function ibAdd(gk,mk,cast,x,y,z,sx,sy,sz,ry,color,rx,rz){
+  const M=(typeof mk==='string')?MATS[mk]:mk;
+  const mid=M.__id||(M.__id=++MID);
+  const key=gk+'|'+mid+'|'+(cast?1:0);
+  let b=IB.get(key);
+  if(!b){b={g:GEOS[gk],m:M,cast:!!cast,it:[]};IB.set(key,b);}
+  b.it.push({x,y,z,
+    sx:sx===undefined?1:sx, sy:sy===undefined?1:sy, sz:sz===undefined?1:sz,
+    rx:rx||0, ry:ry||0, rz:rz||0, color:color||null});
+}
+function flushB(){
+  let total=0;
+  for(const b of IB.values()){
+    const n=b.it.length; if(!n)continue;
+    const m=new T.InstancedMesh(b.g,b.m,n);
+    m.castShadow=b.cast; m.receiveShadow=true;
+    let hasColor=false; for(const o of b.it){if(o.color){hasColor=true;break;}}
+    for(let i=0;i<n;i++){
+      const o=b.it[i];
+      EU.set(o.rx,o.ry,o.rz); QT.setFromEuler(EU);
+      M4.compose(PV.set(o.x,o.y,o.z),QT,SV.set(o.sx,o.sy,o.sz));
+      m.setMatrixAt(i,M4);
+      if(hasColor)m.setColorAt(i,CC.set(o.color||'#ffffff'));
+    }
+    m.instanceMatrix.needsUpdate=true;
+    if(m.instanceColor)m.instanceColor.needsUpdate=true;
+    scene.add(m); total++;
+  }
+  IB.clear();
+  return total;
+}
+function toW(px,pz,ry,lx,lz){const c=Math.cos(ry),s=Math.sin(ry);return{x:px+lx*c+lz*s,z:pz-lx*s+lz*c};}
+
+/* ================= 地面 / 台基 / 道路 / 公园 ================= */
+const Y=0; // 地面顶面
+const ground=new T.Mesh(new T.PlaneGeometry(220,220),
+  new T.MeshStandardMaterial({color:'#ccd5cc',roughness:1}));
+ground.rotation.x=-Math.PI/2;ground.position.y=-0.46;ground.receiveShadow=true;scene.add(ground);
+
+// 台基（棋盘的“板”）
+const mSoil=new T.MeshStandardMaterial({map:texSoil,color:'#ffffff',roughness:1});
+const mSide=new T.MeshStandardMaterial({color:'#d8cdb6',roughness:.9});
+const slab=new T.Mesh(new T.BoxGeometry(2*HALF+0.3,0.44,2*HALF+0.3),
+  [mSide,mSide,mSide,mSide,mSide,mSide]);
+slab.position.y=-0.22;slab.receiveShadow=true;scene.add(slab);
+const soilTop=new T.Mesh(new T.PlaneGeometry(2*HALF+0.3,2*HALF+0.3),mSoil);
+soilTop.rotation.x=-Math.PI/2;soilTop.position.y=-0.005;soilTop.receiveShadow=true;scene.add(soilTop);
+
+// 公园草地
+const park=new T.Mesh(new T.PlaneGeometry(PARK*2,PARK*2),
+  new T.MeshStandardMaterial({map:texGrass,color:'#ffffff',roughness:1}));
+park.rotation.x=-Math.PI/2;park.position.y=0.006;park.receiveShadow=true;scene.add(park);
+
+// 环形道路
+const mRoad=new T.MeshStandardMaterial({map:texRoad,color:'#ffffff',roughness:.95});
+const mWalk=new T.MeshStandardMaterial({map:texWalk,color:'#ffffff',roughness:.95});
+(function roadRing(){
+  const w=LOTA-PARK, len=2*LOTA;
+  const segs=[
+    {x:0,z:(PARK+LOTA)/2,w:len,d:w},
+    {x:0,z:-(PARK+LOTA)/2,w:len,d:w},
+    {x:(PARK+LOTA)/2,z:0,w:w,d:2*PARK},
+    {x:-(PARK+LOTA)/2,z:0,w:w,d:2*PARK}
+  ];
+  for(const s of segs) ibAdd('plane',mRoad,0,s.x,0.012,s.z,s.w,1,s.d);
+  // 人行道（地块内侧收边）
+  const pw=0.34;
+  const pw2=[
+    {x:0,z:LOTA-pw/2,w:2*LOTB,d:pw},{x:0,z:-(LOTA-pw/2),w:2*LOTB,d:pw},
+    {x:LOTA-pw/2,z:0,w:pw,d:2*LOTB},{x:-(LOTA-pw/2),z:0,w:pw,d:2*LOTB}
+  ];
+  for(const s of pw2) ibAdd('plane',mWalk,0,s.x,0.016,s.z,s.w,1,s.d);
+  // 黄色盲道：贴着路缘走一圈
+  const mTac=new T.MeshStandardMaterial({color:'#e8c24e',roughness:.85});
+  const tz=[
+    {x:0,z:LOTA+0.015,w:2*LOTB,d:0.05},{x:0,z:-(LOTA+0.015),w:2*LOTB,d:0.05},
+    {x:LOTA+0.015,z:0,w:0.05,d:2*LOTB},{x:-(LOTA+0.015),z:0,w:0.05,d:2*LOTB}
+  ];
+  for(const s of tz) ibAdd('plane',mTac,0,s.x,0.019,s.z,s.w,1,s.d);
+})();
+
+// 斑马线 + 路缘石
+const mLine=new T.MeshStandardMaterial({color:'#f7f7f2',roughness:.9});
+const zebra=[];
+for(const sx of[-1,1])for(const sz of[-1,1]){
+  for(let k=0;k<4;k++){
+    zebra.push({x:sx*(PARK+0.62+k*0.16),z:sz*(PARK+0.08),w:0.09,d:0.5});
+    zebra.push({x:sx*(PARK+0.08),z:sz*(PARK+0.62+k*0.16),w:0.5,d:0.09});
+  }
+}
+for(const z of zebra) ibAdd('plane',mLine,0,z.x,0.02,z.z,z.w,1,z.d);
+
+// 公园中心广场 + 水塘 + 小路
+const mPlaza=new T.MeshStandardMaterial({map:texWalk,color:'#f3ece0',roughness:.9});
+ibAdd('circle',mPlaza,0,0,0.022,0,2.56,2.56,2.56,0);
+const mPath=new T.MeshStandardMaterial({map:texWalk,color:'#eadfc7',roughness:.95});
+for(let k=0;k<4;k++){
+  const a=k*Math.PI/2;
+  ibAdd('plane',mPath,0,Math.sin(a)*(PARK/2+0.5),0.02,Math.cos(a)*(PARK/2+0.5),
+        0.62,1,PARK-1.1, a);
+}
+const mWater=new T.MeshStandardMaterial({color:'#9fd6e4',roughness:.25,metalness:.15});
+ibAdd('circle',mWater,0,1.55,0.024,1.45,1.44,1.44,1.44,0);
+const mBank=new T.MeshStandardMaterial({color:'#d9cdb4',roughness:.95});
+const bank=new T.Mesh(new T.RingGeometry(0.72,0.86,32),mBank);
+bank.rotation.x=-Math.PI/2;bank.position.set(1.55,0.023,1.45);scene.add(bank);
+
+/* ================= 材质池 ================= */
+const BODY_COLORS=['#f4e9d2','#faf6ee','#eedfca','#dfe3e4','#f6dcd6','#e8ddc8'];
+const ROOF_COLORS=['#2f7a66','#3d8a74','#5a7d92','#48708a','#2b6f5c'];
+const bodyMats=BODY_COLORS.map(c=>new T.MeshStandardMaterial({color:c,roughness:.85}));
+const roofMats=ROOF_COLORS.map(c=>new T.MeshStandardMaterial({color:c,roughness:.7}));
+const mFlat=new T.MeshStandardMaterial({color:'#e2dbcb',roughness:.85});
+const mWood=new T.MeshStandardMaterial({color:'#a8845f',roughness:.9});
+const mDark=new T.MeshStandardMaterial({color:'#4c555f',roughness:.8});
+const mGlass=new T.MeshStandardMaterial({color:'#6d8ba3',roughness:.55,metalness:.10});
+const mBlossom=['#f6b3cf','#f19fc0','#fbcfdf','#f5adc9'].map(c=>new T.MeshStandardMaterial({color:c,roughness:.9}));
+const mTrunk=new T.MeshStandardMaterial({color:'#8d7058',roughness:.95});
+const mLeaf=new T.MeshStandardMaterial({color:'#6fae58',roughness:.95});
+const mStone=new T.MeshStandardMaterial({color:'#d8d2c4',roughness:.9});
+const mMetal=new T.MeshStandardMaterial({color:'#a9b2ba',roughness:.5,metalness:.4});
+const mRailW=new T.MeshStandardMaterial({color:'#f6f4ee',roughness:.8});
+const mRailG=new T.MeshStandardMaterial({color:'#7fae9a',roughness:.8});
+const mGold=new T.MeshStandardMaterial({color:'#e8b64c',roughness:.4,metalness:.35,emissive:'#4a3006',emissiveIntensity:.3});
+const mRed=new T.MeshStandardMaterial({color:'#d97a72',roughness:.8});
+
+/* ================= 实例池 ================= */
+function pool(geo,mat,max,cast){
+  const m=new T.InstancedMesh(geo,mat,max);
+  m.castShadow=!!cast;m.receiveShadow=true;scene.add(m);
+  let n=0;
+  return{
+    m,
+    add(x,y,z,sx,sy,sz,ry,color,rx,rz){
+      EU.set(rx||0,ry||0,rz||0);
+      QT.setFromEuler(EU);
+      M4.compose(PV.set(x,y,z),QT,SV.set(sx===undefined?1:sx,sy===undefined?1:sy,sz===undefined?1:sz));
+      m.setMatrixAt(n,M4);
+      if(color)m.setColorAt(n,CC.set(color));
+      return n++;
+    },
+    done(){m.count=n;m.instanceMatrix.needsUpdate=true;if(m.instanceColor)m.instanceColor.needsUpdate=true;}
+  };
+}
+const boxG=new T.BoxGeometry(1,1,1);
+const winPool=pool(boxG,mGlass,4200,false);
+const housePool=pool(new T.BoxGeometry(1,1,1),new T.MeshStandardMaterial({color:'#fbf6ec',roughness:.85}),80,true);
+const houseRoofPool=pool(new T.ConeGeometry(0.72,0.5,4),mRed,80,true);
+const trunkPool=pool(new T.CylinderGeometry(0.035,0.055,1,7),mTrunk,260,false);
+const blossom=[0,1,2,3].map(i=>pool(new T.IcosahedronGeometry(1,1),mBlossom[i],420,true));
+const leafPool=pool(new T.IcosahedronGeometry(1,1),mLeaf,200,true);
+const lampPole=pool(new T.CylinderGeometry(0.018,0.022,1,6),mDark,90,false);
+const lampHead=pool(new T.SphereGeometry(0.045,10,8),new T.MeshStandardMaterial({color:'#fff4d6',emissive:'#ffdf9a',emissiveIntensity:.85}),90,false);
+const railPost=pool(new T.BoxGeometry(0.035,0.16,0.035),mRailW,320,false);
+const railBar=pool(new T.BoxGeometry(1,0.028,0.028),mRailG,320,false);
+const benchPool=pool(boxG,mWood,60,true);
+const bushPool=pool(new T.IcosahedronGeometry(1,1),new T.MeshStandardMaterial({color:'#77b463',roughness:.95}),260,true);
+const planterPool=pool(boxG,mStone,120,true);
+const flowerPool=pool(new T.IcosahedronGeometry(1,0),new T.MeshStandardMaterial({color:'#f6a8c0',roughness:.9}),240,false);
+const acPool=pool(boxG,new T.MeshStandardMaterial({color:'#cfd6db',roughness:.7}),200,false);
+const tankPool=pool(new T.CylinderGeometry(0.11,0.11,0.16,10),new T.MeshStandardMaterial({color:'#c7d0d6',roughness:.6}),60,true);
+
+/* ================= 小工具 ================= */
+function addTree(x,z,scale,kind){
+  const s=scale||1;
+  const th=0.62*s;
+  trunkPool.add(x,th/2,z,1,th,1,0);
+  if(kind==='pine'){
+    leafPool.add(x,th+0.2*s,z,0.3*s,0.34*s,0.3*s,0);
+    leafPool.add(x,th+0.44*s,z,0.22*s,0.26*s,0.22*s,0.4);
+    return;
+  }
+  const cl=[[0,th+0.26*s,0,0.34],[0.16,th+0.14*s,0.1,0.26],[-0.15,th+0.2*s,-0.08,0.24],[0.02,th+0.44*s,0.04,0.2]];
+  cl.forEach((c,k)=>{
+    blossom[k%4].add(x+c[0]*s,c[1],z+c[2]*s,c[3]*s,c[3]*0.85*s,c[3]*s,0);
+  });
+}
+function addLamp(x,z){
+  lampPole.add(x,0.30,z,1,0.60,1,0);
+  lampHead.add(x,0.63,z,1,1,1,0);
+}
+function addBench(x,z,ry){
+  benchPool.add(x,0.055,z,0.34,0.03,0.1,ry);
+  benchPool.add(x,0.09,z,0.34,0.03,0.09,ry);
+  benchPool.add(x-0.14,0.03,z,0.03,0.06,0.09,ry);
+  benchPool.add(x+0.14,0.03,z,0.03,0.06,0.09,ry);
+}
+function addPlanter(x,z,s){
+  planterPool.add(x,0.05,z,s,s*0.1,s*0.9,0);
+  for(let k=0;k<3;k++)flowerPool.add(x+(Math.random()-0.5)*s*0.7,0.11,z+(Math.random()-0.5)*s*0.6,0.035,0.03,0.035,0);
+  bushPool.add(x,0.12,z,s*0.35,s*0.16,s*0.3,0);
+}
+
+/* 标牌：全部牌面合并进一张图集，1 次 drawcall */
+const SGC=8, SGW=256, SGH=134;
+const signIdx=new Map();
+BOARD.forEach(t=>{const k=t.n+'|'+(t.g||t.k||'');if(!signIdx.has(k))signIdx.set(k,signIdx.size);});
+const signQuads=[];
+function addSign(i,t,x,z,ry,w){
+  const bw=w||0.78, bh=bw*168/320, cy=0.34+bh/2, r=ry||0;
+  signQuads.push({x,z,ry:r,bw,bh,cy,key:t.n+'|'+(t.g||t.k||'')});
+  // 背板沿法线后退，避免把牌面埋进厚度里
+  const bp=toW(x,z,r,0,-0.014);
+  ibAdd('box','matte',1, bp.x,cy,bp.z, bw,bh,0.014, r, '#d8d2c4');
+  for(const dx of[-bw/2+0.06,bw/2-0.06]){
+    const p=toW(x,z,r,dx,-0.03);
+    ibAdd('box','matte',1, p.x,0.18,p.z, 0.022,0.36,0.022, r, '#a8845f');
+  }
+}
+function buildSigns(){
+  const rows=Math.ceil(signIdx.size/SGC);
+  const W=SGW*SGC, H=Math.max(SGH,rows*SGH);
+  const civ=document.createElement('canvas');civ.width=W;civ.height=H;
+  const g=civ.getContext('2d');
+  g.fillStyle='#fdfbf5';g.fillRect(0,0,W,H);
+  for(const [k,idx] of signIdx){
+    const t=BOARD.find(b=>(b.n+'|'+(b.g||b.k||''))===k);
+    const col=idx%SGC, row=Math.floor(idx/SGC);
+    g.save();g.translate(col*SGW,row*SGH);
+    const strip=t.g?GS[t.g]:'#b9c2c9';
+    g.fillStyle='#fdfbf5';g.fillRect(0,0,SGW,SGH);
+    g.fillStyle=strip;g.fillRect(0,0,SGW,24);
+    g.fillStyle='rgba(255,255,255,.35)';g.fillRect(0,21,SGW,3);
+    g.fillStyle='rgba(30,45,55,.06)';g.fillRect(0,24,SGW,SGH-24);
+    g.fillStyle='#2a3541';
+    g.font='bold '+(t.n.length>=4?37:45)+'px "Microsoft YaHei","PingFang SC",sans-serif';
+    g.textAlign='center';g.textBaseline='middle';
+    g.fillText(t.n,SGW/2,69);
+    if(t.p){g.fillStyle='#7b8794';g.font='600 31px "Helvetica Neue",Arial,sans-serif';g.fillText('¥'+t.p,SGW/2,109);}
+    g.strokeStyle='rgba(35,55,70,.16)';g.lineWidth=3;g.strokeRect(1.5,1.5,SGW-3,SGH-3);
+    g.restore();
+  }
+  const tex=new T.CanvasTexture(civ);
+  tex.colorSpace=T.SRGBColorSpace; tex.anisotropy=8;
+
+  const P=[],N=[],U=[],I=[]; let v=0;
+  for(const q of signQuads){
+    const idx=signIdx.get(q.key)||0;
+    const col=idx%SGC, row=Math.floor(idx/SGC);
+    const u0=(col*SGW)/W, u1=((col+1)*SGW)/W;
+    const v1=1-(row*SGH)/H, v0=1-((row+1)*SGH)/H;
+    const c=Math.cos(q.ry), sn=Math.sin(q.ry), hw=q.bw/2, hh=q.bh/2;
+    for(const [lx,ly] of [[-hw,-hh],[hw,-hh],[hw,hh],[-hw,hh]]){
+      P.push(q.x+lx*c, q.cy+ly, q.z-lx*sn);
+      N.push(sn,0,c);
+    }
+    U.push(u0,v0, u1,v0, u1,v1, u0,v1);
+    I.push(v,v+1,v+2, v,v+2,v+3); v+=4;
+  }
+  const geo=new T.BufferGeometry();
+  geo.setAttribute('position',new T.Float32BufferAttribute(P,3));
+  geo.setAttribute('normal',new T.Float32BufferAttribute(N,3));
+  geo.setAttribute('uv',new T.Float32BufferAttribute(U,2));
+  geo.setIndex(I);
+  const mat=new T.MeshStandardMaterial({map:tex,roughness:.75,
+    emissive:'#ffffff',emissiveMap:tex,emissiveIntensity:.16});
+  const mesh=new T.Mesh(geo,mat);
+  mesh.castShadow=true; mesh.receiveShadow=true;
+  scene.add(mesh);
+}
+
+/* ================= 建筑构件 ================= */
+function windowsOn(cx,cy,cz,w,h,d,rotY,cols,rows){
+  // 在局部 +z 面上布窗
+  const cos=Math.cos(rotY),sin=Math.sin(rotY);
+  const pz=d/2+0.012;
+  for(let r=0;r<rows;r++)for(let c=0;c<cols;c++){
+    const u=(c-(cols-1)/2)*(w/(cols+0.35));
+    const v=cy-h/2+ (r+0.65)*(h/(rows+0.5));
+    if(v>cy+h/2-0.06)continue;
+    const lx=u, lz=pz;
+    winPool.add(cx+lx*cos+lz*sin, v, cz-lx*sin+lz*cos, 0.082,0.092,0.016,rotY);
+  }
+}
+function hipRoof(cx,cy,cz,w,d,rotY,color,rh){
+  const h=rh||Math.min(w,d)*0.55;
+  ibAdd('cone4','roof',1, cx,cy+h/2,cz,
+        w*1.1*Math.SQRT2/2, h, d*1.1*Math.SQRT2/2, rotY+Math.PI/4, color);
+}
+
+function building(i,t){
+  const b=tileBox(i), c=tileCenter(i), ry=ROT[b.side];
+  const alongW=(b.side==='S'||b.side==='N')?b.w:b.d;
+  const depth=1.02;
+  const radOut=LOTB-0.06, radIn=radOut-depth;
+  const radMid=(radOut+radIn)/2;
+  const pos=at(i,radMid,0);
+  const w=Math.min(alongW-0.2, 1.3);
+  const tier=t.p?(t.p>=340?3:t.p>=260?2:t.p>=160?1:0):1;
+  // 近排（S 边）限高：否则高楼会顺着视线压住环形道路
+  const cap=b.side==='S'?0.78:1.34;
+  const h=Math.min(cap,[0.50,0.66,0.84,1.02][tier]*(b.side==='S'?1:1.18));
+
+  const bc=BODY_COLORS[(i*3+tier)%BODY_COLORS.length];
+  ibAdd('box','matte',1, pos.x,0.02+h/2,pos.z, w,h,depth, ry, bc);
+
+  const rc=ROOF_COLORS[(i+tier)%ROOF_COLORS.length];
+  if(i%2===0){
+    ibAdd('box','roof',1, pos.x,0.02+h+0.02,pos.z, w*1.12,0.045,depth*1.12, ry, rc);
+    hipRoof(pos.x,0.02+h+0.04,pos.z,w*0.94,depth*0.94,ry,rc,0.24+tier*0.03);
+    // 屋脊小窗
+    acPool.add(pos.x,0.02+h+0.06,pos.z,0.1,0.12,0.1,ry);
+  }else{
+    ibAdd('box','roof',1, pos.x,0.02+h+0.03,pos.z, w*1.06,0.06,depth*1.06, ry, rc);
+    // 屋顶栏杆
+    const rw=w*1.0, rd=depth*1.0;
+    const cos=Math.cos(ry),sin=Math.sin(ry);
+    for(let k=0;k<5;k++){
+      const u=(k/4-0.5)*rw;
+      for(const v of[-rd/2,rd/2]){
+        railPost.add(pos.x+u*cos+v*sin,0.02+h+0.11,pos.z-u*sin+v*cos,1,1,1,ry);
+      }
+    }
+    railBar.add(pos.x,0.02+h+0.19,pos.z,1,1,1,ry,0,w*1.0,0);
+    // 楼梯间 / 水箱
+    acPool.add(pos.x,0.02+h+0.2,pos.z,0.16,0.3,0.16,ry);
+  }
+  // 窗
+  windowsOn(pos.x,0.02+h/2,pos.z,w,h,depth,ry,Math.max(2,Math.round(w/0.24)),Math.max(2,Math.round(h/0.24)));
+  windowsOn(pos.x,0.02+h/2,pos.z,w,h,depth,ry+Math.PI,Math.max(2,Math.round(w/0.26)),Math.max(2,Math.round(h/0.26)));
+  // 背面小门 + 空调，避免光板墙
+  acPool.add(pos.x-(depth/2)*Math.sin(ry),0.06,pos.z-(depth/2)*Math.cos(ry),0.16,0.1,0.02,ry);
+  acPool.add(pos.x-(depth/2+0.02)*Math.sin(ry)+0.2*Math.cos(ry),0.30,pos.z-(depth/2+0.02)*Math.cos(ry)-0.2*Math.sin(ry),0.14,0.11,0.06,ry);
+  // 侧窗（沿 z 的两个面）
+  for(const sgn of[-1,1]){
+    const lx=sgn*depth/2, lz=0;
+    const px=pos.x+lx*Math.cos(ry)+lz*Math.sin(ry);
+    const pz=pos.z-lx*Math.sin(ry)+lz*Math.cos(ry);
+    windowsOn(px,0.02+h/2,pz,depth,h,w*0.001+0.001,ry+sgn*Math.PI/2,Math.max(1,Math.round(depth/0.3)),Math.max(2,Math.round(h/0.26)));
+  }
+  // 店面：底层玻璃带 + 街区色雨棚
+  ibAdd('box','semi',0, pos.x+(depth/2)*Math.sin(ry),0.115,pos.z+(depth/2)*Math.cos(ry),
+        w*0.78,0.17,0.03, ry, '#425b6b');
+  ibAdd('box','matte',1, pos.x+(depth/2+0.075)*Math.sin(ry),0.235,pos.z+(depth/2+0.075)*Math.cos(ry),
+        w*0.86,0.025,0.17, ry, t.g?GS[t.g]:'#c2cbd2', -0.13, 0);
+  // 门
+  return {pos,h,ry,w};
+}
+
+/* ================= 特殊地块建筑 ================= */
+function special(i,t){
+  const pos=at(i,5.55,0), b=tileBox(i), ry=ROT[b.side];
+  const W=(lx,lz)=>toW(pos.x,pos.z,ry,lx,lz);
+  if(t.k==='go'){
+    const w=1.1;
+    for(const dx of[-w/2,w/2]){const p=W(dx,0);ibAdd('box','matte',1,p.x,0.31,p.z,0.09,0.62,0.09,ry,'#d8d2c4');}
+    ibAdd('box','matte',1,pos.x,0.66,pos.z,w+0.16,0.08,0.1,ry,'#d8d2c4');
+    const f=W(0.16,0.02);
+    ibAdd('box','matte',0,f.x,0.5,f.z,0.26,0.16,0.008,ry,'#e8b64c');
+    const st=W(0,0.06);
+    ibAdd('box','matte',1,st.x,0.03,st.z,w+0.3,0.06,0.42,ry,'#f3ece0');
+    return {pos,h:0.7,ry,w:1.3};
+  }
+  if(t.k==='jail'){
+    ibAdd('box','matte',1,pos.x,0.38,pos.z,1.15,0.72,0.95,ry,'#d8d2c4');
+    ibAdd('box','matte',1,pos.x,0.78,pos.z,1.24,0.08,1.04,ry,'#a9b3bb');
+    for(let k=0;k<4;k++){
+      const p=W(-0.18+k*0.12,0.48);
+      ibAdd('box','matte',0,p.x,0.52,p.z,0.02,0.2,0.02,ry,'#4c555f');
+    }
+    return {pos,h:0.82,ry,w:1.3};
+  }
+  if(t.k==='gotojail'){
+    ibAdd('box','matte',1,pos.x,0.33,pos.z,1.0,0.62,0.9,ry,'#eef2f6');
+    const sg=W(0,0.47);
+    ibAdd('box','matte',0,sg.x,0.56,sg.z,0.9,0.14,0.04,ry,'#4f7fc4');
+    return {pos,h:0.64,ry,w:1.2};
+  }
+  if(t.k==='parking'){
+    const R=0.46;
+    ibAdd('torus','matte',1,pos.x,0.62,pos.z,R,R,R,ry,'#f6f4ee');
+    for(let k=0;k<8;k++){
+      const a=k*Math.PI/4;
+      ibAdd('box','matte',1,pos.x,0.62,pos.z,0.018,R*2,0.018,ry,'#f6f4ee',0,a);
+      const p=W(Math.cos(a)*R,0);
+      ibAdd('box','matte',1,p.x,0.62+Math.sin(a)*R,p.z,0.09,0.08,0.07,ry,PCOL[k%4]);
+    }
+    for(const dx of[-0.26,0.26]){
+      const p=W(dx,0);
+      ibAdd('box','matte',1,p.x,0.31,p.z,0.035,0.66,0.035,ry,'#f6f4ee',0,dx>0?-0.28:0.28);
+    }
+    return {pos,h:1.1,ry,w:1.3};
+  }
+  if(t.k==='rail'){
+    ibAdd('box','matte',1,pos.x,0.27,pos.z,1.15,0.5,0.66,ry,'#f6f2e8');
+    ibAdd('box','roof',1,pos.x,0.55,pos.z,1.24,0.07,0.74,ry,'#4f7f72');
+    const ck=W(0,0.351);
+    ibAdd('circle','matte',0,ck.x,0.42,ck.z,0.15,0.15,0.15,ry,'#fbf6e8');
+    const fp=at(i,4.62,0);
+    ibAdd('box','matte',1,fp.x,0.03,fp.z,0.95,0.03,0.3,ry,'#4c555f');
+    ibAdd('box','matte',1,fp.x,0.13,fp.z,0.62,0.17,0.2,ry,'#8dbfa9');
+    ibAdd('box','matte',1,fp.x,0.15,fp.z,0.62,0.035,0.202,ry,'#fbfbf6');
+    return {pos,h:0.6,ry,w:1.2};
+  }
+  if(t.k==='util'){
+    const water=t.n.indexOf('水')>=0;
+    if(water){
+      ibAdd('cyl14','matte',1,pos.x,0.66,pos.z,0.40,0.30,0.40,ry,'#dfe8ee');
+      ibAdd('cone14','matte',1,pos.x,0.88,pos.z,0.48,0.14,0.48,ry,'#c9d6de');
+      for(const d of[[-0.13,-0.13],[0.13,-0.13],[-0.13,0.13],[0.13,0.13]]){
+        const p=W(d[0],d[1]);
+        ibAdd('box','metal',1,p.x,0.26,p.z,0.028,0.52,0.028,ry,'#a9b2ba');
+      }
+      return {pos,h:0.9,ry,w:1.1};
+    }
+    ibAdd('box','matte',1,pos.x,0.15,pos.z,1.0,0.26,0.8,ry,'#e9edf0');
+    for(const dx of[-0.22,0.22]){
+      const p=W(dx,0);
+      ibAdd('box','semi',1,p.x,0.42,p.z,0.16,0.3,0.14,ry,'#9aa7b2');
+    }
+    return {pos,h:0.5,ry,w:1.1};
+  }
+  if(t.k==='chance'){
+    ibAdd('box','matte',1,pos.x,0.25,pos.z,1.0,0.46,0.8,ry,'#fbfaf6');
+    for(let k=0;k<3;k++){
+      const p=W(0,0.44+k*0.045);
+      ibAdd('box','matte',1,p.x,0.42,p.z,1.02,0.05,0.1,ry,k%2?'#5fa8d8':'#fbfbf6');
+    }
+    const gp=W(0,0.401);
+    ibAdd('box','semi',0,gp.x,0.2,gp.z,0.7,0.22,0.012,ry,'#6d8ba3');
+    return {pos,h:0.5,ry,w:1.15};
+  }
+  if(t.k==='chest'){
+    const sh=W(0,-0.1);
+    ibAdd('box','matte',1,sh.x,0.23,sh.z,0.6,0.42,0.5,ry,'#f3ece0');
+    ibAdd('box','roof',1,sh.x,0.47,sh.z,0.76,0.08,0.66,ry,'#4a7669');
+    for(const dx of[-0.3,0.3]){
+      const p=W(dx,0.34);
+      ibAdd('box','matte',1,p.x,0.25,p.z,0.07,0.5,0.07,ry,'#d97a72');
+    }
+    const tp=W(0,0.34);
+    ibAdd('box','matte',1,tp.x,0.52,tp.z,0.86,0.07,0.09,ry,'#d97a72');
+    ibAdd('box','matte',1,tp.x,0.42,tp.z,0.7,0.05,0.07,ry,'#d97a72');
+    return {pos,h:0.55,ry,w:1.15};
+  }
+  if(t.k==='tax'){
+    ibAdd('box','matte',1,pos.x,0.29,pos.z,1.05,0.55,0.8,ry,'#f7f2e6');
+    ibAdd('box','matte',1,pos.x,0.6,pos.z,1.16,0.08,0.9,ry,'#d8d2c4');
+    for(let k=0;k<4;k++){
+      const p=W((k-1.5)*0.22,0.42);
+      ibAdd('cyl8','matte',1,p.x,0.16,p.z,0.06,0.3,0.06,ry,'#d8d2c4');
+    }
+    return {pos,h:0.66,ry,w:1.2};
+  }
+  return {pos,h:0.5,ry,w:1};
+}
+
+/* ================= 生成 40 格 ================= */
+const tiles=[];
+BOARD.forEach((t,i)=>{
+  const b=tileBox(i);
+  const isProp=!!t.g;
+  const info=isProp?building(i,t):special(i,t);
+  tiles.push({i,t,b,pos:info.pos,h:info.h});
+
+  // 标牌（面向 +z，放在前院）
+  const sp=at(i,4.62,0);
+  addSign(i,t,sp.x,sp.z,0,Math.min(0.80,((b.side==='S'||b.side==='N')?b.w:b.d)-0.16));
+});
+
+/* 房子重画（用池 add 参数，避免占位） */
+const houseCount={};
+BOARD.forEach((t,i)=>{
+  const n=HOUSES[i];if(!n)return;
+  const cnt=n>=5?1:Math.min(n,4);
+  for(let k=0;k<cnt;k++){
+    const off=(k-(cnt-1)/2)*0.24;
+    const fp=at(i,4.60,off);
+    if(n>=5){
+      housePool.add(fp.x,0.20,fp.z,0.30,0.30,0.24,0,'#fff7ec');
+      houseRoofPool.add(fp.x,0.44,fp.z,0.36,0.34,0.34,Math.PI/4,'#c9685f');
+    }else{
+      housePool.add(fp.x,0.11,fp.z,0.16,0.18,0.16,0,'#fffaf0');
+      houseRoofPool.add(fp.x,0.27,fp.z,0.24,0.22,0.22,Math.PI/4,'#d0766c');
+    }
+  }
+});
+
+/* 地标：金塔 */
+for(const k of Object.keys(LMK)){
+  const i=+k, lv=LMK[k];
+  const pos=at(i,5.15,0);
+  const h=0.3+0.14*lv;
+  const tower=new T.Mesh(new T.CylinderGeometry(0.09,0.13,h,6),mGold);
+  tower.position.set(pos.x,0.02+h/2+0.6,pos.z);tower.castShadow=true;scene.add(tower);
+  const cap=new T.Mesh(new T.ConeGeometry(0.14,0.16,6),mGold);
+  cap.position.set(pos.x,0.02+h+0.66,pos.z);cap.castShadow=true;scene.add(cap);
+}
+
+/* 拥有者标识：地块边的小旗 */
+for(const k of Object.keys(OWNER)){
+  const i=+k,pi=OWNER[k];
+  const pos=at(i,4.32,0.0);
+  ibAdd('cyl8','matte',0,pos.x,0.17,pos.z,0.016,0.30,0.016,0,'#4c555f');
+  ibAdd('box','matte',0,pos.x+0.065,0.28,pos.z,0.13,0.08,0.008,0,PCOL[pi]);
+}
+/* 抵押：灰色封条 */
+for(const k of Object.keys(MORT)){
+  const i=+k;
+  const pos=at(i,4.95,0);
+  ibAdd('box','matte',0,pos.x,0.05,pos.z,0.5,0.02,0.09,0,'#98a2ab');
+}
+
+/* 棋子 */
+for(const k of Object.keys(PAWNS)){
+  const i=+k,pi=PAWNS[k];
+  const a=(i/40)*Math.PI*2;
+  // 沿环道路走：按格中心计算
+  const tb=tileCenter(i);
+  const dir={x:tb.cx,z:tb.cz};
+  const len=Math.hypot(dir.x,dir.z)||1;
+  const px=dir.x/len*PR, pz=dir.z/len*PR;
+  const g=new T.Group();
+  const bodyM=new T.MeshStandardMaterial({color:PCOL[pi],roughness:.45,metalness:.08});
+  const body=new T.Mesh(new T.CapsuleGeometry(0.085,0.10,6,12),bodyM);
+  body.position.y=0.13;body.castShadow=true;g.add(body);
+  const head=new T.Mesh(new T.SphereGeometry(0.072,14,12),new T.MeshStandardMaterial({color:'#ffe8d2',roughness:.6}));
+  head.position.y=0.26;head.castShadow=true;g.add(head);
+  const base=new T.Mesh(new T.CylinderGeometry(0.085,0.085,0.016,14),mDark);
+  base.position.y=0.012;g.add(base);
+  g.position.set(px,0,pz);scene.add(g);
+}
+
+/* 沿街绿化：行道树 / 灯 / 花箱 */
+BOARD.forEach((t,i)=>{
+  const b=tileBox(i), side=b.side;
+  const halfW=((side==='S'||side==='N')?b.w:b.d)/2;
+  // 人行道边树
+  if(i%3===1){
+    const p1=at(i,4.44,-0.22), p2=at(i,4.44,0.22);
+    addTree(p1.x,p1.z,0.55+Math.random()*0.1);
+  }
+  if(i%5===2){
+    const p=at(i,4.40,0);
+    addLamp(p.x,p.z);
+  }
+  if(i%7===3){
+    const p=at(i,4.95,0.42);
+    addPlanter(p.x,p.z,0.26);
+  }
+});
+/* 环形护栏（沿公园边缘） */
+(function rails(){
+  const R=PARK+0.06;
+  for(const sz of[-1,1]){
+    for(let k=0;k<=22;k++){
+      const x=-PARK+0.05+k*(2*PARK-0.1)/22;
+      railPost.add(x,0.08,sz*R,1,1,1,0);
+    }
+    railBar.add(0,0.15,sz*R,2*PARK-0.1,1,1,0,0);
+  }
+  for(const sx of[-1,1]){
+    for(let k=1;k<22;k++){
+      const z=-PARK+0.05+k*(2*PARK-0.1)/22;
+      railPost.add(sx*R,0.08,z,1,1,1,0);
+    }
+    railBar.add(sx*R,0.15,0,1,1,2*PARK-0.1,0,0,0,Math.PI/2);
+  }
+})();
+
+/* 公园内容：树、长椅、灯 */
+(function park(){
+  let seed=7;
+  const rnd=()=>{seed=(seed*9301+49297)%233280;return seed/233280;};
+  for(let k=0;k<46;k++){
+    const a=rnd()*Math.PI*2, r=0.7+rnd()*(PARK-0.85);
+    const x=Math.cos(a)*r, z=Math.sin(a)*r;
+    if(Math.hypot(x-1.55,z-1.45)<1.0)continue;
+    if(Math.hypot(x,z)<1.45)continue;
+    addTree(x,z,0.62+rnd()*0.34, rnd()<0.12?'pine':'sakura');
+  }
+  for(let k=0;k<8;k++){
+    const a=k*Math.PI/4+0.2;
+    addBench(Math.cos(a)*1.62,Math.sin(a)*1.62,a+Math.PI/2);
+  }
+  for(let k=0;k<4;k++){
+    const a=k*Math.PI/2+0.5;
+    addLamp(Math.cos(a)*2.5,Math.sin(a)*2.5);
+  }
+  for(let k=0;k<10;k++){
+    const a=rnd()*Math.PI*2, r=2.1+rnd()*1.0;
+    bushPool.add(Math.cos(a)*r,0.09,Math.sin(a)*r,0.18+rnd()*0.1,0.12,0.18+rnd()*0.1,0);
+  }
+})();
+
+/* 中心铭牌 */
+(function centerplate(){
+  const g=new T.Group();
+  const plinth=new T.Mesh(new T.CylinderGeometry(0.34,0.4,0.1,20),mStone);
+  plinth.position.y=0.05;plinth.receiveShadow=true;plinth.castShadow=true;g.add(plinth);
+  const tex=cnv(512,192,(c,w,h)=>{
+    c.fillStyle='#fdfaf2';c.fillRect(0,0,w,h);
+    c.strokeStyle='#c8b489';c.lineWidth=8;c.strokeRect(6,6,w-12,h-12);
+    c.fillStyle='#2f3a44';c.textAlign='center';c.textBaseline='middle';
+    c.font='bold 76px "Microsoft YaHei","PingFang SC",sans-serif';
+    c.fillText('地产大亨',w/2,h/2-16);
+    c.fillStyle='#8a7a5e';c.font='400 34px "Helvetica Neue",Arial,sans-serif';
+    c.fillText('MONOPOLY  TOWN',w/2,h/2+56);
+  });
+  const board=new T.Mesh(new T.PlaneGeometry(0.86,0.32),
+    new T.MeshStandardMaterial({map:tex,roughness:.8,emissive:'#ffffff',emissiveMap:tex,emissiveIntensity:.18}));
+  board.position.set(0,0.30,0);board.rotation.x=-0.52;board.castShadow=true;
+  g.add(board);
+  const back=new T.Mesh(new T.BoxGeometry(0.9,0.34,0.03),mWood);
+  back.position.set(0,0.28,-0.015);back.rotation.x=-0.52;g.add(back);
+  for(const dx of[-0.32,0.32]){
+    const p=new T.Mesh(new T.BoxGeometry(0.03,0.34,0.03),mWood);
+    p.position.set(dx,0.17,0.06);g.add(p);
+  }
+  g.position.set(0,0.02,0);
+  scene.add(g);
+})();
+
+/* ================= 远景：城市 + 山 ================= */
+(function distant(){
+  const cityMat=new T.MeshStandardMaterial({color:'#dce6ee',roughness:1});
+  const city=new T.InstancedMesh(boxG,cityMat,140);
+  const cityRoof=new T.InstancedMesh(boxG,new T.MeshStandardMaterial({color:'#c3d2de',roughness:1}),140);
+  let n=0,m=0;
+  for(let k=0;k<140;k++){
+    const a=Math.random()*Math.PI*2, r=20+Math.random()*30;
+    const x=Math.cos(a)*r, z=Math.sin(a)*r;
+    if(Math.abs(x)<9&&Math.abs(z)<9)continue;
+    const w=0.9+Math.random()*1.4, h=0.6+Math.random()*2.2, d=0.9+Math.random()*1.4;
+    M4.compose(PV.set(x,-0.46+h/2,z),QT.identity(),SV.set(w,h,d));
+    city.setMatrixAt(n++,M4);
+    M4.compose(PV.set(x,-0.46+h+0.06,z),QT.identity(),SV.set(w*1.05,0.12,d*1.05));
+    cityRoof.setMatrixAt(m++,M4);
+  }
+  city.count=n;cityRoof.count=m;scene.add(city);scene.add(cityRoof);
+
+  const hillMat=new T.MeshStandardMaterial({color:'#c8dae4',roughness:1,flatShading:true});
+  for(let k=0;k<15;k++){
+    const a=-0.6+ (k/14)*3.4;
+    const r=52+Math.random()*26;
+    const h=7+Math.random()*7;
+    const rad=(11+Math.random()*7)*2;
+    ibAdd('cone5',hillMat,0,Math.cos(a)*r,-0.46+h/2-1.4,Math.sin(a)*r,
+          rad,h,rad,Math.random()*3);
+  }
+})();
+
+/* 收池 */
+[winPool,housePool,houseRoofPool,trunkPool,leafPool,lampPole,lampHead,railPost,railBar,
+ benchPool,bushPool,planterPool,flowerPool,acPool,tankPool,...blossom].forEach(p=>p.done());
+
+/* 合批收口：标牌图集 + 所有静态批次 */
+buildSigns();
+const NBATCH=flushB();
+
+/* ================= 相机 ================= */
+const presets={
+  town44:{type:'persp',elev:44,azim:0,fov:16,pad:1.02},
+  town52:{type:'persp',elev:52,azim:0,fov:16,pad:1.02},
+  town60:{type:'persp',elev:60,azim:0,fov:18,pad:1.02},
+  ortho:{type:'ortho',elev:56,azim:0,pad:1.02},
+  close:{type:'persp',elev:32,azim:0,fov:32,pad:1,tx:0,tz:-4.9,fixedD:8.6}
+};
+function worldPts(yy){
+  const p=[];
+  for(const sx of[-HALF-0.5,HALF+0.5])for(const sz of[-HALF-0.5,HALF+0.5])for(const sy of[-0.5,yy])
+    p.push(new T.Vector3(sx,sy,sz));
+  return p;
+}
+let cam=null,cur='town52';
+function makeCam(p){
+  const el=p.elev*Math.PI/180, az=p.azim*Math.PI/180;
+  const target=new T.Vector3(p.tx||0,0.3,p.tz||0);
+  const dirv=new T.Vector3(Math.sin(az)*Math.cos(el),Math.sin(el),Math.cos(az)*Math.cos(el)).normalize();
+  if(p.type==='ortho'){
+    const c=new T.OrthographicCamera(-1,1,1,-1,0.1,300);
+    c.position.copy(target).addScaledVector(dirv,40);
+    c.up.set(0,0,-1);c.lookAt(target);c.updateMatrixWorld();
+    const pts=worldPts(1.4);
+    let mx=0,my=0;
+    for(const pt of pts){
+      const v=pt.clone().applyMatrix4(c.matrixWorldInverse);
+      mx=Math.max(mx,Math.abs(v.x));my=Math.max(my,Math.abs(v.y));
+    }
+    const asp=stage.clientWidth/stage.clientHeight;
+    let hw,hh;
+    if(mx/my>asp){hw=mx*p.pad;hh=hw/asp;}else{hh=my*p.pad;hw=hh*asp;}
+    c.left=-hw;c.right=hw;c.top=hh;c.bottom=-hh;c.updateProjectionMatrix();
+    return c;
+  }
+  const c=new T.PerspectiveCamera(p.fov,stage.clientWidth/stage.clientHeight,0.1,400);
+  const pts=worldPts(1.4);
+  let d=40;
+  if(p.fixedD){
+    c.position.copy(target).addScaledVector(dirv,p.fixedD);
+    c.lookAt(target);c.updateMatrixWorld();c.updateProjectionMatrix();
+    return c;
+  }
+  for(let k=0;k<6;k++){
+    c.position.copy(target).addScaledVector(dirv,d);
+    c.lookAt(target);c.updateMatrixWorld();c.updateProjectionMatrix();
+    let mm=0;
+    for(const pt of pts){
+      const v=pt.clone().project(c);
+      mm=Math.max(mm,Math.abs(v.x),Math.abs(v.y));
+    }
+    d=d*mm*p.pad;
+  }
+  c.position.copy(target).addScaledVector(dirv,d);
+  c.lookAt(target);c.updateMatrixWorld();c.updateProjectionMatrix();
+  return c;
+}
+let shadowPrimed=false;
+function apply(name){
+  cur=name;
+  const p=presets[name];
+  cam=makeCam(p);
+  renderer.setSize(stage.clientWidth,stage.clientHeight,false);
+  if(STATIC_SHADOW&&!shadowPrimed){renderer.shadowMap.needsUpdate=true;shadowPrimed=true;}
+  renderer.render(scene,cam);
+  hud.textContent='机位 '+name+' · drawcall '+renderer.info.render.calls+
+    ' · 三角面 '+(renderer.info.render.triangles/1000).toFixed(1)+'k'+
+    (typeof NBATCH==='number'?' · 静态批次 '+NBATCH:'');
+  document.querySelectorAll('[data-p]').forEach(b=>b.classList.toggle('on',b.dataset.p===name));
+}
+// 调试出口：供无头探针做场景统计与单帧计时（不影响渲染逻辑）
+window.__MP3D={renderer,scene,T,get cam(){return cam},apply};
+document.querySelectorAll('[data-p]').forEach(b=>b.onclick=()=>apply(b.dataset.p));
+document.querySelectorAll('[data-w]').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('[data-w]').forEach(x=>x.classList.toggle('on',x===b));
+  if(b.dataset.w==='phone'){
+    stage.style.width='512px';stage.style.height='760px';stage.style.margin='0 auto';
+  }else{
+    stage.style.width='';stage.style.height='';stage.style.margin='';
+  }
+  requestAnimationFrame(()=>apply(cur));
+});
+addEventListener('resize',()=>apply(cur));
+
+const qs=new URLSearchParams(location.search);
+if(qs.get('w')==='phone'){
+  stage.style.width='512px';stage.style.height='760px';stage.style.margin='0 auto';
+}
+document.querySelector('[data-w="'+(qs.get('w')==='phone'?'phone':'desk')+'"]').classList.add('on');
+apply(qs.get('p')||'town52');
+</script>
+</body>
+</html>

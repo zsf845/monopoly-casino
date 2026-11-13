@@ -1,0 +1,826 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>地块等级阶梯 · 造型示范</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{height:100%;overflow:hidden;background:#e8eef2;
+    font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+  #stage{position:relative;height:100vh;width:100vw}
+  canvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab}
+  canvas:active{cursor:grabbing}
+
+  #top{position:absolute;left:0;right:0;top:0;padding:10px 14px;display:flex;
+    flex-wrap:wrap;gap:8px;align-items:center;pointer-events:none;z-index:5}
+  #top>*{pointer-events:auto}
+  .grp{display:flex;gap:4px;background:rgba(255,255,255,.84);padding:4px;
+    border-radius:10px;box-shadow:0 2px 10px rgba(30,50,70,.10);backdrop-filter:blur(6px)}
+  .grp button{border:0;background:transparent;cursor:pointer;font:inherit;font-size:12px;
+    padding:5px 9px;border-radius:7px;color:#39505f;display:flex;align-items:center;gap:5px;
+    white-space:nowrap;transition:background .15s,color .15s}
+  .grp button i{width:9px;height:9px;border-radius:2px;display:block}
+  .grp button:hover{background:#eef4f8}
+  .grp button.on{background:#2b3d4a;color:#fff}
+  .grp button.on i{box-shadow:0 0 0 1.5px rgba(255,255,255,.55)}
+  .lbl{font-size:11px;color:#5c7183;padding:0 4px;letter-spacing:.04em;white-space:nowrap}
+
+  #city{display:flex;gap:4px;background:rgba(255,255,255,.84);padding:4px;border-radius:10px;
+    box-shadow:0 2px 10px rgba(30,50,70,.10);backdrop-filter:blur(6px)}
+  #city button{border:0;background:transparent;cursor:pointer;font:inherit;font-size:12px;
+    padding:5px 8px;border-radius:7px;color:#39505f;white-space:nowrap}
+  #city button:hover{background:#eef4f8}
+  #city button.on{background:#c2410c;color:#fff}
+  #city button.dead{opacity:.38}
+
+  #hud{position:absolute;right:12px;bottom:12px;font-size:11px;color:#4a606f;
+    background:rgba(255,255,255,.85);padding:6px 10px;border-radius:8px;
+    font-variant-numeric:tabular-nums;box-shadow:0 2px 10px rgba(30,50,70,.08);z-index:5}
+
+  #tip{position:absolute;left:14px;top:64px;font-size:11px;color:#5f7484;
+    background:rgba(255,255,255,.82);padding:5px 9px;border-radius:7px;
+    box-shadow:0 2px 8px rgba(30,50,70,.06);z-index:5;pointer-events:none}
+
+  #legend{position:absolute;left:0;right:0;bottom:0;padding:0 14px 34px;
+    display:grid;grid-template-columns:repeat(6,1fr);gap:5px;z-index:4;pointer-events:none}
+  .card{background:rgba(255,255,255,.9);border-radius:8px;padding:5px 6px;
+    box-shadow:0 2px 8px rgba(30,50,70,.07);text-align:center;line-height:1.3}
+  .card b{display:block;font-size:12px;color:#243743;font-weight:600}
+  .card span{display:inline;font-size:10px;color:#8497a4}
+  .card em{display:block;font-size:10px;color:#7d909d;font-style:normal}
+
+  @media (max-width:760px){
+    /* 竖屏：一屏只放一个地块，底部图例变成档位选择条 */
+    #legend{grid-template-columns:repeat(6,1fr);gap:3px;padding:0 8px 8px}
+    .card{padding:4px 2px;border-radius:7px;pointer-events:auto;cursor:pointer;
+      transition:background .15s,box-shadow .15s}
+    .card b{font-size:11px}
+    .card span{display:none}
+    .card em{font-size:9px;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .card.on{background:#2b3d4a;box-shadow:0 3px 12px rgba(20,35,50,.28)}
+    .card.on b{color:#fff}
+    .card.on em{color:#9fd0e8}
+    #top{padding:7px;gap:5px}
+    .grp button{padding:4px 6px;font-size:11px;gap:4px}
+    #hud{right:8px;bottom:auto;top:74px;font-size:10px;padding:4px 7px}
+    #tip{display:none}
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="cv"></canvas>
+
+  <div id="top">
+    <div class="grp" id="groups"><span class="lbl">街区</span></div>
+    <div class="grp" id="city"></div>
+  </div>
+
+  <div id="legend"></div>
+  <div id="hud"></div>
+  <div id="tip">滚轮缩放 · 拖拽旋转 · 双击复位</div>
+</div>
+
+<script type="module">
+import * as T from './vendor/three.module.min.js';
+
+/* ============================================================
+   0. 真实棋盘数据（与 src/board.js 一致）
+   ============================================================ */
+const GROUPS = {
+  brown:     { label:'老城', color:'#a16207' },
+  lightblue: { label:'丝路', color:'#38bdf8' },
+  pink:      { label:'东北', color:'#e879f9' },
+  orange:    { label:'中原', color:'#fb923c' },
+  red:       { label:'西南', color:'#8b5cf6' },
+  yellow:    { label:'江城', color:'#facc15' },
+  green:     { label:'湾区', color:'#06b6d4' },
+  darkblue:  { label:'一线', color:'#3b82f6' },
+};
+const CITIES = {
+  brown:     ['桂林','丽江'],
+  lightblue: ['兰州','银川','西宁'],
+  pink:      ['哈尔滨','长春','沈阳'],
+  orange:    ['郑州','济南','青岛'],
+  red:       ['成都','重庆','昆明'],
+  yellow:    ['武汉','南京','苏州'],
+  green:     ['广州','深圳','东莞'],
+  darkblue:  ['北京','上海'],
+};
+const PRICE = {
+  桂林:60, 丽江:60, 兰州:100, 银川:100, 西宁:120,
+  哈尔滨:140, 长春:140, 沈阳:160, 郑州:180, 济南:180, 青岛:200,
+  成都:220, 重庆:220, 昆明:240, 武汉:260, 南京:260, 苏州:280,
+  广州:300, 深圳:300, 东莞:320, 北京:350, 上海:400,
+};
+const FEATURED = new Set(['桂林','丽江','哈尔滨','青岛','成都','苏州','广州','上海']);
+
+const TIERS = [
+  { houses:0, name:'空地', sub:'待售' },
+  { houses:1, name:'小屋', sub:'1 栋' },
+  { houses:2, name:'小楼', sub:'2 栋' },
+  { houses:3, name:'大楼', sub:'3 栋' },
+  { houses:4, name:'街区', sub:'4 栋' },
+  { houses:5, name:'旅馆', sub:'特色地标' },
+];
+
+/* ============================================================
+   1. 渲染器 / 场景 / 光
+   ============================================================ */
+const canvas = document.getElementById('cv');
+const stage  = document.getElementById('stage');
+const hud    = document.getElementById('hud');
+const renderer = new T.WebGLRenderer({ canvas, antialias:true, alpha:true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = T.PCFSoftShadowMap;
+renderer.outputColorSpace = T.SRGBColorSpace;
+renderer.toneMapping = T.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.02;
+
+const scene = new T.Scene();
+scene.fog = new T.FogExp2('#e9f0f5', 0.014);
+
+scene.add(new T.HemisphereLight(0xdfeeff, 0x8ea085, 0.92));
+const sun = new T.DirectionalLight(0xffeecb, 2.9);
+sun.position.set(-7, 15, -9);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left:-8, right:8, top:6, bottom:-6, near:2, far:50 });
+sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = 0.012;
+sun.shadow.camera.updateProjectionMatrix();
+scene.add(sun);
+const fill = new T.DirectionalLight(0xb6d2f0, 0.26);
+fill.position.set(8, 7, 9);
+scene.add(fill);
+renderer.shadowMap.autoUpdate = false;
+
+/* ============================================================
+   2. 合批
+   ============================================================ */
+const GEOS = {
+  box:    new T.BoxGeometry(1,1,1),
+  cone4:  new T.ConeGeometry(0.7071,1,4),
+  cone6:  new T.ConeGeometry(0.5,1,6),
+  cone8:  new T.ConeGeometry(0.5,1,8),
+  cyl6:   new T.CylinderGeometry(0.5,0.5,1,6),
+  cyl8:   new T.CylinderGeometry(0.5,0.5,1,8),
+  cyl12:  new T.CylinderGeometry(0.5,0.5,1,12),
+  sphere: new T.SphereGeometry(0.5, 14, 10),
+  circle: (()=>{ const g=new T.CircleGeometry(0.5,20); g.rotateX(-Math.PI/2); return g; })(),
+  plane:  (()=>{ const g=new T.PlaneGeometry(1,1); g.rotateX(-Math.PI/2); return g; })(),
+};
+const MATS = {
+  matte: new T.MeshStandardMaterial({ color:'#ffffff', roughness:0.88, metalness:0 }),
+  roof:  new T.MeshStandardMaterial({ color:'#ffffff', roughness:0.72, metalness:0 }),
+  trim:  new T.MeshStandardMaterial({ color:'#ffffff', roughness:0.55, metalness:0.08 }),
+  glow:  new T.MeshStandardMaterial({ color:'#ffffff', roughness:0.30, metalness:0.10,
+           emissive:0xffffff, emissiveIntensity:0.16 }),
+};
+const IB = new Map();
+let MID = 0, Z_OFF = 0;
+const M4=new T.Matrix4(), QT=new T.Quaternion(), EU=new T.Euler(),
+      PV=new T.Vector3(), SV=new T.Vector3(), CC=new T.Color();
+
+function ibAdd(gk, mk, cast, x,y,z, sx,sy,sz, ry, color, rx=0, rz=0){
+  const M = (typeof mk==='string') ? MATS[mk] : mk;
+  const mid = M.__id || (M.__id = ++MID);
+  const key = gk+'|'+mid+'|'+(cast?1:0);
+  let b = IB.get(key);
+  if(!b){ b = { gk, mat:M, cast:!!cast, list:[] }; IB.set(key,b); }
+  b.list.push([x,y,z + Z_OFF,sx,sy,sz,ry||0,rx||0,rz||0,color]);
+}
+function flushB(){
+  let n = 0;
+  for(const b of IB.values()){
+    const m = new T.InstancedMesh(GEOS[b.gk], b.mat, b.list.length);
+    m.castShadow = b.cast; m.receiveShadow = true;
+    m.frustumCulled = false;
+    for(let i=0;i<b.list.length;i++){
+      const a = b.list[i];
+      EU.set(a[7], a[6], a[8]);
+      QT.setFromEuler(EU);
+      PV.set(a[0],a[1],a[2]); SV.set(a[3],a[4],a[5]);
+      M4.compose(PV,QT,SV);
+      m.setMatrixAt(i, M4);
+      m.setColorAt(i, CC.set(a[9]));
+    }
+    m.instanceMatrix.needsUpdate = true;
+    if(m.instanceColor) m.instanceColor.needsUpdate = true;
+    scene.add(m); n++;
+  }
+  return n;
+}
+
+const overlays = new T.Group();
+scene.add(overlays);
+
+/* ============================================================
+   3. 颜色工具
+   ============================================================ */
+const clv = (v,a=0,b=1)=>Math.max(a,Math.min(b,v));
+function shift(base, dh=0, ds=0, dl=0){
+  CC.set(base);
+  const h={}; CC.getHSL(h);
+  return '#'+CC.setHSL((h.h+dh+1)%1, clv(h.s+ds), clv(h.l+dl)).getHexString();
+}
+const WALL = g => shift(GROUPS[g].color, 0, -0.42, 0.44);
+const ROOF = g => shift(GROUPS[g].color, 0, -0.12, -0.04);
+const ACC  = g => GROUPS[g].color;
+const TRIM = g => shift(GROUPS[g].color, 0, -0.30, 0.20);
+
+/* ============================================================
+   4. 程序化贴图
+   ============================================================ */
+function cnv(w,h,draw){
+  const c=document.createElement('canvas'); c.width=w; c.height=h;
+  draw(c.getContext('2d'), w, h);
+  const t=new T.CanvasTexture(c); t.colorSpace=T.SRGBColorSpace; t.anisotropy=8; return t;
+}
+function noiseTex(base, spot, amt, rep){
+  const t = cnv(256,256,(g,w,h)=>{
+    g.fillStyle=base; g.fillRect(0,0,w,h);
+    for(let i=0;i<amt;i++){
+      g.fillStyle=spot; g.globalAlpha=Math.random()*0.30;
+      g.beginPath(); g.arc(Math.random()*w, Math.random()*h, Math.random()*2.2, 0, 7); g.fill();
+    }
+    g.globalAlpha=1;
+  });
+  t.wrapS=t.wrapT=T.RepeatWrapping; t.repeat.set(rep,rep); return t;
+}
+const texGround = noiseTex('#b3cf95','#8cb374',2400,22);
+
+function signTex(city, price, group, tier){
+  const t = cnv(320, 112, (g,w,h)=>{
+    g.fillStyle = '#2a3a45'; g.fillRect(0,0,w,h);
+    g.fillStyle = GROUPS[group].color;
+    g.fillRect(0,0,10,h);
+    g.strokeStyle = 'rgba(255,255,255,.22)'; g.lineWidth = 3;
+    g.strokeRect(2,2,w-4,h-4);
+    g.textBaseline = 'middle';
+    /* 第一行：城市 + 价格 */
+    g.fillStyle = '#ffffff';
+    g.font = '700 54px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+    g.fillText(city, 26, 42);
+    g.textAlign = 'right';
+    g.fillStyle = '#ffcf7a';
+    g.font = '700 32px ui-monospace,Menlo,monospace';
+    g.fillText('¥'+price, w-16, 42);
+    /* 第二行：等级 + houses */
+    g.fillStyle = 'rgba(255,255,255,.10)';
+    g.fillRect(26, 68, w-42, 1.5);
+    g.textAlign = 'left';
+    g.fillStyle = '#8fd3f5';
+    g.font = '600 27px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+    g.fillText(tier.name, 26, 90);
+    g.textAlign = 'right';
+    g.fillStyle = '#8499a8';
+    g.font = '500 22px ui-monospace,Menlo,monospace';
+    g.fillText('houses '+tier.houses, w-16, 90);
+    g.textAlign = 'left';
+  });
+  t.colorSpace = T.SRGBColorSpace;
+  return t;
+}
+const SIGN_GEO = new T.PlaneGeometry(0.70, 0.245);
+const signCache = new Map();
+function signMat(city, g, tier){
+  const k = g+'|'+city+'|'+tier.houses;
+  if(!signCache.has(k))
+    signCache.set(k, new T.MeshStandardMaterial({ map:signTex(city, PRICE[city]||100, g, tier), roughness:0.85, metalness:0 }));
+  return signCache.get(k);
+}
+
+/* ============================================================
+   5. 通用部件
+   ============================================================ */
+const Y0 = 0.02;
+const STEP = 1.42;
+
+function lotBase(cx, tone){
+  ibAdd('box','matte',false, cx, Y0+0.02, 0, 0.98, 0.04, 1.76, 0,
+        tone==='dirt' ? '#cdbb9c' : '#c6cfae');
+  ibAdd('box','matte',false, cx, Y0+0.045, -0.86, 1.00, 0.03, 0.20, 0, '#ded7c8');
+  ibAdd('box','trim',false, cx, Y0+0.03, -0.965, 1.00, 0.06, 0.04, 0, '#b9b2a4');
+}
+function fence(cx, g, z0=-0.72, z1=0.82, xw=0.47){
+  const c = TRIM(g), y = Y0+0.11;
+  for(const [x,z] of [[-xw,z0],[xw,z0],[-xw,z1],[xw,z1]])
+    ibAdd('box','trim',false, cx+x, y, z, 0.035, 0.20, 0.035, 0, c);
+  ibAdd('box','trim',false, cx, y+0.05, z0, xw*2, 0.022, 0.022, 0, c);
+  ibAdd('box','trim',false, cx, y+0.05, z1, xw*2, 0.022, 0.022, 0, c);
+}
+function tree(cx, cz, s=1, hue='#78a95c'){
+  ibAdd('cyl6','matte',true, cx, Y0+0.10*s, cz, 0.05*s, 0.20*s, 0.05*s, 0, '#8a6a46');
+  ibAdd('sphere','matte',true, cx, Y0+0.28*s, cz, 0.30*s, 0.26*s, 0.30*s, 0, hue);
+  ibAdd('sphere','matte',true, cx+0.06*s, Y0+0.36*s, cz+0.03*s, 0.18*s, 0.17*s, 0.18*s, 0, shift(hue,0,0.05,0.05));
+}
+function bush(cx, cz, s=1){
+  ibAdd('sphere','matte',true, cx, Y0+0.05*s, cz, 0.20*s, 0.14*s, 0.20*s, 0, '#8cbc6e');
+}
+function hipRoof(cx, cy, cz, w, d, h, color){
+  const s = Math.max(w, d) * 1.06;
+  ibAdd('cone4','roof',true, cx, cy+h/2, cz, s, h, s, Math.PI/4, color);
+}
+
+/* ============================================================
+   6. 六个等级的造型
+   ============================================================ */
+function buildLot(cx, g, tier, city){
+  const wall = WALL(g), roof = ROOF(g), acc = ACC(g), trim = TRIM(g);
+
+  /* ---------- L0 空地 ---------- */
+  if(tier === 0){
+    lotBase(cx, 'dirt');
+    fence(cx, g);
+    ibAdd('cyl6','trim',true, cx+0.30, Y0+0.14, -0.60, 0.030, 0.28, 0.030, 0, '#9aa4ad');
+    ibAdd('box','trim',true, cx+0.30, Y0+0.30, -0.60, 0.34, 0.20, 0.022, 0, '#fdfaf3');
+    // 待开发：砖堆 / 沙堆 / 标杆
+    ibAdd('box','trim',false, cx-0.20, Y0+0.10, 0.30, 0.26, 0.06, 0.20, 0, '#b87454');
+    ibAdd('box','trim',false, cx-0.20, Y0+0.155, 0.30, 0.24, 0.05, 0.18, 0, '#c98562');
+    ibAdd('cone6','matte',false, cx+0.16, Y0+0.09, 0.42, 0.34, 0.16, 0.34, 0.3, '#ddd0b4');
+    ibAdd('cyl6','trim',true, cx+0.30, Y0+0.22, 0.05, 0.020, 0.42, 0.020, 0, '#d4734a');
+    ibAdd('box','glow',false, cx+0.30, Y0+0.42, 0.05, 0.10, 0.07, 0.008, 0, '#ffd9a0');
+    bush(cx-0.32, 0.72, 0.9);
+    bush(cx+0.02, 0.74, 0.7);
+    tree(cx-0.34, -0.34, 0.58, '#8fbb72');
+    return;
+  }
+
+  /* ---------- L1 小屋（1 栋） ---------- */
+  if(tier === 1){
+    lotBase(cx, 'grass');
+    fence(cx, g);
+    const y = Y0+0.05, z = -0.40, w = 0.48, d = 0.42, h = 0.46;
+    ibAdd('box','trim',false, cx, y+0.03, z, w+0.08, 0.06, d+0.08, 0, '#d3cbb9');
+    ibAdd('box','matte',true, cx, y+0.06+h/2, z, w, h, d, 0, wall);
+    hipRoof(cx, y+0.06+h, z, w, d, 0.24, roof);
+    ibAdd('box','trim',false, cx, y+0.06+h*0.46, z-d/2-0.007, 0.11, 0.20, 0.014, 0, '#7a5c3e');
+    for(const ox of [-0.155, 0.155])
+      ibAdd('box','glow',false, cx+ox, y+0.06+h*0.64, z-d/2-0.007, 0.095, 0.095, 0.014, 0, '#ffeec6');
+    tree(cx+0.33, 0.44, 0.78);
+    bush(cx-0.31, 0.18, 0.82);
+    return;
+  }
+
+  /* ---------- L2 小楼（2 栋） ---------- */
+  if(tier === 2){
+    lotBase(cx, 'grass');
+    fence(cx, g);
+    const y = Y0+0.05;
+    const B = [
+      { ox:-0.235, w:0.42, d:0.38, h:0.52, tone:0 },
+      { ox: 0.235, w:0.42, d:0.38, h:0.60, tone:-0.03 },
+    ];
+    for(const b of B){
+      const z = -0.38;
+      ibAdd('box','matte',true, cx+b.ox, y+0.05+b.h/2, z, b.w, b.h, b.d, 0, shift(wall,0,0,b.tone));
+      hipRoof(cx+b.ox, y+0.05+b.h, z, b.w, b.d, 0.22, shift(roof,0,0,b.tone));
+      ibAdd('box','trim',false, cx+b.ox, y+0.05+b.h*0.44, z-b.d/2-0.007, 0.095, 0.17, 0.014, 0, '#7a5c3e');
+      ibAdd('box','glow',false, cx+b.ox+0.12, y+0.05+b.h*0.62, z-b.d/2-0.007, 0.082, 0.086, 0.014, 0, '#ffeec6');
+    }
+    ibAdd('box','trim',false, cx, Y0+0.055, -0.38, 0.045, 0.012, 1.10, 0, '#d6cfbd');
+    tree(cx-0.30, 0.56, 0.74);
+    bush(cx+0.30, 0.62, 0.80);
+    return;
+  }
+
+  /* ---------- L3 大楼（3 栋） ---------- */
+  if(tier === 3){
+    lotBase(cx, 'grass');
+    fence(cx, g, -0.74, 0.84);
+    const y = Y0+0.05, z = -0.34, w = 0.54, d = 0.50, h = 0.88;
+    for(const ox of [-0.375, 0.375]){
+      ibAdd('box','matte',true, cx+ox, y+0.19, -0.30, 0.19, 0.38, 0.34, 0, shift(wall,0,0,-0.06));
+      ibAdd('box','roof',true, cx+ox, y+0.39, -0.30, 0.21, 0.04, 0.36, 0, shift(roof,0,0,0.04));
+      ibAdd('box','glow',false, cx+ox, y+0.16, -0.475, 0.13, 0.14, 0.012, 0, '#cfe6f2');
+    }
+    ibAdd('box','matte',true, cx, y+0.10+h/2, z, w, h, d, 0, wall);
+    for(let k=1;k<=3;k++)
+      ibAdd('box','trim',false, cx, y+0.10+h*k/4, z, w+0.012, 0.013, d+0.012, 0, shift(trim,0,0,0.05));
+    ibAdd('box','trim',true, cx, y+0.10+h+0.025, z, w+0.03, 0.05, d+0.03, 0, trim);
+    ibAdd('cyl8','trim',true, cx+0.15, y+0.10+h+0.11, z+0.11, 0.14, 0.14, 0.14, 0, '#a8b4be');
+    ibAdd('cyl6','trim',true, cx-0.17, y+0.10+h+0.13, z+0.02, 0.02, 0.22, 0.02, 0, '#b0bac4');
+    ibAdd('box','roof',true, cx, y+0.20, z-d/2-0.08, w+0.04, 0.032, 0.18, 0, acc);
+    ibAdd('box','glow',false, cx, y+0.115, z-d/2-0.007, w*0.78, 0.15, 0.014, 0, '#cfe6f2');
+    for(let fy=0; fy<3; fy++) for(let fx=0; fx<4; fx++)
+      ibAdd('box','glow',false, cx+(fx-1.5)*0.118, y+0.30+fy*0.215, z-d/2-0.007, 0.066, 0.105, 0.014, 0, '#ffeec6');
+    tree(cx+0.34, 0.66, 0.68);
+    return;
+  }
+
+  /* ---------- L4 街区（4 栋） ---------- */
+  if(tier === 4){
+    lotBase(cx, 'grass');
+    fence(cx, g, -0.76, 0.86);
+    const y = Y0+0.05;
+    const towers = [
+      { ox:-0.245, oz:-0.54, w:0.41, d:0.34, h:1.08, tone:0,     roofType:'flat' },
+      { ox: 0.245, oz:-0.54, w:0.41, d:0.34, h:0.94, tone:-0.05, roofType:'hip'  },
+      { ox:-0.240, oz: 0.20, w:0.38, d:0.32, h:0.84, tone:-0.07, roofType:'hip'  },
+      { ox: 0.240, oz: 0.20, w:0.38, d:0.32, h:0.74, tone:-0.11, roofType:'flat' },
+    ];
+    for(const t of towers){
+      const wl = shift(wall,0,0,t.tone), rf = shift(roof,0,0,t.tone);
+      ibAdd('box','matte',true, cx+t.ox, y+0.04+t.h/2, t.oz, t.w, t.h, t.d, 0, wl);
+      for(let k=1;k<=3;k++)
+        ibAdd('box','trim',false, cx+t.ox, y+0.04+t.h*k/4, t.oz, t.w+0.012, 0.012, t.d+0.012, 0, shift(trim,0,0,0.05));
+      if(t.roofType === 'hip'){
+        hipRoof(cx+t.ox, y+0.04+t.h, t.oz, t.w, t.d, 0.20, rf);
+      } else {
+        ibAdd('box','trim',true, cx+t.ox, y+0.04+t.h+0.025, t.oz, t.w+0.03, 0.05, t.d+0.03, 0, trim);
+        ibAdd('cyl8','trim',true, cx+t.ox+0.10, y+0.04+t.h+0.10, t.oz+0.06, 0.11, 0.12, 0.11, 0, '#a8b4be');
+      }
+      for(let fy=0; fy<3; fy++) for(let k=0;k<2;k++)
+        ibAdd('box','glow',false, cx+t.ox+(k?0.075:-0.075), y+0.22+fy*0.20, t.oz-t.d/2-0.007, 0.062, 0.088, 0.014, 0, '#ffeec6');
+    }
+    ibAdd('box','roof',true, cx, y+0.13, -0.70, 0.96, 0.035, 0.16, 0, acc);
+    ibAdd('box','glow',false, cx, y+0.075, -0.682, 0.86, 0.11, 0.014, 0, '#cfe6f2');
+    ibAdd('box','trim',false, cx, y+0.045, -0.16, 0.94, 0.016, 0.16, 0, '#ddd6c4');
+    bush(cx-0.36, 0.68, 0.76);
+    return;
+  }
+
+  /* ---------- L5 旅馆 ---------- */
+  lotBase(cx, 'grass');
+  fence(cx, g, -0.78, 0.86);
+  ibAdd('box','trim',false, cx, Y0+0.045, 0.30, 0.92, 0.02, 1.02, 0, '#e2dbcb');
+
+  const feature = FEATURES[city];
+  if(feature) feature(cx, g, wall, roof, acc, trim);
+  else genericTower(cx, g, wall, roof, acc, trim);
+
+  for(const ox of [-0.44, 0.44])
+    ibAdd('box','glow',false, cx+ox, Y0+0.09, -0.80, 0.05, 0.045, 0.05, 0, '#ffe0a0');
+  tree(cx-0.36, 0.70, 0.72);
+  tree(cx+0.36, 0.74, 0.66);
+}
+
+function genericTower(cx, g, wall, roof, acc, trim){
+  const y = Y0+0.05;
+  ibAdd('box','matte',true, cx, y+0.34, -0.20, 0.50, 0.68, 0.46, 0, wall);
+  for(let k=1;k<=3;k++)
+    ibAdd('box','trim',false, cx, y+0.68*k/4, -0.20, 0.512, 0.012, 0.472, 0, shift(trim,0,0,0.06));
+  hipRoof(cx, y+0.68, -0.20, 0.54, 0.50, 0.26, roof);
+  ibAdd('cyl8','trim',true, cx, y+0.80, -0.20, 0.06, 0.30, 0.06, 0, '#b8c2cc');
+  ibAdd('sphere','glow',false, cx, y+0.96, -0.20, 0.09, 0.09, 0.09, 0, '#ffe3a3');
+  for(let fy=0; fy<3; fy++) for(let k=0;k<3;k++)
+    ibAdd('box','glow',false, cx+(k-1)*0.135, y+0.24+fy*0.19, -0.435, 0.070, 0.085, 0.012, 0, '#ffeec6');
+  ibAdd('box','roof',true, cx, y+0.16, -0.50, 0.56, 0.04, 0.14, 0, acc);
+}
+
+/* ============================================================
+   7. 八个重点城市的旅馆造型
+   ============================================================ */
+const FEATURES = {
+  桂林(cx, g, wall, roof, acc, trim){
+    const y = Y0+0.05;
+    ibAdd('box','matte',true, cx-0.04, y+0.26, -0.30, 0.68, 0.52, 0.42, 0, wall);
+    for(let k=1;k<=2;k++)
+      ibAdd('box','trim',false, cx-0.04, y+0.52*k/3+0.16, -0.30, 0.692, 0.012, 0.432, 0, shift(trim,0,0,0.05));
+    ibAdd('box','roof',true, cx-0.04, y+0.545, -0.30, 0.74, 0.06, 0.46, 0, roof);
+    for(let f=0;f<2;f++) for(let k=0;k<4;k++)
+      ibAdd('box','glow',false, cx-0.28+k*0.16, y+0.20+f*0.20, -0.516, 0.092, 0.115, 0.014, 0, '#ffeec6');
+    const peaks = [[-0.26, 0.52, 0.74, 0.15], [0.00, 0.66, 0.92, 0.17], [0.27, 0.56, 0.66, 0.13]];
+    for(const [ox, oz, h, r] of peaks){
+      ibAdd('cone6','matte',true, cx+ox, y+h/2+0.14, oz, r*2, h, r*2, 0.4, '#6f9a72');
+      ibAdd('cone6','matte',true, cx+ox, y+h*0.42+0.14, oz, r*2.1, h*0.5, r*2.1, 0.4, '#5d8a63');
+    }
+    ibAdd('cyl6','trim',true, cx+0.33, y+0.36, -0.12, 0.09, 0.34, 0.09, 0, '#d9d2c2');
+    ibAdd('cone6','roof',true, cx+0.33, y+0.58, -0.12, 0.15, 0.13, 0.15, 0, roof);
+  },
+
+  丽江(cx, g, wall, roof, acc, trim){
+    const y = Y0+0.05, wood = '#a9703f';
+    let base = 0.56, hh = 0.24, yy = y+0.16;
+    for(let k=0;k<3;k++){
+      const s = base - k*0.11;
+      ibAdd('box','matte',true, cx, yy+hh/2, -0.26, s, hh, s*0.86, 0, k%2 ? '#b8804d' : wood);
+      ibAdd('cone4','roof',true, cx, yy+hh+0.045, -0.26, s+0.20, 0.11, s+0.20, Math.PI/4, '#6b4a33');
+      ibAdd('box','trim',false, cx, yy+hh*0.55, -0.26-s*0.43-0.006, s*0.30, hh*0.44, 0.012, 0, '#f0d9a8');
+      yy += hh + 0.10;
+    }
+    ibAdd('cone6','roof',true, cx, yy+0.10, -0.26, 0.20, 0.20, 0.20, 0, '#5f4130');
+    ibAdd('sphere','glow',false, cx, yy+0.23, -0.26, 0.06, 0.06, 0.06, 0, '#ffd77a');
+    for(const ox of [-0.22, 0.22])
+      ibAdd('sphere','glow',false, cx+ox, y+0.26, -0.58, 0.075, 0.085, 0.075, 0, '#ff9a5c');
+  },
+
+  哈尔滨(cx, g, wall, roof, acc, trim){
+    const y = Y0+0.05, st = '#e8e2d4', dr = '#3f7a6b';
+    ibAdd('box','matte',true, cx, y+0.24, -0.28, 0.52, 0.44, 0.46, 0, st);
+    ibAdd('box','trim',true, cx, y+0.47, -0.28, 0.56, 0.06, 0.50, 0, '#cfc8b8');
+    ibAdd('cyl8','matte',true, cx, y+0.66, -0.28, 0.26, 0.32, 0.26, 0, st);
+    ibAdd('sphere','roof',true, cx, y+0.90, -0.28, 0.34, 0.36, 0.34, 0, dr);
+    ibAdd('cone6','roof',true, cx, y+1.10, -0.28, 0.13, 0.16, 0.13, 0, dr);
+    ibAdd('box','trim',true, cx, y+1.19, -0.28, 0.016, 0.10, 0.016, 0, '#d8c98f');
+    ibAdd('box','trim',true, cx, y+1.21, -0.28, 0.075, 0.016, 0.016, 0, '#d8c98f');
+    for(const [ox,oz] of [[-0.20,-0.48],[0.20,-0.48],[-0.20,-0.06],[0.20,-0.06]]){
+      ibAdd('cyl6','matte',true, cx+ox, y+0.54, oz, 0.10, 0.18, 0.10, 0, st);
+      ibAdd('sphere','roof',true, cx+ox, y+0.66, oz, 0.13, 0.15, 0.13, 0, dr);
+    }
+    for(let k=0;k<3;k++)
+      ibAdd('box','glow',false, cx+(k-1)*0.15, y+0.26, -0.512, 0.085, 0.13, 0.012, 0, '#ffeec6');
+  },
+
+  青岛(cx, g, wall, roof, acc, trim){
+    const y = Y0+0.05, red = '#b4553f';
+    ibAdd('box','matte',true, cx, y+0.20, -0.30, 0.58, 0.36, 0.44, 0, '#efe6d6');
+    ibAdd('cone4','roof',true, cx, y+0.46, -0.30, 0.68, 0.22, 0.60, Math.PI/4, red);
+    ibAdd('box','matte',true, cx, y+0.52, -0.10, 0.22, 0.52, 0.22, 0, '#efe6d6');
+    ibAdd('circle','glow',false, cx, y+0.66, -0.212, 0.16, 0.16, 0.16, 0, '#fdf6e3', -Math.PI/2);
+    ibAdd('box','trim',false, cx, y+0.66, -0.218, 0.012, 0.10, 0.012, 0, '#3a3a3a');
+    ibAdd('box','trim',false, cx, y+0.66, -0.218, 0.075, 0.012, 0.012, 0, '#3a3a3a');
+    ibAdd('cone4','roof',true, cx, y+0.86, -0.10, 0.28, 0.24, 0.28, Math.PI/4, red);
+    ibAdd('box','trim',true, cx, y+0.99, -0.10, 0.014, 0.09, 0.014, 0, '#c8b98a');
+    for(let k=0;k<3;k++)
+      ibAdd('box','glow',false, cx+(k-1)*0.16, y+0.20, -0.522, 0.085, 0.115, 0.012, 0, '#ffeec6');
+  },
+
+  成都(cx, g, wall, roof, acc, trim){
+    const y = Y0+0.05, wood = '#8c6a4a';
+    ibAdd('box','matte',true, cx, y+0.22, -0.24, 0.62, 0.40, 0.44, 0, '#c9a77c');
+    ibAdd('box','roof',true, cx, y+0.44, -0.24, 0.80, 0.06, 0.62, 0, '#5f5a4e');
+    ibAdd('box','roof',true, cx, y+0.48, -0.24, 0.70, 0.05, 0.52, 0, '#6d6759');
+    for(let k=0;k<4;k++)
+      ibAdd('box','trim',true, cx-0.24+k*0.16, y+0.10, -0.50, 0.035, 0.20, 0.035, 0, wood);
+    ibAdd('cyl8','matte',true, cx+0.02, y+0.66, 0.28, 0.26, 0.26, 0.26, 0, '#f4f4f2');
+    ibAdd('sphere','matte',true, cx+0.02, y+0.86, 0.28, 0.30, 0.28, 0.30, 0, '#f4f4f2');
+    for(const ox of [-0.10, 0.10])
+      ibAdd('sphere','matte',true, cx+0.02+ox, y+1.00, 0.28, 0.09, 0.09, 0.09, 0, '#2b2b2b');
+    for(const ox of [-0.13, 0.13])
+      ibAdd('sphere','matte',true, cx+0.02+ox, y+0.98, 0.22, 0.055, 0.055, 0.055, 0, '#2b2b2b');
+    for(let k=0;k<3;k++)
+      ibAdd('box','glow',false, cx+(k-1)*0.17, y+0.22, -0.465, 0.09, 0.11, 0.012, 0, '#ffd9a0');
+    for(const ox of [-0.40, 0.42]){
+      ibAdd('cyl6','matte',true, cx+ox, y+0.30, 0.44, 0.035, 0.60, 0.035, 0, '#7ba05b');
+      ibAdd('sphere','matte',true, cx+ox, y+0.58, 0.44, 0.18, 0.22, 0.18, 0, '#8fbb6b');
+    }
+  },
+
+  苏州(cx, g, wall, roof, acc, trim){
+    const y = Y0+0.05, wht = '#f2efe6', grey = '#5e6670';
+    ibAdd('box','matte',true, cx, y+0.20, 0.10, 0.88, 0.38, 0.10, 0, wht);
+    ibAdd('box','roof',true, cx, y+0.40, 0.10, 0.94, 0.05, 0.16, 0, grey);
+    for(const ox of [-0.44, 0.44])
+      ibAdd('box','matte',true, cx+ox, y+0.20, -0.34, 0.10, 0.38, 0.78, 0, wht);
+    ibAdd('cyl6','trim',true, cx, y+0.14, -0.22, 0.34, 0.05, 0.34, 0, '#d8d2c4');
+    for(let k=0;k<6;k++){
+      const a = k/6*Math.PI*2 + Math.PI/6;
+      ibAdd('cyl6','trim',true, cx+Math.sin(a)*0.15, y+0.26, -0.22+Math.cos(a)*0.15, 0.03, 0.26, 0.03, 0, '#8a6a4a');
+    }
+    ibAdd('cone6','roof',true, cx, y+0.44, -0.22, 0.46, 0.16, 0.46, 0, grey);
+    ibAdd('cone6','roof',true, cx, y+0.54, -0.22, 0.22, 0.12, 0.22, 0, grey);
+    ibAdd('sphere','glow',false, cx, y+0.62, -0.22, 0.05, 0.05, 0.05, 0, '#ffd98a');
+    ibAdd('circle','glow',false, cx+0.24, y+0.035, 0.42, 0.30, 0.30, 0.30, 0, '#a8d8ea');
+    tree(cx-0.30, 0.52, 0.72);
+  },
+
+  广州(cx, g, wall, roof, acc, trim){
+    const y = Y0+0.05, tw = '#e6eef2';
+    ibAdd('box','matte',true, cx, y+0.12, -0.22, 0.46, 0.24, 0.42, 0, wall);
+    ibAdd('cyl8','trim',true, cx, y+0.44, -0.22, 0.30, 0.40, 0.30, 0, tw);
+    ibAdd('cyl8','trim',true, cx, y+0.72, -0.22, 0.20, 0.20, 0.20, 0, tw);
+    ibAdd('cyl8','trim',true, cx, y+0.94, -0.22, 0.26, 0.28, 0.26, 0, tw);
+    ibAdd('cyl6','trim',true, cx, y+1.16, -0.22, 0.05, 0.20, 0.05, 0, '#c9d4dc');
+    ibAdd('sphere','glow',false, cx, y+1.06, -0.22, 0.16, 0.15, 0.16, 0, '#ffd98a');
+    ibAdd('sphere','glow',false, cx, y+0.66, -0.22, 0.13, 0.12, 0.13, 0, '#ffe8b8');
+    for(let k=0;k<3;k++)
+      ibAdd('box','glow',false, cx+(k-1)*0.14, y+0.12, -0.435, 0.080, 0.10, 0.012, 0, '#ffeec6');
+  },
+
+  上海(cx, g, wall, roof, acc, trim){
+    const y = Y0+0.05, pw = '#e9e3d6', pk = '#d4636f';
+    ibAdd('box','matte',true, cx, y+0.10, -0.24, 0.48, 0.20, 0.44, 0, wall);
+    for(const [ox,oz] of [[-0.10,-0.32],[0.10,-0.32],[0,-0.14]])
+      ibAdd('cyl6','trim',true, cx+ox, y+0.54, oz, 0.055, 0.70, 0.055, 0, pw);
+    ibAdd('sphere','roof',true, cx, y+0.50, -0.24, 0.30, 0.28, 0.30, 0, pk);
+    ibAdd('sphere','roof',true, cx, y+0.82, -0.24, 0.24, 0.22, 0.24, 0, pk);
+    ibAdd('sphere','glow',false, cx, y+1.02, -0.24, 0.14, 0.13, 0.14, 0, '#ffcf8a');
+    ibAdd('cyl6','trim',true, cx, y+1.14, -0.24, 0.03, 0.20, 0.03, 0, pw);
+    for(const s of [-1, 1])
+      ibAdd('cyl6','trim',true, cx+s*0.16, y+0.30, -0.24, 0.032, 0.44, 0.032, 0, pw, 0, s*0.30);
+    for(let k=0;k<3;k++)
+      ibAdd('box','glow',false, cx+(k-1)*0.15, y+0.10, -0.475, 0.082, 0.09, 0.012, 0, '#ffeec6');
+  },
+};
+
+/* ============================================================
+   8. 场景组装
+   ============================================================ */
+const state = { group:'brown', city:'桂林', tier:5 };
+
+const groundMesh = new T.Mesh(
+  new T.PlaneGeometry(46, 46),   /* 46 够大：再小就能看见地面远边缘的硬边界 */
+  new T.MeshStandardMaterial({ map: texGround, color:'#ffffff', roughness:1 })
+);
+groundMesh.rotation.x = -Math.PI/2;
+groundMesh.receiveShadow = true;
+scene.add(groundMesh);
+
+const sepGeo = new T.BoxGeometry(0.06, 0.02, 2.1);
+const sepMat = new T.MeshStandardMaterial({ color:'#d9ddcf', roughness:.95 });
+const seps = [];
+for(let i=0;i<7;i++){
+  const b = new T.Mesh(sepGeo, sepMat);
+  b.position.set(-3.55 + i*STEP - STEP/2, 0.005, 0);
+  b.receiveShadow = true;
+  seps.push(b); scene.add(b);
+}
+
+function clearRoot(){
+  scene.children.slice().forEach(o=>{
+    if(o.isInstancedMesh){ scene.remove(o); if(o.dispose) o.dispose(); }
+  });
+  overlays.children.slice().forEach(o=> overlays.remove(o));
+  IB.clear();
+}
+
+function rebuild(){
+  clearRoot();
+  const g = state.group, city = state.city;
+
+  const tall = isTall();
+  const span = (6-1)*STEP;
+  const STILT = tall ? -0.58 : -0.572;   /* 铭牌倾角跟着相机俯角走，才能正对视线 */
+
+  /* 竖屏一屏放不下 6 档（内容投影比画面还高），改成单地块 + 底部档位条切换 */
+  const list = tall ? [state.tier] : [0,1,2,3,4,5];
+
+  list.forEach((ti, i)=>{
+    const cx = tall ? 0 : span/2 - i*STEP;
+    const cz = 0;
+    Z_OFF = 0;
+    buildLot(cx, g, TIERS[ti].houses, city);
+
+    const sign = new T.Mesh(SIGN_GEO, signMat(city, g, TIERS[ti]));
+    sign.position.set(cx, Y0+0.165, -0.895 + cz);  /* 抬高 0.05：否则下沿被前方描边条压掉一行字 */
+    sign.rotation.set(STILT, Math.PI, 0, 'YXZ');
+    sign.castShadow = false; sign.receiveShadow = true;
+    overlays.add(sign);
+    ibAdd('box','trim',false, cx, Y0+0.052, -0.885, 0.66, 0.02, 0.20, 0, '#cfc8b6');
+    ibAdd('box','trim',false, cx, Y0+0.050, -0.790, 0.94, 0.016, 0.11, 0, ACC(g));
+  });
+
+  seps.forEach(b=>{ b.visible = !tall; });
+
+  const nb = flushB();
+  renderer.shadowMap.needsUpdate = true;
+  cam = makeCam();
+  renderer.render(scene, cam);
+  hud.textContent = `${GROUPS[g].label} · ${city} · 静态批次 ${nb} · drawcall ${renderer.info.render.calls} · 三角面 ${(renderer.info.render.triangles/1000).toFixed(1)}k`;
+
+  const lg = document.getElementById('legend');
+  lg.innerHTML = TIERS.map((t,i)=>{
+    const on = (tall && i === state.tier) ? ' on' : '';
+    const tail = t.houses === 5
+      ? (FEATURED.has(city) ? '特色地标' : '通用地标')
+      : t.sub;
+    return `<div class="card${on}" data-t="${i}"><b>${t.name}</b>
+      <span>houses = ${t.houses}</span><em>${tail}</em></div>`;
+  }).join('');
+  if(tall) [...lg.querySelectorAll('.card')].forEach(c=>{
+    c.onclick = ()=>{ state.tier = +c.dataset.t; rebuild(); };
+  });
+}
+
+/* ============================================================
+   9. 镜头
+   ============================================================ */
+let cam = null;
+const DEF = {
+  wide: { d:10.6, el:0.56, az:Math.PI,        ty:0.66, tz:0.02 },
+  tall: { d:4.95, el:0.58, az:Math.PI,        ty:0.33, tz:0.00 },
+};
+const isTall = () => stage.clientWidth < 720;
+const view = { d:10.6, el:0.56, az:Math.PI - 0.02, ty:0.76, tz:0.02 };
+const LIM = { d:[3.2, 28], el:[0.14, 1.38] };
+const ZCLAMP = v => Math.max(LIM.d[0], Math.min(LIM.d[1], v));
+const ECLAMP = v => Math.max(LIM.el[0], Math.min(LIM.el[1], v));
+
+function resetView(){
+  const p = isTall() ? DEF.tall : DEF.wide;
+  view.d = p.d; view.el = p.el; view.az = p.az; view.ty = p.ty; view.tz = p.tz;
+  requestRender();
+}
+function makeCam(){
+  const asp = stage.clientWidth / stage.clientHeight;
+  const c = new T.PerspectiveCamera(33, asp, 0.1, 90);
+  const ce = Math.cos(view.el);
+  c.position.set(
+    Math.sin(view.az) * ce * view.d,
+    view.ty + Math.sin(view.el) * view.d,
+    view.tz + Math.cos(view.az) * ce * view.d
+  );
+  c.lookAt(0, view.ty, view.tz);
+  c.updateMatrixWorld();
+  return c;
+}
+let rafId = 0;
+function requestRender(){
+  if(rafId) return;
+  rafId = requestAnimationFrame(()=>{
+    rafId = 0;
+    cam = makeCam();
+    renderer.render(scene, cam);
+  });
+}
+function resize(){
+  renderer.setSize(stage.clientWidth, stage.clientHeight, false);
+  cam = makeCam();
+  renderer.render(scene, cam);
+}
+
+/* 滚轮缩放 / 拖拽旋转 / 双指捏合 / 双击复位 */
+let drag = null, pinch = 0;
+canvas.addEventListener('pointerdown', e=>{
+  drag = { x:e.clientX, y:e.clientY };
+  canvas.setPointerCapture && canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', e=>{
+  if(!drag) return;
+  view.az -= (e.clientX - drag.x) * 0.0065;
+  view.el  = ECLAMP(view.el - (e.clientY - drag.y) * 0.0045);
+  drag = { x:e.clientX, y:e.clientY };
+  requestRender();
+});
+const endDrag = ()=>{ drag = null; };
+canvas.addEventListener('pointerup', endDrag);
+canvas.addEventListener('pointercancel', endDrag);
+canvas.addEventListener('pointerleave', endDrag);
+
+canvas.addEventListener('wheel', e=>{
+  e.preventDefault();
+  view.d = ZCLAMP(view.d * (e.deltaY > 0 ? 1.12 : 0.89));
+  requestRender();
+}, { passive:false });
+
+canvas.addEventListener('touchstart', e=>{
+  if(e.touches.length === 2) drag = null;
+}, { passive:true });
+canvas.addEventListener('touchmove', e=>{
+  if(e.touches.length !== 2) return;
+  e.preventDefault();
+  const [a,b] = e.touches;
+  const dist = Math.hypot(a.clientX-b.clientX, a.clientY-b.clientY);
+  if(pinch) view.d = ZCLAMP(view.d * (pinch / dist));
+  pinch = dist;
+  requestRender();
+}, { passive:false });
+canvas.addEventListener('touchend', ()=>{ pinch = 0; });
+canvas.addEventListener('dblclick', resetView);
+
+/* ============================================================
+   10. UI
+   ============================================================ */
+const gWrap = document.getElementById('groups');
+const gCities = document.getElementById('city');
+
+function paintGroups(){
+  [...gWrap.querySelectorAll('button')].forEach(b=>{
+    b.classList.toggle('on', b.dataset.g === state.group);
+  });
+}
+function paintCities(){
+  const list = CITIES[state.group];
+  gCities.innerHTML = '<span class="lbl">城市</span>' + list.map(c=>{
+    const dead = FEATURED.has(c) ? '' : ' dead';
+    return `<button data-c="${c}" class="${c===state.city?'on':''}${dead}">${c}</button>`;
+  }).join('');
+  [...gCities.querySelectorAll('button')].forEach(b=>{
+    b.onclick = ()=>{ state.city = b.dataset.c; paintCities(); rebuild(); };
+  });
+}
+Object.keys(GROUPS).forEach(k=>{
+  const b = document.createElement('button');
+  b.dataset.g = k;
+  b.innerHTML = `<i style="background:${GROUPS[k].color}"></i>${GROUPS[k].label}`;
+  b.onclick = ()=>{
+    state.group = k;
+    if(!CITIES[k].includes(state.city)) state.city = CITIES[k][0];
+    paintGroups(); paintCities(); rebuild();
+  };
+  gWrap.appendChild(b);
+});
+
+let tallMode = isTall();
+addEventListener('resize', ()=>{
+  if(isTall() !== tallMode){ tallMode = isTall(); resetView(); }
+  resize();
+  rebuild();
+});
+
+window.__MP3D = { renderer, scene, T, get cam(){ return cam; }, rebuild, state, view, resetView, requestRender };
+
+/* 启动 */
+const p0 = isTall() ? DEF.tall : DEF.wide;
+view.d = p0.d; view.el = p0.el; view.az = p0.az; view.ty = p0.ty; view.tz = p0.tz;
+resize();
+rebuild();
+paintGroups();
+paintCities();
+</script>
+</body>
+</html>
