@@ -14,3 +14,6 @@ data/
 
 # 预览截图（本机验收产物，体积大，不进仓库）
 docs/shots/
+
+# 在线预览的发布源（docs/ 的拷贝，给 workbuddy sites 用，属构建产物）
+site/

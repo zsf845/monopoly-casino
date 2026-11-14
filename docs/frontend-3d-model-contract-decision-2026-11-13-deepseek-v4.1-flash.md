@@ -380,6 +380,45 @@ modelsFor(houses, landmark, kind) → { tier, count, crown, crownBase, key, crow
 3. **冠层几何必须是「单位柱 + 逐实例缩放」**。用固定尺寸几何的话，每层都要新建一个 `CylinderGeometry`，
    30 层 × 40 格 = 几何爆炸；单位柱（直径 1、高 1、`CylinderGeometry(0.5, 0.42, 1, 10)`）一个就够。
 
+### 4.6 冠层「换形状」补齐（2026-11-14，v2.1）【实测】
+
+#### 问题：房子可换模型，冠层只可换参数
+
+S2b 后房子三档走 `partsOf` → 每 part 一个 `InstancedMesh`，改 `REGISTRY` 就能换成完全不同的造型。
+但冠层是**一根写死的单位柱**（`buildCrown` 里 `CylinderGeometry(0.5, 0.42, 1, 10)`），
+`crownLayers()` 只吐 `{size, color, y}`。
+
+实测证据：往契约里塞 `geo:'torus'`，环**仍是实心阶梯圆盘** —— 形状对冠层不生效。
+后果：8 个重点城市的专属地标（皇冠 / 尖塔 / 宝石）做不出来，只能改渲染函数。
+
+#### 改法：形状下沉到契约，渲染层只负责分组
+
+```js
+crownLayers(level, {base}) → [{ part:'ring'|'cap'|'base', geo, topRatio, seg, size, color, y }]
+```
+
+- `geo`：`box / cyl / cone / sphere / torus`，渲染层用 `unitGeo()` 建**单位几何**、逐实例缩放；
+- `topRatio`：柱体顶/底半径比（0.84 = 原来看起来微微外扩的圆盘，1 = 正圆柱，0 = 圆锥）；
+- 渲染层按 `(geo|topRatio|seg)` 分组，同形状合一批 → **默认三部分都是 cyl，仍是 1 drawcall**。
+
+| 场景 | drawcall | 三角形 |
+|---|---|---|
+| 默认（全 cyl，1 批） | **25** | 6,090（与 S2b 完全一致，零回归） |
+| 环 torus + 顶珠 sphere + 基座 box（3 批） | 27 | 13,294 |
+
+#### 同时修掉一个隐藏 bug：`register` 浅合并
+
+`register('crown', {cap:{geo:'sphere'}})` 在浅合并下会把整个 `cap` 换掉，`grow` / `growMax` 丢失
+→ 顶珠高度算出 `NaN`（实测：`size[1]=null, y=null`）。现在改**一层深合并**：
+
+- 对象 → 逐字段合并（`{ring:{size:…}}` 不影响 `ring.geo`）；
+- 数组 → 整体替换（`parts` 不会被按索引拼接）。
+
+#### 一条使用注意
+
+球 / 圆环当顶珠时，`cap.growMode` 要设成 `'xyz'`（等比放大）；
+默认 `'y'` 只往高里长，球会被拉成蛋。这是刻意不做自动推断 —— 形状和缩放轴由造型决定，不该由渲染层猜。
+
 ---
 
 ## 5. 待确认清单
@@ -396,6 +435,6 @@ modelsFor(houses, landmark, kind) → { tier, count, crown, crownBase, key, crow
 
 ---
 
-**更新记录**：2026-11-14 按用户拍板改写 1.1 / 1.2 节（纯三档 + 档内 1/2 数量），落地 1.3 的 S0 数据层，关闭待确认第 1 项。 **2026-11-14 补 4.3 节**：跑道与棋子的契约化（ribbon 几何 + 复合 parts），关闭待确认第 4 项。 **2026-11-14 补 4.5 节**：裁决 `houses 5 = 旅馆` 与 `landmark` 独立维度的冲突，契约升级 `modelsFor(houses, landmark, kind)`，地标改楼顶冠层；同步关闭待确认第 2 项、新增第 5 项。
+**更新记录**：2026-11-14 按用户拍板改写 1.1 / 1.2 节（纯三档 + 档内 1/2 数量），落地 1.3 的 S0 数据层，关闭待确认第 1 项。 **2026-11-14 补 4.3 节**：跑道与棋子的契约化（ribbon 几何 + 复合 parts），关闭待确认第 4 项。 **2026-11-14 补 4.5 节**：裁决 `houses 5 = 旅馆` 与 `landmark` 独立维度的冲突，契约升级 `modelsFor(houses, landmark, kind)`，地标改楼顶冠层；同步关闭待确认第 2 项、新增第 5 项。 **2026-11-14 补 4.6 节**：冠层形状下沉到契约（`crownLayers` 带 `geo`），`register` 由浅合并改一层深合并，修掉换 cap 时 `NaN` 的隐藏 bug。
 
 *本文由 DeepSeek-V4.1-Flash 生成。数据来源：ref-game 源码逐段读取、前序 GL 渲染探针与 headless 真视口截图、`docs/model-contract.js` 的 node 断言；标注【推断】处未做实测。*

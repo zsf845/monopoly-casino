@@ -428,7 +428,9 @@ buildNames();
    三者互不影响：加盖会把 landmark 清零（引擎规则），所以「旅馆 + 地标」与
    「4 栋房 + 地标」必须能同时正确显示。尺寸 / 颜色 / 环数一律从契约读。 */
 const houseMeshes = [];
-const crownMesh = { cur: null };
+/* 冠层按「形状」分批：同形状共用 1 个 InstancedMesh（默认全 cyl → 仍是 1 drawcall），
+   换形状（torus / sphere / box…）只是多一批，层数再多也不涨。 */
+const crownMesh = { cur: null, list: [] };
 const ownerMesh = { cur: null };
 
 /* 每个动态桶一份独立材质：合批靠 InstancedMesh，不靠共享材质，
@@ -442,6 +444,28 @@ function dropMesh(bucket, list) {
   bucket.cur.material.dispose();
   bucket.cur = null;
   if (list) list.length = 0;
+}
+
+/* 多网格句柄：冠层一批不定几个 mesh，统一走这个 */
+function dropBucket(bucket) {
+  if (!bucket.list) return dropMesh(bucket);
+  for (const m of bucket.list) { layer.remove(m); m.geometry.dispose(); m.material.dispose(); }
+  bucket.list.length = 0;
+  bucket.cur = null;
+}
+
+/* 单位几何：尺寸全交给实例缩放，所以每种形状只建一次 -->
+   同形状的层无论多少都只有 1 个 drawcall。topRatio / seg 只对 cyl 生效。 */
+function unitGeo(geo, topRatio, seg) {
+  const n = seg || 10;
+  const tr = topRatio == null ? 0.84 : topRatio;
+  switch (geo) {
+    case 'box':    return new T.BoxGeometry(1, 1, 1);
+    case 'cone':   return new T.ConeGeometry(0.5, 1, n);
+    case 'sphere': return new T.SphereGeometry(0.5, Math.max(8, n), Math.max(6, Math.round(n * 0.7)));
+    case 'torus':  return new T.TorusGeometry(0.35, 0.15, 8, Math.max(8, n * 2));  // 外径 = 1
+    default:       return new T.CylinderGeometry(0.5, 0.5 * tr, 1, n);
+  }
 }
 
 function buildHouses() {
@@ -489,8 +513,10 @@ function buildHouses() {
    几何用一个单位柱（直径 1、高 1），每层的粗细/高度全靠实例缩放 ——
    所以「加一层」不增加 drawcall，层数上限 30 也不会炸。 */
 function buildCrown() {
-  dropMesh(crownMesh);
-  const items = [];
+  dropBucket(crownMesh);
+  /* 按 (geo, topRatio, seg) 分组：契约说这层是什么形状，就往对应桶里塞。
+     默认三部分都是 cyl/0.84/10 → 只有 1 个桶 → 仍是 1 drawcall。 */
+  const groups = new Map();
   for (const t of tiles) {
     const cell = cellOf(t.i);
     const st = M.modelsFor(cell.houses, cell.landmark, tileKind(t));
@@ -499,22 +525,26 @@ function buildCrown() {
       : (st.tier === 'station' ? M.Models.get('station') : M.Models.get('house', st.tier));
     const top = TILE_TOP + (desc ? desc.size[1] : 0);        // 踩在建筑包围盒顶上
     for (const L of M.crownLayers(st.crown, { base: st.crownBase })) {
-      items.push({ x: t.cx, z: t.cz, y: top + L.y, size: L.size, color: L.color });
+      const key = `${L.geo}|${L.topRatio}|${L.seg}`;
+      if (!groups.has(key)) groups.set(key, { geo: L.geo, tr: L.topRatio, seg: L.seg, items: [] });
+      groups.get(key).items.push({ x: t.cx, z: t.cz, y: top + L.y, size: L.size, color: L.color });
     }
   }
-  if (!items.length) return;
 
-  const mesh = new T.InstancedMesh(new T.CylinderGeometry(0.5, 0.42, 1, 10), instMat(), items.length);
-  mesh.castShadow = true;
-  mesh.receiveShadow = true;
-  items.forEach((it, k) => {
-    mtx.compose(vp.set(it.x, it.y, it.z), qt.identity(), vs.set(it.size[0], it.size[1], it.size[2]));
-    mesh.setMatrixAt(k, mtx);
-    mesh.setColorAt(k, col.set(it.color));
-  });
-  mesh.instanceColor.needsUpdate = true;
-  layer.add(mesh);
-  crownMesh.cur = mesh;
+  for (const g of groups.values()) {
+    const mesh = new T.InstancedMesh(unitGeo(g.geo, g.tr, g.seg), instMat(), g.items.length);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    g.items.forEach((it, k) => {
+      mtx.compose(vp.set(it.x, it.y, it.z), qt.identity(), vs.set(it.size[0], it.size[1], it.size[2]));
+      mesh.setMatrixAt(k, mtx);
+      mesh.setColorAt(k, col.set(it.color));
+    });
+    mesh.instanceColor.needsUpdate = true;
+    layer.add(mesh);
+    crownMesh.list.push(mesh);
+  }
+  crownMesh.cur = crownMesh.list[0] || null;   // 兼容旧句柄
 }
 
 /* 归属条：贴地放在地块**外沿**（色带在内侧，两者不打架），颜色 = 玩家色。

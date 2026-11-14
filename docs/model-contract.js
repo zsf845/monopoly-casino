@@ -1,5 +1,5 @@
 /*
- * 3D 棋盘 · 模型契约（v2 · S2b 接真 state）
+ * 3D 棋盘 · 模型契约（v2.1 · S2b + 冠层形状可换）
  * ---------------------------------------------------------------------------
  * 定位：骨架期最简模型注册表。只描述「是什么」，不描述「放哪、怎么合批」。
  *       后续要渲染得更精致，只改这张表（Models.register），调用点零改动。
@@ -11,11 +11,21 @@
  *     tier  = 建筑体量，只有 low / mid / hotel（+ 铁路公用的 station、空态 empty）
  *     crown = 地标冠层，独立维度，叠在楼顶（空地立地标时自带基座）
  *
+ * v2.1（2026-11-14）两处补齐，让「换模型」对冠层也成立：
+ *   1. crownLayers() 每个单元多带 {part, geo, topRatio, seg} → 环 / 顶珠 / 基座
+ *      各自可以换形状（box / cyl / cone / sphere / torus），渲染层按形状分组出
+ *      InstancedMesh，同形状仍只占 1 drawcall，层数再多也不涨。
+ *   2. register() 从**浅合并**改**一层深合并**：{ring:{size:…}} 这种局部补丁
+ *      不会再吞掉 ring.geo / cap.grow（曾导致顶珠高度算出 NaN）。数组（parts）仍整体替换。
+ *
  * 规格（2026-11-14 用户拍板 + 2026-11-14 S2b 裁决）：
  *   houses 0 → 空态；1,2 → low；3,4 → mid；5 → hotel（旅馆，1 座）。
  *   每档内：奇数 houses 摆 1 个，偶数摆 2 个。
  *   铁路 / 公用事业 houses 0~3 是**扩能 / 扩容等级**，不是房子 → tier = station，数量 = 等级。
  *   landmark n → crown 视觉：3 环封顶，第 4 层起顶珠逐层长高（30 层不可能逐环堆）。
+ *
+ * 未覆盖：真正的 GLB / GLTF 资源（partGeo / unitGeo 里没有 `src` 分支）。
+ *         要上美术模型时，加一个 loader 分支即可，契约结构不用动。
  *
  * 边界：本文件不碰 three.js / 坐标 / 材质 / 合批桶 / state。
  *       零依赖，浏览器全局 MP3DModels 或 node require 均可。
@@ -120,22 +130,49 @@
      规格来源：真 state landmark 0~30 每层 ×2，但 30 层逐环堆会有 3 个单位高 → 视觉必须收敛。
      收敛规则：环数封顶 3，第 4 层起不再加环，改为顶珠逐层长高（每层 +30%，封顶 2.2 倍）。
      所以 1/2/3/4/5/9 层依次是「1 环 / 2 环 / 3 环 / 3 环+高尖 / 3 环+更高尖」，单调可读。 */
+  /* 冠层三部分各自声明造型（v2.1）：
+     geo      = box / cyl / cone / sphere / torus，渲染层用**单位几何 + 实例缩放**，
+                所以同一形状的层再多也只占 1 个 drawcall；不同形状各占一批。
+     topRatio = 柱体顶面占底面半径的比例（0.84 = 现在这种微微外扩的圆盘；
+                1 = 正圆柱；0 = 圆锥），只对 geo:'cyl' 有意义。
+     seg      = 径向分段。
+     ⚠ register('crown', {ring:{...}}) 是**浅合并**：换 ring 时要把 geo/topRatio 一起给，
+       不给就走下面的兜底默认（cyl / 0.84 / 10），不会报错。 */
   define('crown', {
     label: '地标冠层（landmark 每层 ×2 的可视化）',
     geo: 'cyl',
-    ring: { size: [0.28, 0.052, 0.28], color: '#f2c85c' },      // 单环：外径 / 厚
+    ring: { geo: 'cyl', topRatio: 0.84, seg: 10, size: [0.28, 0.052, 0.28], color: '#f2c85c' },  // 单环：外径 / 厚
     taper: 0.84,          // 逐层收缩比（每上一层直径 ×0.84）
     gap: 0.018,           // 环间净空（= 环厚的 35%：再大就像悬空、再小就分不出层数）
     ringsMax: 3,          // 视觉环数上限
-    cap: { size: [0.11, 0.09, 0.11], color: '#fff2c0', grow: 0.55, growMax: 2.8 },  // 顶珠
-    base: { size: [0.34, 0.10, 0.34], color: '#8a94a6' },       // 空地上的地标基座（没楼可踩时用）
+    cap: { geo: 'cyl', topRatio: 0.84, seg: 10,
+           size: [0.11, 0.09, 0.11], color: '#fff2c0', grow: 0.55, growMax: 2.8,
+           /* 'y' 只往高里长（柱体顶珠）；'xyz' 等比放大。
+              球 / 圆环这类形状用 'y' 会被拉成蛋，换形状时记得改成 'xyz'。 */
+           growMode: 'y' },  // 顶珠
+    base: { geo: 'cyl', topRatio: 0.84, seg: 10,
+            size: [0.34, 0.10, 0.34], color: '#8a94a6' },       // 空地上的地标基座（没楼可踩时用）
     maxLevel: LANDMARK_MAX
   });
 
   // 唯一替换入口。换造型只改这里，调用点与 modelsFor 规则都不动。
+  /* 一层深合并：{ring:{size:…}} 这种局部补丁不会把 ring 的 geo/topRatio 吃掉
+     （浅合并曾导致换 cap 时丢掉 grow → 顶珠高度变 NaN）。数组（parts）仍整体替换。 */
+  function isPlain(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+  function mergeDeep(base, patch) {
+    var out = Object.assign({}, base);
+    for (var k in patch) {
+      if (!Object.prototype.hasOwnProperty.call(patch, k)) continue;
+      out[k] = (isPlain(patch[k]) && isPlain(base[k]))
+        ? Object.assign({}, base[k], patch[k])
+        : patch[k];
+    }
+    return out;
+  }
+
   function register(key, desc) {
     if (!REGISTRY[key]) throw new Error('[MP3DModels] 未知 key: ' + key);
-    REGISTRY[key] = Object.freeze(Object.assign({}, REGISTRY[key], desc, { key: key }));
+    REGISTRY[key] = Object.freeze(Object.assign(mergeDeep(REGISTRY[key], desc), { key: key }));
     return REGISTRY[key];
   }
 
@@ -187,28 +224,43 @@
     return out;
   }
 
-  /* 把「层数」翻译成「一串要摆的冠层单元」：{size, color, y}，y 相对楼顶。
-     纯数据，渲染层只负责按 y 叠上去并合成一个 InstancedMesh。 */
+  /* 把「层数」翻译成「一串要摆的冠层单元」：
+     { part, geo, topRatio, seg, size, color, y }，y 相对楼顶。
+     纯数据，渲染层只负责按 (geo, topRatio, seg) 分组、按 y 叠上去。 */
   function crownLayers(level, opt) {
     var d = REGISTRY.crown;
     var n = Math.max(0, Math.min(d.maxLevel, int(level)));
     if (!n) return [];
 
     var out = [], y = 0, i;
+    function push(src, size, color, dy) {
+      out.push({
+        part: src,
+        geo: d[src] && d[src].geo || 'cyl',
+        topRatio: d[src] && d[src].topRatio != null ? d[src].topRatio : 0.84,
+        seg: d[src] && d[src].seg ? d[src].seg : 10,
+        size: size, color: color, y: y + dy
+      });
+    }
     if (opt && opt.base) {
-      out.push({ size: d.base.size, color: d.base.color, y: y + d.base.size[1] / 2 });
-      y += d.base.size[1];
+      var bh = d.base.size[1];
+      push('base', d.base.size, d.base.color, bh / 2);
+      y += bh;
     }
     var rings = Math.min(n, d.ringsMax);
     for (i = 0; i < rings; i++) {
       var w = d.ring.size[0] * Math.pow(d.taper, i), hh = d.ring.size[1];
-      out.push({ size: [w, hh, w], color: d.ring.color, y: y + d.gap + hh / 2 });
+      push('ring', [w, hh, w], d.ring.color, d.gap + hh / 2);
       y += d.gap + hh;
     }
     /* 第 ringsMax+1 层起顶珠长高：层数再多也读得出「更值钱」 */
-    var grow = Math.min(1 + d.cap.grow * Math.max(0, n - d.ringsMax), d.cap.growMax);
+    var gRate = d.cap.grow == null ? 0.55 : d.cap.grow;
+    var gMax = d.cap.growMax == null ? 2.8 : d.cap.growMax;
+    var grow = Math.min(1 + gRate * Math.max(0, n - d.ringsMax), gMax);
     var ch = d.cap.size[1] * grow;
-    out.push({ size: [d.cap.size[0], ch, d.cap.size[2]], color: d.cap.color, y: y + d.gap + ch / 2 });
+    var cw = d.cap.size[0], cd = d.cap.size[2] == null ? d.cap.size[0] : d.cap.size[2];
+    if (d.cap.growMode === 'xyz') { cw *= grow; cd *= grow; }   // 球/环等比长，不拉成蛋
+    push('cap', [cw, ch, cd], d.cap.color, d.gap + ch / 2);
     return out;
   }
 
