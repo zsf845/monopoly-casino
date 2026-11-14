@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<title>3D 棋盘骨架 · 40 格 + 六态房子</title>
+<style>
+  :root{ --bg:#070b12; --fg:#e6edf7; --dim:#8fa3bd; }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--fg);
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+  #cv{display:block;width:100%;height:100%;touch-action:none}
+  #hud{position:fixed;left:10px;top:10px;padding:7px 10px;border-radius:9px;
+    background:rgba(8,13,20,.72);border:1px solid rgba(120,160,220,.18);
+    font:11px/1.55 ui-monospace,Menlo,Consolas,monospace;color:var(--dim);pointer-events:none;
+    backdrop-filter:blur(8px);white-space:pre}
+  #hud b{color:#cfe0f5;font-weight:600}
+  #tip{position:fixed;left:50%;transform:translateX(-50%);bottom:14px;padding:6px 13px;border-radius:999px;
+    background:rgba(8,13,20,.7);border:1px solid rgba(120,160,220,.16);
+    font-size:11.5px;color:var(--dim);pointer-events:none;white-space:nowrap;backdrop-filter:blur(8px)}
+  #bar{position:fixed;right:10px;top:10px;display:flex;flex-direction:column;gap:6px}
+  #bar button{padding:6px 11px;border-radius:8px;border:1px solid rgba(120,160,220,.22);
+    background:rgba(14,22,34,.86);color:#cfe0f5;font-size:12px;cursor:pointer}
+  #bar button:active{background:rgba(40,70,110,.9)}
+  /* 地块标签：DOM 投影，只有已盖房的地块才显示，避免 40 个标签糊成一团 */
+  #labels{position:fixed;inset:0;pointer-events:none;overflow:hidden}
+  .lb{position:absolute;transform:translate(-50%,-50%);padding:2px 6px;border-radius:5px;
+    background:rgba(6,10,16,.78);border:1px solid rgba(140,180,235,.22);
+    font-size:11px;line-height:1.3;color:#e8f0fa;white-space:nowrap;
+    text-shadow:0 1px 2px rgba(0,0,0,.8);transition:opacity .18s}
+  .lb i{font-style:normal;color:#ffcf7a;margin-left:4px;font-family:ui-monospace,monospace}
+  @media (max-width:760px){
+    #hud{font-size:10px;padding:5px 8px;left:8px;top:8px}
+    #tip{font-size:10.5px;padding:5px 10px;bottom:10px}
+    .lb{font-size:10px;padding:1px 5px}
+  }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="labels"></div>
+<div id="hud">加载中…</div>
+<div id="bar"><button id="btnReset">复位视角</button></div>
+<div id="tip">拖拽旋转 · 滚轮/捏合缩放 · 右键/双指平移 · 双击复位</div>
+
+<!-- 模型契约：普通 script，挂到 globalThis.MP3DModels -->
+<script src="./model-contract.js"></script>
+<script>
+// 页面级错误浮层（headless 抓不到时也能看）
+addEventListener('error', function(e){
+  var d = document.getElementById('errbox') || document.createElement('pre');
+  d.id = 'errbox';
+  d.style.cssText = 'position:fixed;left:0;bottom:0;color:#f88;font:11px monospace;z-index:99;' +
+    'white-space:pre-wrap;max-width:100vw;background:rgba(30,0,0,.9);padding:6px';
+  d.textContent = (e.error && e.error.stack) || e.message || 'err';
+  document.body.appendChild(d);
+});
+</script>
+
+<script type="module">
+import * as T from './vendor/three.module.min.js';
+
+const M = MP3DModels;
+if (!M) throw new Error('model-contract.js 未加载');
+
+/* ============================================================
+   1. 真实棋盘数据（与 2D src/board.js 逐格一致）
+   ============================================================ */
+const GROUPS = {
+  brown:'#a16207', lightblue:'#38bdf8', pink:'#e879f9', orange:'#fb923c',
+  red:'#8b5cf6', yellow:'#facc15', green:'#06b6d4', darkblue:'#3b82f6'
+};
+
+const BOARD = [
+  {n:'起点',   t:'corner', i:'🏁'}, {n:'桂林', g:'brown',     p:60},
+  {n:'命运',   t:'icon'},           {n:'丽江', g:'brown',     p:60},
+  {n:'所得税', t:'icon'},           {n:'京广铁路', t:'icon',  p:200},
+  {n:'兰州',   g:'lightblue', p:100},{n:'机会', t:'icon'},
+  {n:'银川',   g:'lightblue', p:100},{n:'西宁', g:'lightblue', p:120},
+  {n:'监狱',   t:'corner', i:'🔒'}, {n:'哈尔滨', g:'pink',    p:140},
+  {n:'国家电网', t:'icon',  p:150}, {n:'长春', g:'pink',      p:140},
+  {n:'沈阳',   g:'pink',    p:160}, {n:'京沪铁路', t:'icon',  p:200},
+  {n:'成都',   g:'red',     p:220}, {n:'命运', t:'icon'},
+  {n:'重庆',   g:'red',     p:220}, {n:'昆明', g:'red',       p:240},
+  {n:'游乐场', t:'corner', i:'🎡'}, {n:'郑州', g:'orange',    p:180},
+  {n:'机会',   t:'icon'},           {n:'济南', g:'orange',    p:180},
+  {n:'青岛',   g:'orange',  p:200}, {n:'陇海铁路', t:'icon',  p:200},
+  {n:'武汉',   g:'yellow',  p:260}, {n:'南京', g:'yellow',    p:260},
+  {n:'自来水', t:'icon',    p:150}, {n:'苏州', g:'yellow',    p:280},
+  {n:'入狱',   t:'corner', i:'👮'}, {n:'广州', g:'green',     p:300},
+  {n:'深圳',   g:'green',   p:300}, {n:'命运', t:'icon'},
+  {n:'东莞',   g:'green',   p:320}, {n:'哈大铁路', t:'icon',  p:200},
+  {n:'机会',   t:'icon'},           {n:'北京', g:'darkblue',  p:350},
+  {n:'奢侈税', t:'icon'},           {n:'上海', g:'darkblue',  p:400}
+];
+
+/* 假 state：形状与真 state 一致（houses 0~5），固定不随机，便于重复验收 */
+const DEMO_HOUSES = {
+  1:1, 3:2, 6:3, 8:0, 9:4, 11:2, 13:1, 14:0, 16:4, 18:2, 19:3,
+  21:1, 23:0, 24:3, 26:4, 27:2, 29:0, 31:2, 32:3, 34:4, 37:1, 39:5
+};
+
+/* ============================================================
+   2. 棋盘几何（与 2D gridPos / 1.55fr + 9×1fr 一致）
+   ============================================================ */
+const U = 1, CORNER = 1.55, W = CORNER * 2 + 9 * U, HALF = W / 2;
+const Y0 = 0.44, TH = 0.18;          /* 底座厚度：0.62 时透视侧面大片死黑，压到 0.44 */
+
+function gridPos(i) {
+  if (i <= 10) return { r: 11, c: 11 - i, s: 'S' };
+  if (i <= 20) return { r: 21 - i, c: 1, s: 'W' };
+  if (i <= 30) return { r: 1, c: i - 19, s: 'N' };
+  return { r: i - 29, c: 11, s: 'E' };
+}
+const edgeStart = k => k === 1 ? 0 : k === 11 ? CORNER + 9 * U : CORNER + (k - 2) * U;
+const edgeSize  = k => (k === 1 || k === 11) ? CORNER : U;
+
+function tileRect(i) {
+  const p = gridPos(i);
+  const sx = edgeStart(p.c), sz = edgeStart(p.r);
+  const w = edgeSize(p.c), d = edgeSize(p.r);
+  return { cx: sx + w / 2 - HALF, cz: sz + d / 2 - HALF, w, d, side: p.s };
+}
+
+/* ============================================================
+   3. 渲染器 / 场景 / 灯光
+   ============================================================ */
+const canvas = document.getElementById('cv');
+const renderer = new T.WebGLRenderer({ canvas, antialias: true, alpha: false });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = T.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate = false;          // 静态场景：只烘一次
+renderer.outputColorSpace = T.SRGBColorSpace;
+
+const BG = '#070b12';
+const scene = new T.Scene();
+scene.background = new T.Color(BG);
+scene.fog = new T.Fog(BG, 30, 70);
+
+scene.add(new T.HemisphereLight(0xbcd4ff, 0x0d1420, 0.85));
+
+const dir = new T.DirectionalLight(0xfff3dc, 2.6);
+dir.position.set(-8, 15, 10);
+dir.castShadow = true;
+dir.shadow.mapSize.set(2048, 2048);
+{
+  const sc = dir.shadow.camera;
+  sc.left = -8.5; sc.right = 8.5; sc.top = 8.5; sc.bottom = -8.5;   // 棋盘 12.1 → 半幅 8.5 刚好
+  sc.near = 1; sc.far = 42;
+  sc.updateProjectionMatrix();
+}
+dir.shadow.bias = -0.0006;
+dir.shadow.normalBias = 0.02;
+scene.add(dir);
+
+const rim = new T.DirectionalLight(0x6f8cff, 0.5);
+rim.position.set(6, 7, -8);
+scene.add(rim);
+
+const cam = new T.PerspectiveCamera(66, 1, 0.1, 120);
+
+/* ============================================================
+   4. 静态底座 / 桌台
+   ============================================================ */
+const mEdge = new T.MeshStandardMaterial({ color:'#1d2b45', roughness:.65, metalness:.15 });
+const mBase = new T.MeshStandardMaterial({ color:'#101a2e', roughness:.9,  metalness:.02 });
+
+const table = new T.Mesh(new T.PlaneGeometry(80, 80),
+  new T.MeshStandardMaterial({ color:'#0a1020', roughness:1, metalness:0 }));
+table.rotation.x = -Math.PI / 2;
+table.position.y = -0.012;
+table.receiveShadow = true;
+scene.add(table);
+
+const base = new T.Mesh(new T.BoxGeometry(W + 0.55, Y0, W + 0.55),
+  [mEdge, mEdge, mBase, mBase, mEdge, mEdge]);
+base.position.y = Y0 / 2;          /* 顶面 = Y0：地块底面正好落在 Y0，不再悬空出一道缝 */
+base.receiveShadow = true;
+scene.add(base);
+
+/* 中央区：比底座略亮一档，避免中间看起来是个黑洞（骨架期只铺地砖，不放假物件） */
+const inner = new T.Mesh(new T.PlaneGeometry(9 * U + 0.1, 9 * U + 0.1),
+  new T.MeshStandardMaterial({ color: '#1b2740', roughness: .95, metalness: 0 }));
+inner.rotation.x = -Math.PI / 2;
+inner.position.y = Y0 + 0.006;
+inner.receiveShadow = true;
+scene.add(inner);
+
+/* ============================================================
+   5. 40 格 + 六态房子（桶式实例化合批）
+   ------------------------------------------------------------
+   思路：几何桶 key = 几何类型 | 尺寸 | 是否投影，一桶一个 InstancedMesh。
+   房子档位来自契约 modelsFor()，调用点不碰尺寸/颜色（只读 desc）。
+   ============================================================ */
+const layer = new T.Group();
+scene.add(layer);
+
+const TILE_MAT = new T.MeshStandardMaterial({ color:'#2c3d5c', roughness:.72, metalness:.06 });
+const BAND_MAT = new T.MeshStandardMaterial({ color:'#ffffff', roughness:.6,  metalness:.05 }); // 纯白 × instanceColor
+const HOUSE_MAT = new T.MeshStandardMaterial({ color:'#ffffff', roughness:.55, metalness:.05 }); // 纯白 × instanceColor
+
+const mtx = new T.Matrix4(), qt = new T.Quaternion(), vp = new T.Vector3(), vs = new T.Vector3();
+const col = new T.Color();
+
+const tiles = BOARD.map((d, i) => ({ ...tileRect(i), data: d, i }));
+
+/* --- 5.1 格板 + 色带 --- */
+const bodies = new T.InstancedMesh(new T.BoxGeometry(1, TH, 1), TILE_MAT, 40);
+bodies.castShadow = bodies.receiveShadow = true;
+layer.add(bodies);
+
+const bandTiles = tiles.filter(t => t.data.g);
+const bands = new T.InstancedMesh(new T.BoxGeometry(1, 0.04, 1),
+  new T.MeshStandardMaterial({ color: 0xffffff, roughness: .6, metalness: .05 }), bandTiles.length);
+bands.receiveShadow = true;
+layer.add(bands);
+
+let bi = 0;
+for (const t of tiles) {
+  mtx.compose(vp.set(t.cx, Y0 + TH / 2, t.cz), qt.identity(), vs.set(t.w - 0.065, 1, t.d - 0.065));
+  bodies.setMatrixAt(t.i, mtx);
+
+  if (!t.data.g) continue;
+  const horiz = (t.side === 'N' || t.side === 'S');            // 南北边：长边沿 x
+  const bd  = horiz ? t.d * 0.15 : t.w * 0.15;
+  const bw  = horiz ? t.w - 0.12 : t.w * 0.15;
+  const bdp = horiz ? bd : t.d - 0.12;
+  let bx = t.cx, bz = t.cz;
+  if (t.side === 'S') bz = t.cz - t.d / 2 + bd / 2 + 0.04;
+  if (t.side === 'N') bz = t.cz + t.d / 2 - bd / 2 - 0.04;
+  if (t.side === 'W') bx = t.cx + t.w / 2 - bd / 2 - 0.04;
+  if (t.side === 'E') bx = t.cx - t.w / 2 + bd / 2 - 0.04;
+  mtx.compose(vp.set(bx, Y0 + TH + 0.02, bz), qt.identity(), vs.set(bw, 1, bdp));
+  bands.setMatrixAt(bi, mtx);
+  bands.setColorAt(bi, col.set(GROUPS[t.data.g]));
+  bi++;
+}
+bodies.instanceMatrix.needsUpdate = true;
+bands.instanceMatrix.needsUpdate = true;
+if (bands.instanceColor) bands.instanceColor.needsUpdate = true;
+
+/* --- 5.2 房子：按契约档位统计 instance 数 → 每档一个 InstancedMesh --- */
+const houseMeshes = [];
+
+function buildHouses() {
+  // 清掉上一轮（支持换 houses 后重建验收）
+  for (const m of houseMeshes) { layer.remove(m); m.geometry.dispose(); m.material.dispose(); }
+  houseMeshes.length = 0;
+
+  const slots = { low: [], mid: [], landmark: [] };
+  for (const t of tiles) {
+    const h = DEMO_HOUSES[t.i] | 0;
+    const st = M.modelsFor(h);
+    if (!st.count) continue;
+    const desc = M.Models.get('house', st.tier);
+    const horiz = (t.side === 'N' || t.side === 'S');        // 南北边：长边沿 x
+    const half = horiz ? (t.w - 0.24) / 2 : (t.d - 0.24) / 2;
+    for (let k = 0; k < st.count; k++) {
+      const off = st.count === 1 ? 0 : (k === 0 ? -half * 0.55 : half * 0.55);
+      slots[st.tier].push({
+        x: t.cx + (horiz ? off : 0),
+        z: t.cz + (horiz ? 0 : off),
+        h: desc.size[1],
+        color: desc.color
+      });
+    }
+  }
+
+  for (const tier of ['low', 'mid', 'landmark']) {
+    const list = slots[tier];
+    if (!list.length) continue;
+    const desc = M.Models.get('house', tier);
+    const geo = desc.geo === 'cyl'
+      ? new T.CylinderGeometry(desc.size[0] / 2, desc.size[0] / 2, desc.size[1], 12)
+      : new T.BoxGeometry(desc.size[0], desc.size[1], desc.size[2]);
+    const mesh = new T.InstancedMesh(geo, HOUSE_MAT, list.length);
+    mesh.castShadow = !!desc.castShadow;
+    mesh.receiveShadow = true;
+    list.forEach((s, k) => {
+      mtx.compose(vp.set(s.x, Y0 + TH + s.h / 2, s.z), qt.identity(), vs.set(1, 1, 1));
+      mesh.setMatrixAt(k, mtx);
+      mesh.setColorAt(k, col.set(s.color));
+    });
+    mesh.instanceColor.needsUpdate = true;
+    layer.add(mesh);
+    houseMeshes.push(mesh);
+  }
+}
+buildHouses();
+
+/* ============================================================
+   6. 地块标签（只给已盖房的格子，避免 40 个标签糊成一团）
+   ============================================================ */
+const labelHost = document.getElementById('labels');
+const labels = [];
+
+function buildLabels() {
+  labelHost.textContent = '';
+  labels.length = 0;
+  for (const t of tiles) {
+    const h = DEMO_HOUSES[t.i] | 0;
+    if (!h) continue;
+    const el = document.createElement('div');
+    el.className = 'lb';
+    el.innerHTML = `${t.data.n}<i>${h === 5 ? '地标' : h + '栋'}</i>`;
+    labelHost.appendChild(el);
+    labels.push({ el, x: t.cx, y: Y0 + TH + 1.06, z: t.cz });   /* 高于最高档（landmark 0.92），否则 mid 会顶进标签 */
+  }
+}
+buildLabels();
+
+/* ============================================================
+   7. 自由镜头（球坐标，与 S1 同一套）
+   ============================================================ */
+const LIM = { d: [4, 46], el: [0.14, 1.36] };
+
+function presetView() {
+  const wide = innerWidth >= innerHeight * 1.05;
+  return wide
+    ? { d: 13.4, el: 0.78, az: Math.PI, tx: 0, ty: 0.82, tz: 0 }
+    : { d: 22.0, el: 0.92, az: Math.PI, tx: 0, ty: 0.62, tz: 0 };
+  /* 竖屏 aspect 0.462 → 横向半角只有 0.30；12.1 单位宽的棋盘必须 d≈21 才装得下，
+     整盘可见就必然小（1 格≈28px）。要看清细节靠捏合放大，这与 level-ladder 的结论一致。 */
+}
+let view = presetView();
+
+function applyCam() {
+  const ce = Math.cos(view.el);
+  cam.position.set(
+    view.tx + Math.sin(view.az) * ce * view.d,
+    view.ty + Math.sin(view.el) * view.d,
+    view.tz + Math.cos(view.az) * ce * view.d
+  );
+  cam.lookAt(view.tx, view.ty, view.tz);
+  scene.fog.near = view.d * 1.5;
+  scene.fog.far  = view.d * 4.0;
+}
+
+let raf = 0;
+function draw() {
+  applyCam();
+  renderer.render(scene, cam);
+  syncLabels();
+}
+function requestRender() {
+  if (!raf) raf = requestAnimationFrame(() => { raf = 0; draw(); });
+}
+
+const v3 = new T.Vector3();
+function syncLabels() {
+  /* ⚠️ 淡出基准必须跟着预设距离走：写死绝对值时，竖屏默认 d=22 会直接把标签全部抹掉 */
+  const base = presetView().d;
+  const k = Math.min(1, Math.max(0, (view.d - base) / (base * 0.7)));
+  const op = 1 - k * 0.88;
+  const scale = Math.max(0.62, Math.min(1.2, base / view.d));
+  for (const L of labels) {
+    v3.set(L.x, L.y, L.z).project(cam);
+    const visible = v3.z < 1 && Math.abs(v3.x) < 1.05 && Math.abs(v3.y) < 1.05;
+    L.el.style.opacity = visible ? op.toFixed(2) : '0';
+    if (!visible) continue;
+    /* 边界夹取：左右两列地贴边时，标签不以地块中心为锚就会切掉一半 */
+    const hw = (L.el.offsetWidth || 60) / 2 + 3;
+    const px = (v3.x * 0.5 + 0.5) * innerWidth;
+    L.el.style.left = Math.min(innerWidth - hw, Math.max(hw, px)) + 'px';
+    L.el.style.top  = ((-v3.y * 0.5 + 0.5) * innerHeight) + 'px';
+    L.el.style.fontSize = (11 * scale).toFixed(1) + 'px';
+  }
+}
+
+/* ---------- 交互 ---------- */
+const el = canvas;
+const HFOV = () => Math.tan(cam.fov * Math.PI / 360);
+let drag = null;
+
+function panBy(dx, dy) {
+  const k = view.d * 2 * HFOV() / innerHeight;
+  const sa = Math.sin(view.az), ca = Math.cos(view.az);
+  view.tx += (-ca * dx - sa * dy) * k;
+  view.tz += ( sa * dx - ca * dy) * k;
+}
+
+el.addEventListener('pointerdown', e => {
+  el.setPointerCapture(e.pointerId);
+  drag = { mode: (e.button === 2 || e.ctrlKey) ? 'pan' : 'rot', x: e.clientX, y: e.clientY };
+});
+el.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.mode === 'rot') {
+    view.az -= dx * 0.005;
+    view.el = Math.min(LIM.el[1], Math.max(LIM.el[0], view.el - dy * 0.005));
+  } else panBy(dx, dy);
+  requestRender();
+});
+addEventListener('pointerup',     () => { drag = null; });
+addEventListener('pointercancel', () => { drag = null; });
+el.addEventListener('contextmenu', e => e.preventDefault());
+
+el.addEventListener('wheel', e => {
+  e.preventDefault();
+  view.d = Math.min(LIM.d[1], Math.max(LIM.d[0], view.d * (e.deltaY > 0 ? 1.12 : 0.89)));
+  requestRender();
+}, { passive: false });
+
+let pinch = null;
+el.addEventListener('touchstart', e => {
+  if (e.touches.length === 2) {
+    const [a, b] = e.touches;
+    pinch = { d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+              mx: (a.clientX + b.clientX) / 2, my: (a.clientY + b.clientY) / 2 };
+    drag = null;
+  }
+}, { passive: true });
+el.addEventListener('touchmove', e => {
+  if (!pinch || e.touches.length !== 2) return;
+  e.preventDefault();
+  const [a, b] = e.touches;
+  const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+  const mx = (a.clientX + b.clientX) / 2, my = (a.clientY + b.clientY) / 2;
+  view.d = Math.min(LIM.d[1], Math.max(LIM.d[0], view.d * pinch.d / Math.max(d, 1)));
+  panBy(mx - pinch.mx, my - pinch.my);
+  pinch = { d, mx, my };
+  requestRender();
+}, { passive: false });
+addEventListener('touchend', () => { pinch = null; });
+el.addEventListener('dblclick', e => { e.preventDefault(); resetView(); });
+document.getElementById('btnReset').addEventListener('click', () => resetView());
+
+function resetView() { view = presetView(); requestRender(); }
+
+/* ============================================================
+   8. 尺寸 / 成本 / 启动
+   ============================================================ */
+const hud = document.getElementById('hud');
+const PROP_IDX = tiles.filter(t => t.data.g).map(t => t.i);   // 22 个可盖房地块
+
+function stat() {
+  const cnt = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+  for (const i of PROP_IDX) cnt[DEMO_HOUSES[i] | 0]++;
+  const tri = renderer.info.render.triangles;
+  const dc  = renderer.info.render.calls;
+  const owned = PROP_IDX.length - cnt[0];
+  hud.innerHTML =
+    `<b>40 格 · 六态房子（假 state）</b>\n` +
+    `drawcall ${dc} · 三角形 ${tri.toLocaleString()}\n` +
+    `已盖 ${owned}/${PROP_IDX.length} 格 · 空地 ${cnt[0]}\n` +
+    `low 1/2: ${cnt[1]}/${cnt[2]} · mid 1/2: ${cnt[3]}/${cnt[4]} · 地标 ${cnt[5]}`;
+}
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  cam.aspect = innerWidth / innerHeight;
+  cam.updateProjectionMatrix();
+  draw();
+}
+
+addEventListener('resize', () => { view = presetView(); resize(); });
+
+/* 首帧：烘阴影 → 渲染 → 报成本 */
+renderer.shadowMap.needsUpdate = true;
+resize();
+stat();
+
+/* 测试口（headless 用，rAF 在无 BeginFrame 时不跑） */
+window.__MPB = {
+  scene, renderer, cam, models: M,
+  view: () => view, resetView, requestRender,
+  renderNow: () => { applyCam(); renderer.render(scene, cam); syncLabels(); stat(); },
+  /* 换 houses 验收：__MPB.setHouses({1:0,3:5}) */
+  setHouses: (map) => {
+    Object.assign(DEMO_HOUSES, map);
+    buildHouses();
+    buildLabels();
+    renderer.shadowMap.needsUpdate = true;
+    applyCam(); renderer.render(scene, cam); syncLabels(); stat();
+  }
+};
+window.__MPB_DONE = true;
+</script>
+</body>
+</html>
