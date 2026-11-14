@@ -49,12 +49,43 @@
     color: '#e0b96a', castShadow: true,
     replaceWith: '8 个重点城市专属地标（桂林/丽江/哈尔滨/青岛/成都/苏州/广州/上海）'
   });
+  /* 复合造型：parts 每项 = 一个基本体，渲染层按 part 各出一个 InstancedMesh（单部件仍走同一函数）。
+     color: 'self' 表示吃实例色（玩家色），十六进制串表示固定色。
+     换真正的 Q 版人物时：加 `src: 'xx.glb'` 即可，part 层不用动。 */
   define('token', {
-    label: '棋子占位',
-    /* 0.20 而非 0.13：跑道环宽 0.5，取 2/5 道宽；再细在手机竖屏（1 格≈28px）就只剩 4px 认不出 */
-    geo: 'cyl', size: [0.20, 0.30, 0.20],
-    color: '#e8e4da', castShadow: true,
-    replaceWith: 'Q 版人物（GLTF 或手搓简化几何，S3 前定）'
+    label: '棋子占位（Q 版小人底稿）',
+    geo: 'composite',
+    parts: [
+      { name: 'base', geo: 'cyl',    size: [0.20, 0.05, 0.20], pos: [0, 0.025, 0], color: '#cdc7b8' },
+      { name: 'body', geo: 'cone',   size: [0.16, 0.22, 0.16], pos: [0, 0.16,  0], color: 'self'   },
+      { name: 'head', geo: 'sphere', size: [0.11, 0.11, 0.11], pos: [0, 0.33,  0], color: 'self'   }
+    ],
+    size: [0.20, 0.38, 0.20],          // 包围盒，仅给「需要整体高度」的调用点用
+    castShadow: true,
+    replaceWith: '真正的 Q 版人物（GLTF 走 src 字段）'
+  });
+
+  /* 环形跑道：**路面外观可换，路径不可换**。
+     路径同时是棋子落点（trackAnchor）和 S3 走格动画的唯一来源，换外观时不要动 path。 */
+  define('track', {
+    label: '环形跑道',
+    path: { half: 4.175, corner: 0.375 },     // 中心线圆角矩形；圆心 = half - corner
+    surface: {
+      width: 0.65,
+      color: '#0b1119',
+      roughness: 0.93,
+      /* null = 纯色。斑马线 / 车道线走这里：
+         { type:'stripes', period:1.4, duty:0.5, color:'#e8eef7' }
+         period 是沿路径方向的重复长度（世界单位），不是像素 */
+      pattern: null
+    },
+    /* 路缘：offset 正=外、负=内，相对中心线 */
+    curbs: [
+      { offset:  0.285, width: 0.06, color: '#3f5b86', opacity: 0.55 },
+      { offset: -0.285, width: 0.06, color: '#3f5b86', opacity: 0.55 }
+    ],
+    /* 沿路径重复摆放的装饰，按弧长比例定位。S3 之后填路灯 / 护栏 / 里程牌 */
+    decor: []
   });
 
   // 唯一替换入口。换造型只改这里，调用点与 modelsFor 规则都不动。
@@ -66,11 +97,20 @@
 
   function get(kind, level) {
     if (kind === 'token') return REGISTRY.token;
+    if (kind === 'track') return REGISTRY.track;
     if (kind !== 'house') throw new Error('[MP3DModels] 未知 kind: ' + kind);
     if (level === 'empty' || level === null || level === undefined) return null;
     var key = 'house.' + level;
     if (!REGISTRY[key]) throw new Error('[MP3DModels] 未知 level: ' + level);
     return REGISTRY[key];
+  }
+
+  /* 把「单部件」和「复合部件」抹平成同一形状，渲染层只用这一个函数 */
+  function partsOf(desc) {
+    if (!desc) return [];
+    if (desc.parts && desc.parts.length) return desc.parts;
+    return [{ name: desc.key, geo: desc.geo, size: desc.size, pos: [0, 0, 0],
+              color: desc.color, castShadow: desc.castShadow }];
   }
 
   // houses 0~5 → { tier, count, key }
@@ -97,7 +137,7 @@
     TIERS: TIERS,
     REGISTRY: REGISTRY,
     VISUAL_STATES: VISUAL_STATES,
-    Models: { get: get, register: register },
+    Models: { get: get, register: register, partsOf: partsOf },
     modelsFor: modelsFor
   };
 });

@@ -294,17 +294,18 @@ buildHouses();
 /* ============================================================
    5.3 内圈跑道 + 中央广场（方案 C：棋子永不上地块）
    ------------------------------------------------------------
-   几何约束（改之前先看这条，踩过坑）：
-   - 中央空地名义上 ±5.05，但四角被 1.55² 的角落格吃到 4.50
-     → 跑道外沿必须 ≤ 4.50，否则拐弯处会插进角落格。
-   - 外沿 4.50 / 内沿 3.85（环宽 0.65），两圈圆角**同心**：圆心 (±3.80, ±3.80)，
-     外 r 0.70 / 内 r 0.05。中心线 half 4.175 + r 0.375。
-   ⚠️ 同心环的半径必须跟着等量缩：环宽 0.65 时外沿 r 必须 ≥ 0.65，写 0.35 会算出负内径。
-   - 4.50~5.05 这 0.55 的缝留作「人行道」（inner 平面放大到 10.2 让出来）。
+   外观全部由契约 `track` 描述：换柏油 / 高速公路 / 斑马线只改契约，
+   这一节一行都不用动。`path` 是棋子落点与 S3 走格动画的唯一来源，
+   换外观时**不要动它**（动了 40 个落点全变）。
+
+   两条几何硬约束：
+   - 中央空地名义 ±5.05，四角被 1.55² 的角落格吃到 4.50
+     → 路面最外沿必须 ≤ 4.50。
+   - 路面沿中心线**扫掠成 ribbon**，不是 ShapeGeometry：
+     Shape 的 UV 是平面投影的，拐角会把斑马线拉成斜条；
+     ribbon 的 u 沿路径弧长展开，条纹才会跟着弯道走。
    ============================================================ */
-const TRACK_HALF = 4.175;         // 中心线
-const TRACK_R    = 0.375;         // 中心线圆角
-const TRACK_C    = TRACK_HALF - TRACK_R;      // 3.80 同心圆心
+let TRACK = M.Models.get('track');
 const TRACK_Y = Y0 + 0.012;
 
 function roundedPath(target, half, r) {
@@ -319,33 +320,187 @@ function roundedPath(target, half, r) {
   target.quadraticCurveTo(-half, -half, -p, -half);
   return target;
 }
-function ringShape(o, oR, i, iR) {
-  const s = roundedPath(new T.Shape(), o, oR);
-  s.holes.push(roundedPath(new T.Path(), i, iR));
-  return s;
+
+/* 中心线圆角矩形 → 4 直段 + 4 圆弧，顺时针闭合 */
+function trackSegments(half, r) {
+  const c = half - r, H = half;
+  return [
+    ['L', -c, -H,  c, -H],
+    ['A',  c, -c, -Math.PI / 2, 0],
+    ['L',  H, -c,  H,  c],
+    ['A',  c,  c,  0, Math.PI / 2],
+    ['L',  c,  H, -c,  H],
+    ['A', -c,  c,  Math.PI / 2, Math.PI],
+    ['L', -H,  c, -H, -c],
+    ['A', -c, -c,  Math.PI, Math.PI * 1.5]
+  ];
 }
 
-const track = new T.Mesh(new T.ShapeGeometry(ringShape(4.50, 0.70, 3.85, 0.05), 16),
-  new T.MeshStandardMaterial({ color: '#0b1119', roughness: .93, metalness: 0 }));
-track.rotation.x = -Math.PI / 2;
-track.position.y = TRACK_Y;
-track.receiveShadow = true;
-scene.add(track);
+/* 按弧长采样；末尾补一个与起点重合的点，闭合处才不会有缺口 */
+function sampleTrack(half, r) {
+  const pts = [];
+  let s = 0;
+  for (const g of trackSegments(half, r)) {
+    if (g[0] === 'L') {
+      const [, x0, z0, x1, z1] = g;
+      const len = Math.hypot(x1 - x0, z1 - z0);
+      const n = Math.max(2, Math.ceil(len / 0.22));
+      for (let k = 0; k < n; k++) {
+        const t = k / n;
+        pts.push({ x: x0 + (x1 - x0) * t, z: z0 + (z1 - z0) * t, s: s + len * t });
+      }
+      s += len;
+    } else {
+      const [, cx, cz, a0, a1] = g;
+      const len = r * Math.abs(a1 - a0);
+      const n = Math.max(4, Math.ceil(len / 0.07));       // 圆弧采样更细，否则拐角出棱
+      for (let k = 0; k < n; k++) {
+        const a = a0 + (a1 - a0) * k / n;
+        pts.push({ x: cx + Math.cos(a) * r, z: cz + Math.sin(a) * r, s: s + len * k / n });
+      }
+      s += len;
+    }
+  }
+  pts.push({ x: pts[0].x, z: pts[0].z, s });
+  return { pts, total: s };
+}
 
-const plaza = new T.Mesh(new T.ShapeGeometry(roundedPath(new T.Shape(), 3.80, 0.66), 14),
-  new T.MeshStandardMaterial({ color: '#172033', roughness: .95, metalness: 0 }));
-plaza.rotation.x = -Math.PI / 2;
-plaza.position.y = Y0 + 0.009;
-plaza.receiveShadow = true;
-scene.add(plaza);
+/* 外法线：直段取轴向，圆角段由角心向外 */
+function outwardN(x, z, half, c) {
+  const sx = x < 0 ? -1 : 1, sz = z < 0 ? -1 : 1;
+  const ax = Math.abs(x), az = Math.abs(z);
+  if (ax <= c + 1e-6 && az >= half - 1e-6) return [0, sz];
+  if (az <= c + 1e-6 && ax >= half - 1e-6) return [sx, 0];
+  const dx = x - sx * c, dz = z - sz * c, l = Math.hypot(dx, dz) || 1;
+  return [dx / l, dz / l];
+}
 
-/* 跑道内外各一圈细亮边：低俯角下纯靠色差认不出通道边界（实测 0.78 el 时糊成一片） */
-const EDGE_MAT = new T.MeshBasicMaterial({ color: '#3f5b86', transparent: true, opacity: .55 });
-for (const [o, oR, i, iR] of [[4.49, 0.69, 4.43, 0.63], [3.92, 0.12, 3.86, 0.06]]) {
-  const e = new T.Mesh(new T.ShapeGeometry(ringShape(o, oR, i, iR), 10), EDGE_MAT);
-  e.rotation.x = -Math.PI / 2;
-  e.position.y = TRACK_Y + 0.001;
-  scene.add(e);
+/* 沿中心线偏移 offset、宽 width 的带状面 */
+function ribbonGeometry(pts, total, half, r, offset, width) {
+  const c = half - r;
+  const pos = [], uv = [], idx = [];
+  for (const p of pts) {
+    const [nx, nz] = outwardN(p.x, p.z, half, c);
+    for (const side of [-1, 1]) {
+      const d = offset + side * width / 2;
+      pos.push(p.x + nx * d, 0, p.z + nz * d);
+      uv.push(p.s / total, side < 0 ? 0 : 1);
+    }
+  }
+  /* 绕序别反：side=-1 是**内**沿（z 更大），外法线 (0,-1) 会把 side 推向 -z。
+     写成 (a,b,c) 法线朝下 → 被背面剔除，路面直接消失，露出下面的人行道（很难查）。
+     判据：三角 (a, c, b) 的叉积必须是 +y。 */
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = i * 2, b2 = a + 1, c2 = a + 2, d2 = a + 3;
+    idx.push(a, c2, b2, b2, c2, d2);
+  }
+  const g = new T.BufferGeometry();
+  g.setAttribute('position', new T.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new T.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+
+/* 程序化条纹贴图（斑马线 / 车道线）：u 轴沿路径弧长，period 是世界单位 */
+function patternTexture(pat, total) {
+  const cv = document.createElement('canvas');
+  cv.width = 128; cv.height = 4;
+  const g2 = cv.getContext('2d');
+  g2.fillStyle = pat.base || '#0b1119';
+  g2.fillRect(0, 0, 128, 4);
+  g2.fillStyle = pat.color || '#e8eef7';
+  g2.fillRect(0, 0, 128 * (pat.duty == null ? 0.5 : pat.duty), 4);
+  const tex = new T.CanvasTexture(cv);
+  tex.colorSpace = T.SRGBColorSpace;
+  tex.wrapS = T.RepeatWrapping;
+  tex.wrapT = T.ClampToEdgeWrapping;
+  tex.repeat.set(total / (pat.period || 1.4), 1);
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/* 单个基本体；复合部件的每一项与「单部件模型」走同一个函数 */
+function partGeo(p) {
+  const w = p.size[0], h = p.size[1], d = p.size[2] == null ? p.size[0] : p.size[2];
+  switch (p.geo) {
+    case 'cyl':    return new T.CylinderGeometry(w / 2, w / 2, h, 14);
+    case 'cone':   return new T.ConeGeometry(w / 2, h, 14);
+    case 'sphere': return new T.SphereGeometry(w / 2, 14, 10);
+    default:       return new T.BoxGeometry(w, h, d);
+  }
+}
+
+const trackMeshes = [];
+let plazaMesh = null;
+
+function rebuildTrack() {
+  for (const m of trackMeshes) {
+    scene.remove(m);
+    m.geometry.dispose();
+    if (m.material.map) m.material.map.dispose();
+    m.material.dispose();
+  }
+  trackMeshes.length = 0;
+
+  TRACK = M.Models.get('track');
+  const half = TRACK.path.half, corner = TRACK.path.corner;
+  const surf = TRACK.surface;
+  /* 越界保护：中央空地四角被角落格吃到 4.50，路面再宽就插进地块了。
+     想跑更宽的马路必须把 path.half 内移，不能只加 surface.width。 */
+  const outerEdge = half + surf.width / 2;
+  if (outerEdge > 4.5) console.warn('[track] 路面外沿 ' + outerEdge.toFixed(3) + ' 超过 4.50，会插进角落格；请把 path.half 调到 ' + (4.5 - surf.width / 2).toFixed(3) + ' 以下');
+  const { pts, total } = sampleTrack(half, corner);
+
+  /* 路面 */
+  const mat = new T.MeshStandardMaterial({
+    color: surf.color, roughness: surf.roughness == null ? 0.93 : surf.roughness, metalness: 0
+  });
+  if (surf.pattern) {
+    mat.map = patternTexture(surf.pattern, total);
+    /* ⚠️ color 与 map 是**相乘**的：留着深色底色会把白条纹乘没（实测条纹完全消失）。
+       有贴图时 color 必须回到白，底色改由 pattern.base 提供。 */
+    mat.color.set(0xffffff);
+  }
+  const road = new T.Mesh(ribbonGeometry(pts, total, half, corner, 0, surf.width), mat);
+  road.position.y = TRACK_Y;
+  road.receiveShadow = true;
+  scene.add(road); trackMeshes.push(road);
+
+  /* 路缘 */
+  for (const cb of TRACK.curbs || []) {
+    const op = cb.opacity == null ? 1 : cb.opacity;
+    const m = new T.Mesh(
+      ribbonGeometry(pts, total, half, corner, cb.offset, cb.width),
+      new T.MeshBasicMaterial({ color: cb.color, transparent: op < 1, opacity: op }));
+    m.position.y = TRACK_Y + 0.0012;
+    scene.add(m); trackMeshes.push(m);
+  }
+
+  /* 装饰：按弧长比例定位，offset 是相对中心线的横向偏移 */
+  for (const d of TRACK.decor || []) {
+    const at = ((d.at || 0) % 1 + 1) % 1;
+    const p = pts.find(q => q.s >= at * total) || pts[0];
+    const [nx, nz] = outwardN(p.x, p.z, half, corner);
+    const off = d.offset || 0, po = d.pos || [0, 0, 0];
+    const m = new T.Mesh(partGeo({ geo: d.geo, size: d.size }),
+      new T.MeshStandardMaterial({ color: d.color, roughness: .72, metalness: .05 }));
+    m.position.set(p.x + nx * off + po[0], TRACK_Y + po[1], p.z + nz * off + po[2]);
+    m.castShadow = true;
+    scene.add(m); trackMeshes.push(m);
+  }
+
+  /* 中央广场：半径跟着路面内沿走，换宽车道广场自动让位 */
+  if (plazaMesh) { scene.remove(plazaMesh); plazaMesh.geometry.dispose(); plazaMesh.material.dispose(); }
+  const pHalf = half - surf.width / 2 - 0.05;
+  plazaMesh = new T.Mesh(new T.ShapeGeometry(roundedPath(new T.Shape(), pHalf, pHalf * 0.17), 14),
+    new T.MeshStandardMaterial({ color: '#172033', roughness: .95, metalness: 0 }));
+  plazaMesh.rotation.x = -Math.PI / 2;
+  plazaMesh.position.y = Y0 + 0.009;
+  plazaMesh.receiveShadow = true;
+  scene.add(plazaMesh);
+
+  renderer.shadowMap.needsUpdate = true;
 }
 
 /* ---------- 5.4 棋子：站在跑道中心线上，永不上地块 ---------- */
@@ -359,20 +514,20 @@ const DEMO_PLAYERS = [
 ];
 const clampN = (v, a, b) => Math.min(b, Math.max(a, v));
 
-/* 每格在跑道上的落点：直段格把格中心夹到直段范围，角落格取圆角弧的 45° 点。
-   切线方向给「同格多子」错开用。 */
+/* 每格在跑道上的落点：直段格把格中心夹到直段范围，角落格取圆角弧 45° 点。
+   切线方向给「同格多子」错开用。全部从契约 path 算，不写死数字。 */
 function trackAnchor(i) {
   const t = tiles[i];
-  const H = TRACK_HALF, CL = TRACK_C;                 // 直段端点 = 圆弧起点
+  const half = TRACK.path.half, r = TRACK.path.corner, c = half - r;
   if (t.data.t === 'corner') {
     const sx = t.cx > 0 ? 1 : -1, sz = t.cz > 0 ? 1 : -1;
-    const k = TRACK_C + TRACK_R * Math.SQRT1_2;         // 圆心 + r/√2
-    return { x: sx * k, z: sz * k, tx: -sz, tz: sx };   // 切线垂直于朝外射线
+    const k = c + r * Math.SQRT1_2;
+    return { x: sx * k, z: sz * k, tx: -sz, tz: sx };
   }
-  if (t.side === 'N') return { x: clampN(t.cx, -CL, CL), z: -H, tx: 1, tz: 0 };
-  if (t.side === 'S') return { x: clampN(t.cx, -CL, CL), z:  H, tx: 1, tz: 0 };
-  if (t.side === 'W') return { x: -H, z: clampN(t.cz, -CL, CL), tx: 0, tz: 1 };
-  return { x: H, z: clampN(t.cz, -CL, CL), tx: 0, tz: 1 };
+  if (t.side === 'N') return { x: clampN(t.cx, -c, c), z: -half, tx: 1, tz: 0 };
+  if (t.side === 'S') return { x: clampN(t.cx, -c, c), z:  half, tx: 1, tz: 0 };
+  if (t.side === 'W') return { x: -half, z: clampN(t.cz, -c, c), tx: 0, tz: 1 };
+  return { x: half, z: clampN(t.cz, -c, c), tx: 0, tz: 1 };
 }
 
 const tokenMeshes = [];
@@ -382,41 +537,41 @@ function buildTokens() {
   tokenMeshes.length = 0;
   if (!DEMO_PLAYERS.length) return;
 
-  const d = M.Models.get('token');                      // 尺寸只读契约，这里不写死
-  const geo = d.geo === 'cyl'
-    ? new T.CylinderGeometry(d.size[0] / 2, d.size[0] / 2, d.size[1], 14)
-    : new T.BoxGeometry(d.size[0], d.size[1], d.size[2]);
+  const desc = M.Models.get('token');
+  const parts = M.Models.partsOf(desc);          // 单部件 / 复合部件抹平成一串 part
+  const step = (desc.size[0] || 0.2) * 1.35;
 
-  const mesh = new T.InstancedMesh(geo,
-    new T.MeshStandardMaterial({ color: 0xffffff, roughness: .42, metalness: .12 }),
-    DEMO_PLAYERS.length);
-  mesh.castShadow = true;
-
-  /* 同格多子：沿切线居中分布，间距 = 直径 × 1.35 */
   const byPos = new Map();
   for (const p of DEMO_PLAYERS) {
     if (!byPos.has(p.pos)) byPos.set(p.pos, []);
     byPos.get(p.pos).push(p);
   }
 
-  let k = 0;
-  for (const [pos, list] of byPos) {
-    const a = trackAnchor(pos);
-    const step = d.size[0] * 1.35;
-    list.forEach((p, j) => {
-      const off = (j - (list.length - 1) / 2) * step;
-      mtx.compose(
-        vp.set(a.x + a.tx * off, TRACK_Y + d.size[1] / 2, a.z + a.tz * off),
-        qt.identity(), vs.set(1, 1, 1));
-      mesh.setMatrixAt(k, mtx);
-      mesh.setColorAt(k, col.set(p.c));
-      k++;
-    });
+  for (const part of parts) {
+    const mesh = new T.InstancedMesh(partGeo(part),
+      new T.MeshStandardMaterial({ color: 0xffffff, roughness: .42, metalness: .12 }),
+      DEMO_PLAYERS.length);
+    mesh.castShadow = !!desc.castShadow;
+
+    let k = 0;
+    for (const [pos, list] of byPos) {
+      const a = trackAnchor(pos);
+      list.forEach((pl, j) => {
+        const off = (j - (list.length - 1) / 2) * step;
+        mtx.compose(
+          vp.set(a.x + a.tx * off + part.pos[0], TRACK_Y + 0.008 + part.pos[1], a.z + a.tz * off + part.pos[2]),
+          qt.identity(), vs.set(1, 1, 1));
+        mesh.setMatrixAt(k, mtx);
+        mesh.setColorAt(k, col.set(part.color === 'self' ? pl.c : (part.color || '#ffffff')));
+        k++;
+      });
+    }
+    mesh.instanceColor.needsUpdate = true;
+    scene.add(mesh);
+    tokenMeshes.push(mesh);
   }
-  mesh.instanceColor.needsUpdate = true;
-  scene.add(mesh);
-  tokenMeshes.push(mesh);
 }
+rebuildTrack();
 buildTokens();
 
 /* ============================================================
@@ -580,7 +735,7 @@ function stat() {
     `drawcall ${dc} · 三角形 ${tri.toLocaleString()}\n` +
     `已盖 ${owned}/${PROP_IDX.length} 格 · 空地 ${cnt[0]}\n` +
     `low 1/2: ${cnt[1]}/${cnt[2]} · mid 1/2: ${cnt[3]}/${cnt[4]} · 地标 ${cnt[5]}\n` +
-    `棋子 ${DEMO_PLAYERS.length} 枚 · 跑道环宽 ${(4.50-3.85).toFixed(2)}`;
+    `棋子 ${DEMO_PLAYERS.length} 枚 · 跑道环宽 ${M.Models.get('track').surface.width.toFixed(2)}`;
 }
 
 function resize() {
@@ -618,6 +773,17 @@ window.__MPB = {
     renderer.shadowMap.needsUpdate = true;
     applyCam(); renderer.render(scene, cam); syncLabels(); stat();
   },
+  /* 换路面样式验收（只改外观，路径不动）：
+     __MPB.setTrack({ surface:{ width:.8, color:'#333', pattern:{type:'stripes',period:1.4,duty:.5,color:'#e8eef7'} } }) */
+  setTrack: (patch) => {
+    M.Models.register('track', patch);
+    rebuildTrack();
+    buildTokens();                       // 路面宽度变了，落点要跟着重算
+    applyCam(); renderer.render(scene, cam); syncLabels(); stat();
+  },
+  trackPath: () => { TRACK = M.Models.get('track');
+    const q = sampleTrack(TRACK.path.half, TRACK.path.corner);
+    return { total: q.total, points: q.pts.length }; },
   /* 调试跑道落点：__MPB.anchors() → 40 个 {i,name,x,z} */
   anchors: () => tiles.map((t) => ({ i: t.i, name: t.data.n, ...trackAnchor(t.i) }))
 };
