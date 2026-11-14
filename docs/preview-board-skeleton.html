@@ -179,9 +179,11 @@ base.position.y = Y0 / 2;          /* 顶面 = Y0：地块底面正好落在 Y0�
 base.receiveShadow = true;
 scene.add(base);
 
-/* 中央区：比底座略亮一档，避免中间看起来是个黑洞（骨架期只铺地砖，不放假物件） */
-const inner = new T.Mesh(new T.PlaneGeometry(9 * U + 0.1, 9 * U + 0.1),
-  new T.MeshStandardMaterial({ color: '#1b2740', roughness: .95, metalness: 0 }));
+/* 中央区：三层。人行道（浅）→ 环形跑道（深）→ 中央广场（中）
+   跑道为什么必须在中央空地：房子建在格心（地标可独占整格），棋子若也站格心必然穿模。
+   把棋子整体退到这条环道，与任意建筑的水平间距恒 ≥ 0.7。 */
+const inner = new T.Mesh(new T.PlaneGeometry(10.2, 10.2),
+  new T.MeshStandardMaterial({ color: '#2c3c58', roughness: .95, metalness: 0 }));
 inner.rotation.x = -Math.PI / 2;
 inner.position.y = Y0 + 0.006;
 inner.receiveShadow = true;
@@ -288,6 +290,134 @@ function buildHouses() {
   }
 }
 buildHouses();
+
+/* ============================================================
+   5.3 内圈跑道 + 中央广场（方案 C：棋子永不上地块）
+   ------------------------------------------------------------
+   几何约束（改之前先看这条，踩过坑）：
+   - 中央空地名义上 ±5.05，但四角被 1.55² 的角落格吃到 4.50
+     → 跑道外沿必须 ≤ 4.50，否则拐弯处会插进角落格。
+   - 外沿 4.50 / 内沿 3.85（环宽 0.65），两圈圆角**同心**：圆心 (±3.80, ±3.80)，
+     外 r 0.70 / 内 r 0.05。中心线 half 4.175 + r 0.375。
+   ⚠️ 同心环的半径必须跟着等量缩：环宽 0.65 时外沿 r 必须 ≥ 0.65，写 0.35 会算出负内径。
+   - 4.50~5.05 这 0.55 的缝留作「人行道」（inner 平面放大到 10.2 让出来）。
+   ============================================================ */
+const TRACK_HALF = 4.175;         // 中心线
+const TRACK_R    = 0.375;         // 中心线圆角
+const TRACK_C    = TRACK_HALF - TRACK_R;      // 3.80 同心圆心
+const TRACK_Y = Y0 + 0.012;
+
+function roundedPath(target, half, r) {
+  const p = half - r;
+  target.moveTo(-p, -half); target.lineTo(p, -half);
+  target.quadraticCurveTo(half, -half, half, -p);
+  target.lineTo(half, p);
+  target.quadraticCurveTo(half, half, p, half);
+  target.lineTo(-p, half);
+  target.quadraticCurveTo(-half, half, -half, p);
+  target.lineTo(-half, -p);
+  target.quadraticCurveTo(-half, -half, -p, -half);
+  return target;
+}
+function ringShape(o, oR, i, iR) {
+  const s = roundedPath(new T.Shape(), o, oR);
+  s.holes.push(roundedPath(new T.Path(), i, iR));
+  return s;
+}
+
+const track = new T.Mesh(new T.ShapeGeometry(ringShape(4.50, 0.70, 3.85, 0.05), 16),
+  new T.MeshStandardMaterial({ color: '#0b1119', roughness: .93, metalness: 0 }));
+track.rotation.x = -Math.PI / 2;
+track.position.y = TRACK_Y;
+track.receiveShadow = true;
+scene.add(track);
+
+const plaza = new T.Mesh(new T.ShapeGeometry(roundedPath(new T.Shape(), 3.80, 0.66), 14),
+  new T.MeshStandardMaterial({ color: '#172033', roughness: .95, metalness: 0 }));
+plaza.rotation.x = -Math.PI / 2;
+plaza.position.y = Y0 + 0.009;
+plaza.receiveShadow = true;
+scene.add(plaza);
+
+/* 跑道内外各一圈细亮边：低俯角下纯靠色差认不出通道边界（实测 0.78 el 时糊成一片） */
+const EDGE_MAT = new T.MeshBasicMaterial({ color: '#3f5b86', transparent: true, opacity: .55 });
+for (const [o, oR, i, iR] of [[4.49, 0.69, 4.43, 0.63], [3.92, 0.12, 3.86, 0.06]]) {
+  const e = new T.Mesh(new T.ShapeGeometry(ringShape(o, oR, i, iR), 10), EDGE_MAT);
+  e.rotation.x = -Math.PI / 2;
+  e.position.y = TRACK_Y + 0.001;
+  scene.add(e);
+}
+
+/* ---------- 5.4 棋子：站在跑道中心线上，永不上地块 ---------- */
+const DEMO_PLAYERS = [
+  { n: '小林', c: '#e24b4a', pos: 0  },
+  { n: '阿岚', c: '#378add', pos: 5  },
+  { n: '老周', c: '#1d9e75', pos: 12 },
+  { n: 'Yuki', c: '#ef9f27', pos: 19 },
+  { n: '大熊', c: '#a855f7', pos: 26 },
+  { n: '喵',   c: '#e879f9', pos: 33 }
+];
+const clampN = (v, a, b) => Math.min(b, Math.max(a, v));
+
+/* 每格在跑道上的落点：直段格把格中心夹到直段范围，角落格取圆角弧的 45° 点。
+   切线方向给「同格多子」错开用。 */
+function trackAnchor(i) {
+  const t = tiles[i];
+  const H = TRACK_HALF, CL = TRACK_C;                 // 直段端点 = 圆弧起点
+  if (t.data.t === 'corner') {
+    const sx = t.cx > 0 ? 1 : -1, sz = t.cz > 0 ? 1 : -1;
+    const k = TRACK_C + TRACK_R * Math.SQRT1_2;         // 圆心 + r/√2
+    return { x: sx * k, z: sz * k, tx: -sz, tz: sx };   // 切线垂直于朝外射线
+  }
+  if (t.side === 'N') return { x: clampN(t.cx, -CL, CL), z: -H, tx: 1, tz: 0 };
+  if (t.side === 'S') return { x: clampN(t.cx, -CL, CL), z:  H, tx: 1, tz: 0 };
+  if (t.side === 'W') return { x: -H, z: clampN(t.cz, -CL, CL), tx: 0, tz: 1 };
+  return { x: H, z: clampN(t.cz, -CL, CL), tx: 0, tz: 1 };
+}
+
+const tokenMeshes = [];
+
+function buildTokens() {
+  for (const m of tokenMeshes) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }
+  tokenMeshes.length = 0;
+  if (!DEMO_PLAYERS.length) return;
+
+  const d = M.Models.get('token');                      // 尺寸只读契约，这里不写死
+  const geo = d.geo === 'cyl'
+    ? new T.CylinderGeometry(d.size[0] / 2, d.size[0] / 2, d.size[1], 14)
+    : new T.BoxGeometry(d.size[0], d.size[1], d.size[2]);
+
+  const mesh = new T.InstancedMesh(geo,
+    new T.MeshStandardMaterial({ color: 0xffffff, roughness: .42, metalness: .12 }),
+    DEMO_PLAYERS.length);
+  mesh.castShadow = true;
+
+  /* 同格多子：沿切线居中分布，间距 = 直径 × 1.35 */
+  const byPos = new Map();
+  for (const p of DEMO_PLAYERS) {
+    if (!byPos.has(p.pos)) byPos.set(p.pos, []);
+    byPos.get(p.pos).push(p);
+  }
+
+  let k = 0;
+  for (const [pos, list] of byPos) {
+    const a = trackAnchor(pos);
+    const step = d.size[0] * 1.35;
+    list.forEach((p, j) => {
+      const off = (j - (list.length - 1) / 2) * step;
+      mtx.compose(
+        vp.set(a.x + a.tx * off, TRACK_Y + d.size[1] / 2, a.z + a.tz * off),
+        qt.identity(), vs.set(1, 1, 1));
+      mesh.setMatrixAt(k, mtx);
+      mesh.setColorAt(k, col.set(p.c));
+      k++;
+    });
+  }
+  mesh.instanceColor.needsUpdate = true;
+  scene.add(mesh);
+  tokenMeshes.push(mesh);
+}
+buildTokens();
 
 /* ============================================================
    6. 地块标签（只给已盖房的格子，避免 40 个标签糊成一团）
@@ -449,7 +579,8 @@ function stat() {
     `<b>40 格 · 六态房子（假 state）</b>\n` +
     `drawcall ${dc} · 三角形 ${tri.toLocaleString()}\n` +
     `已盖 ${owned}/${PROP_IDX.length} 格 · 空地 ${cnt[0]}\n` +
-    `low 1/2: ${cnt[1]}/${cnt[2]} · mid 1/2: ${cnt[3]}/${cnt[4]} · 地标 ${cnt[5]}`;
+    `low 1/2: ${cnt[1]}/${cnt[2]} · mid 1/2: ${cnt[3]}/${cnt[4]} · 地标 ${cnt[5]}\n` +
+    `棋子 ${DEMO_PLAYERS.length} 枚 · 跑道环宽 ${(4.50-3.85).toFixed(2)}`;
 }
 
 function resize() {
@@ -478,7 +609,17 @@ window.__MPB = {
     buildLabels();
     renderer.shadowMap.needsUpdate = true;
     applyCam(); renderer.render(scene, cam); syncLabels(); stat();
-  }
+  },
+  /* 换棋子验收：__MPB.setPlayers([{c:'#e24b4a',pos:0},{c:'#378add',pos:0}]) —— 同 pos 自动错开 */
+  setPlayers: (list) => {
+    DEMO_PLAYERS.length = 0;
+    DEMO_PLAYERS.push(...list);
+    buildTokens();
+    renderer.shadowMap.needsUpdate = true;
+    applyCam(); renderer.render(scene, cam); syncLabels(); stat();
+  },
+  /* 调试跑道落点：__MPB.anchors() → 40 个 {i,name,x,z} */
+  anchors: () => tiles.map((t) => ({ i: t.i, name: t.data.n, ...trackAnchor(t.i) }))
 };
 window.__MPB_DONE = true;
 </script>

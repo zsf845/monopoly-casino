@@ -51,7 +51,8 @@
   });
   define('token', {
     label: '棋子占位',
-    geo: 'cyl', size: [0.13, 0.22, 0.13],
+    /* 0.20 而非 0.13：跑道环宽 0.5，取 2/5 道宽；再细在手机竖屏（1 格≈28px）就只剩 4px 认不出 */
+    geo: 'cyl', size: [0.20, 0.30, 0.20],
     color: '#e8e4da', castShadow: true,
     replaceWith: 'Q 版人物（GLTF 或手搓简化几何，S3 前定）'
   });
