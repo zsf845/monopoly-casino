@@ -341,7 +341,7 @@ layer.add(bands);
 
 /* 名称卡矩形：长边贴地块长边，短边贴**棋盘外沿**（中心半径 5.83，外沿 5.97）。
    角落格（1.55²）比普通格宽，卡片跟着放长，否则四个角看起来像贴了张小标签；
-   但字面仍是 0.88 宽居中，避免 1.6 倍横向拉伸。 */
+   名称 quad 与色带等大，文字按物理宽度居中缩放（见 nameTexture），不会被拉伸。 */
 function bandRect(t) {
   const horiz = (t.side === 'N' || t.side === 'S');            // 南北边：长边沿 x
   const len = t.data.t === 'corner' ? (horiz ? t.w : t.d) - 0.12 : BAND_W;
@@ -396,12 +396,22 @@ function nameTexture() {
     const lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
     g.fillStyle = lum > 0.55 ? '#0b1220' : '#f4f8ff';
 
+    /* 名称 quad 与色带盒顶面等大；角格色带放长到 1.43，UV 若仍按整个单元铺满，
+       字会被横向拉伸 1.6×。所以底色铺满整格、文字按「物理宽度」反压一次，
+       所有格子（含东西边）落地的字号 / 字宽完全一致。 */
+    const longLen = Math.max(t.name.w, t.name.d);
+    const sx = BAND_W / longLen;
+
     let fs = 54;
     g.textAlign = 'center';
     g.textBaseline = 'middle';
     do { fs -= 2; g.font = `700 ${fs}px ${FONT}`; }
     while (g.measureText(t.data.n).width > CELL_W - 28 && fs > 24);
-    g.fillText(t.data.n, x0 + CELL_W / 2, y0 + CELL_H / 2 + 1);
+    g.save();
+    g.translate(x0 + CELL_W / 2, y0 + CELL_H / 2 + 1);
+    g.scale(sx, 1);
+    g.fillText(t.data.n, 0, 0);
+    g.restore();
 
     rects.push({
       u0: x0 / cv.width, u1: (x0 + CELL_W) / cv.width,
@@ -440,9 +450,15 @@ function buildNames() {
     m4.compose(p4.set(br.cx, TILE_TOP + BAND_H + 0.0018, br.cz), q4, one);
 
     const R = rects[k], base = k * 4;
-    const qw = Math.min(br.w, BAND_W);          // 角格色带放长，字面仍按 0.88 印，避免横向拉伸
+    /* quad 与色带盒顶面**完全等大**：长边 = 切向、短边 = 径向。
+       旧写法 min(br.w, BAND_W) 有两个 bug：
+         · 东西边 br.w 恰好是 0.28 的径向厚度 → quad 变成 0.28²，字被压成 1/3 宽；
+         · 角格只印中间 0.88，露出的色带顶面与 quad 材质亮度不同 → 看成「两个图层」。
+       现在统一取 max/min，quad 盖满色带顶面，卡片只有一层。 */
+    const qw = Math.max(br.w, br.d);       // 切向 0.88（角格 1.43）
+    const qd = Math.min(br.w, br.d);       // 径向 0.28
     for (let j = 0; j < 4; j++) {
-      v4.set(CX[j][0] * qw / 2, CX[j][1] * BAND_D / 2, 0).applyMatrix4(m4);
+      v4.set(CX[j][0] * qw / 2, CX[j][1] * qd / 2, 0).applyMatrix4(m4);
       pos.push(v4.x, v4.y, v4.z);
     }
     uv.push(R.u0, R.v0, R.u1, R.v0, R.u1, R.v1, R.u0, R.v1);
