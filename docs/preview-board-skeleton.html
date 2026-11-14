@@ -301,11 +301,14 @@ function buildLabels() {
   for (const t of tiles) {
     const h = DEMO_HOUSES[t.i] | 0;
     if (!h) continue;
+    const st = M.modelsFor(h);
+    const desc = M.Models.get('house', st.tier);
     const el = document.createElement('div');
     el.className = 'lb';
-    el.innerHTML = `${t.data.n}<i>${h === 5 ? '地标' : h + '栋'}</i>`;
+    el.textContent = t.data.n;
     labelHost.appendChild(el);
-    labels.push({ el, x: t.cx, y: Y0 + TH + 1.06, z: t.cz });   /* 高于最高档（landmark 0.92），否则 mid 会顶进标签 */
+    /* 高度跟契约里的模型尺寸走：换模型时标签自动贴到新屋顶，不用手改数字 */
+    labels.push({ el, x: t.cx, y: Y0 + TH + desc.size[1] + 0.24, z: t.cz });
   }
 }
 buildLabels();
