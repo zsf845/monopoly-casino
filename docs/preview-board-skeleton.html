@@ -22,23 +22,15 @@
   #bar button{padding:6px 11px;border-radius:8px;border:1px solid rgba(120,160,220,.22);
     background:rgba(14,22,34,.86);color:#cfe0f5;font-size:12px;cursor:pointer}
   #bar button:active{background:rgba(40,70,110,.9)}
-  /* 地块标签：DOM 投影，只有已盖房的地块才显示，避免 40 个标签糊成一团 */
-  #labels{position:fixed;inset:0;pointer-events:none;overflow:hidden}
-  .lb{position:absolute;transform:translate(-50%,-50%);padding:2px 6px;border-radius:5px;
-    background:rgba(6,10,16,.78);border:1px solid rgba(140,180,235,.22);
-    font-size:11px;line-height:1.3;color:#e8f0fa;white-space:nowrap;
-    text-shadow:0 1px 2px rgba(0,0,0,.8);transition:opacity .18s}
-  .lb i{font-style:normal;color:#ffcf7a;margin-left:4px;font-family:ui-monospace,monospace}
+  /* 地块名称现已印在地块色带上（见 5.1b 名称图集），不再有 DOM 悬浮标签 */
   @media (max-width:760px){
     #hud{font-size:10px;padding:5px 8px;left:8px;top:8px}
     #tip{font-size:10.5px;padding:5px 10px;bottom:10px}
-    .lb{font-size:10px;padding:1px 5px}
   }
 </style>
 </head>
 <body>
 <canvas id="cv"></canvas>
-<div id="labels"></div>
 <div id="hud">加载中…</div>
 <div id="bar"><button id="btnReset">复位视角</button></div>
 <div id="tip">拖拽旋转 · 滚轮/捏合缩放 · 右键/双指平移 · 双击复位</div>
@@ -207,40 +199,136 @@ const col = new T.Color();
 
 const tiles = BOARD.map((d, i) => ({ ...tileRect(i), data: d, i }));
 
-/* --- 5.1 格板 + 色带 --- */
+/* --- 5.1 格板 + 色带（名称印在色带上，不悬浮） ---
+   40 格全有色带：地产用分组色，其余（铁路/公用/机会/命运/税收/角落）用中性色。
+   尺寸统一 0.88 × 0.28 —— 旧的 0.15 宽度塞不下一个汉字。 */
+const BAND_W = 0.88, BAND_D = 0.28, BAND_H = 0.04, BAND_INSET = 0.04;
+const BAND_NEUTRAL = '#22314c';
+
 const bodies = new T.InstancedMesh(new T.BoxGeometry(1, TH, 1), TILE_MAT, 40);
 bodies.castShadow = bodies.receiveShadow = true;
 layer.add(bodies);
 
-const bandTiles = tiles.filter(t => t.data.g);
-const bands = new T.InstancedMesh(new T.BoxGeometry(1, 0.04, 1),
-  new T.MeshStandardMaterial({ color: 0xffffff, roughness: .6, metalness: .05 }), bandTiles.length);
+const bands = new T.InstancedMesh(new T.BoxGeometry(1, 1, 1), BAND_MAT, tiles.length);
 bands.receiveShadow = true;
 layer.add(bands);
 
-let bi = 0;
+/* 色带矩形：长边贴地块长边，短边靠棋盘内侧。南北边侧宽沿 z，东西边侧宽沿 x。
+   角落格（1.55²）比普通格宽，色带跟着放长，否则四个角看起来像贴了张小标签；
+   但名称 quad 仍是 0.88 宽居中，避免 1.6 倍横向拉伸。 */
+function bandRect(t) {
+  const horiz = (t.side === 'N' || t.side === 'S');            // 南北边：长边沿 x
+  const len = t.data.t === 'corner' ? (horiz ? t.w : t.d) - 0.12 : BAND_W;
+  if (horiz) {
+    const bz = t.cz + (t.side === 'S' ? -1 : 1) * (t.d / 2 - BAND_INSET - BAND_D / 2);
+    return { cx: t.cx, cz: bz, w: len, d: BAND_D, horiz: true };
+  }
+  const bx = t.cx + (t.side === 'W' ? 1 : -1) * (t.w / 2 - BAND_INSET - BAND_D / 2);
+  return { cx: bx, cz: t.cz, w: BAND_D, d: len, horiz: false };
+}
+
 for (const t of tiles) {
   mtx.compose(vp.set(t.cx, Y0 + TH / 2, t.cz), qt.identity(), vs.set(t.w - 0.065, 1, t.d - 0.065));
   bodies.setMatrixAt(t.i, mtx);
 
-  if (!t.data.g) continue;
-  const horiz = (t.side === 'N' || t.side === 'S');            // 南北边：长边沿 x
-  const bd  = horiz ? t.d * 0.15 : t.w * 0.15;
-  const bw  = horiz ? t.w - 0.12 : t.w * 0.15;
-  const bdp = horiz ? bd : t.d - 0.12;
-  let bx = t.cx, bz = t.cz;
-  if (t.side === 'S') bz = t.cz - t.d / 2 + bd / 2 + 0.04;
-  if (t.side === 'N') bz = t.cz + t.d / 2 - bd / 2 - 0.04;
-  if (t.side === 'W') bx = t.cx + t.w / 2 - bd / 2 - 0.04;
-  if (t.side === 'E') bx = t.cx - t.w / 2 + bd / 2 - 0.04;
-  mtx.compose(vp.set(bx, Y0 + TH + 0.02, bz), qt.identity(), vs.set(bw, 1, bdp));
-  bands.setMatrixAt(bi, mtx);
-  bands.setColorAt(bi, col.set(GROUPS[t.data.g]));
-  bi++;
+  const br = bandRect(t);
+  t.band = br;
+  mtx.compose(vp.set(br.cx, Y0 + TH + BAND_H / 2, br.cz), qt.identity(), vs.set(br.w, BAND_H, br.d));
+  bands.setMatrixAt(t.i, mtx);
+  bands.setColorAt(t.i, col.set(t.data.g ? GROUPS[t.data.g] : BAND_NEUTRAL));
 }
 bodies.instanceMatrix.needsUpdate = true;
 bands.instanceMatrix.needsUpdate = true;
 if (bands.instanceColor) bands.instanceColor.needsUpdate = true;
+
+/* --- 5.1b 名称图集：40 个格名画进一张 canvas，所有 quad 合并成 1 个 mesh ---
+   为什么用图集：40 个独立材质 = 40 drawcall；合并 geometry + 单图集 = 1。
+   朝向规则：四边都「从各自的棋盘外侧正读」，字的 up 指向该边的棋盘外方向。
+   默认镜头在北侧（-z），所以近端北边 11 格正读，远端南边倒读、东西两侧侧躺 —— 真实棋盘就是这样。 */
+const CELL_W = 256, CELL_H = 88, COLS = 8;
+
+function nameTexture() {
+  const cv = document.createElement('canvas');
+  cv.width = CELL_W * COLS;
+  cv.height = CELL_H * Math.ceil(tiles.length / COLS);
+  const g = cv.getContext('2d');
+  const FONT = '"PingFang SC","Microsoft YaHei",system-ui,sans-serif';
+  const rects = [];
+
+  tiles.forEach((t, k) => {
+    const x0 = (k % COLS) * CELL_W, y0 = Math.floor(k / COLS) * CELL_H;
+    const base = t.data.g ? GROUPS[t.data.g] : BAND_NEUTRAL;
+    g.fillStyle = base;
+    g.fillRect(x0, y0, CELL_W, CELL_H);
+
+    /* 字色按底色亮度翻转：黄色 / 天蓝分组色上白字会糊成一片 */
+    const c = new T.Color(base);
+    const lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+    g.fillStyle = lum > 0.55 ? '#0b1220' : '#f4f8ff';
+
+    let fs = 54;
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    do { fs -= 2; g.font = `600 ${fs}px ${FONT}`; }
+    while (g.measureText(t.data.n).width > CELL_W - 28 && fs > 24);
+    g.fillText(t.data.n, x0 + CELL_W / 2, y0 + CELL_H / 2 + 1);
+
+    rects.push({
+      u0: x0 / cv.width, u1: (x0 + CELL_W) / cv.width,
+      v0: 1 - (y0 + CELL_H) / cv.height, v1: 1 - y0 / cv.height
+    });
+  });
+
+  const tex = new T.CanvasTexture(cv);
+  tex.colorSpace = T.SRGBColorSpace;
+  tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());   // 斜视时字不糊
+  return { tex, rects };
+}
+
+let nameMesh = null;
+
+function buildNames() {
+  if (nameMesh) {
+    layer.remove(nameMesh);
+    nameMesh.geometry.dispose();
+    nameMesh.material.map.dispose();
+    nameMesh.material.dispose();
+  }
+  const { tex, rects } = nameTexture();
+
+  const pos = [], uv = [], idx = [];
+  const e = new T.Euler(), m4 = new T.Matrix4(), q4 = new T.Quaternion();
+  const p4 = new T.Vector3(), one = new T.Vector3(1, 1, 1), v4 = new T.Vector3();
+  const CX = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+
+  tiles.forEach((t, k) => {
+    const br = t.band;
+    const ry = t.side === 'S' ? 0 : t.side === 'N' ? Math.PI
+             : t.side === 'W' ? -Math.PI / 2 : Math.PI / 2;
+    /* 'YXZ'：先绕 X 放平（法线朝 +y），再绕 Y 转到该边的阅读方向 */
+    q4.setFromEuler(e.set(-Math.PI / 2, ry, 0, 'YXZ'));
+    m4.compose(p4.set(br.cx, Y0 + TH + BAND_H + 0.0015, br.cz), q4, one);
+
+    const R = rects[k], base = k * 4;
+    for (let j = 0; j < 4; j++) {
+      v4.set(CX[j][0] * BAND_W / 2, CX[j][1] * BAND_D / 2, 0).applyMatrix4(m4);
+      pos.push(v4.x, v4.y, v4.z);
+    }
+    uv.push(R.u0, R.v0, R.u1, R.v0, R.u1, R.v1, R.u0, R.v1);
+    idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  });
+
+  const geo = new T.BufferGeometry();
+  geo.setAttribute('position', new T.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new T.Float32BufferAttribute(uv, 2));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+
+  nameMesh = new T.Mesh(geo, new T.MeshStandardMaterial({ map: tex, roughness: .58, metalness: .02 }));
+  nameMesh.receiveShadow = true;
+  layer.add(nameMesh);
+}
+buildNames();
 
 /* --- 5.2 房子：按契约档位统计 instance 数 → 每档一个 InstancedMesh --- */
 const houseMeshes = [];
@@ -575,31 +663,7 @@ rebuildTrack();
 buildTokens();
 
 /* ============================================================
-   6. 地块标签（只给已盖房的格子，避免 40 个标签糊成一团）
-   ============================================================ */
-const labelHost = document.getElementById('labels');
-const labels = [];
-
-function buildLabels() {
-  labelHost.textContent = '';
-  labels.length = 0;
-  for (const t of tiles) {
-    const h = DEMO_HOUSES[t.i] | 0;
-    if (!h) continue;
-    const st = M.modelsFor(h);
-    const desc = M.Models.get('house', st.tier);
-    const el = document.createElement('div');
-    el.className = 'lb';
-    el.textContent = t.data.n;
-    labelHost.appendChild(el);
-    /* 高度跟契约里的模型尺寸走：换模型时标签自动贴到新屋顶，不用手改数字 */
-    labels.push({ el, x: t.cx, y: Y0 + TH + desc.size[1] + 0.24, z: t.cz });
-  }
-}
-buildLabels();
-
-/* ============================================================
-   7. 自由镜头（球坐标，与 S1 同一套）
+   6. 自由镜头（球坐标，与 S1 同一套）
    ============================================================ */
 const LIM = { d: [4, 46], el: [0.14, 1.36] };
 
@@ -629,31 +693,9 @@ let raf = 0;
 function draw() {
   applyCam();
   renderer.render(scene, cam);
-  syncLabels();
 }
 function requestRender() {
   if (!raf) raf = requestAnimationFrame(() => { raf = 0; draw(); });
-}
-
-const v3 = new T.Vector3();
-function syncLabels() {
-  /* ⚠️ 淡出基准必须跟着预设距离走：写死绝对值时，竖屏默认 d=22 会直接把标签全部抹掉 */
-  const base = presetView().d;
-  const k = Math.min(1, Math.max(0, (view.d - base) / (base * 0.7)));
-  const op = 1 - k * 0.88;
-  const scale = Math.max(0.62, Math.min(1.2, base / view.d));
-  for (const L of labels) {
-    v3.set(L.x, L.y, L.z).project(cam);
-    const visible = v3.z < 1 && Math.abs(v3.x) < 1.05 && Math.abs(v3.y) < 1.05;
-    L.el.style.opacity = visible ? op.toFixed(2) : '0';
-    if (!visible) continue;
-    /* 边界夹取：左右两列地贴边时，标签不以地块中心为锚就会切掉一半 */
-    const hw = (L.el.offsetWidth || 60) / 2 + 3;
-    const px = (v3.x * 0.5 + 0.5) * innerWidth;
-    L.el.style.left = Math.min(innerWidth - hw, Math.max(hw, px)) + 'px';
-    L.el.style.top  = ((-v3.y * 0.5 + 0.5) * innerHeight) + 'px';
-    L.el.style.fontSize = (11 * scale).toFixed(1) + 'px';
-  }
 }
 
 /* ---------- 交互 ---------- */
@@ -756,14 +798,13 @@ stat();
 window.__MPB = {
   scene, renderer, cam, models: M,
   view: () => view, resetView, requestRender,
-  renderNow: () => { applyCam(); renderer.render(scene, cam); syncLabels(); stat(); },
+  renderNow: () => { applyCam(); renderer.render(scene, cam); stat(); },
   /* 换 houses 验收：__MPB.setHouses({1:0,3:5}) */
   setHouses: (map) => {
     Object.assign(DEMO_HOUSES, map);
     buildHouses();
-    buildLabels();
     renderer.shadowMap.needsUpdate = true;
-    applyCam(); renderer.render(scene, cam); syncLabels(); stat();
+    applyCam(); renderer.render(scene, cam); stat();
   },
   /* 换棋子验收：__MPB.setPlayers([{c:'#e24b4a',pos:0},{c:'#378add',pos:0}]) —— 同 pos 自动错开 */
   setPlayers: (list) => {
@@ -771,7 +812,7 @@ window.__MPB = {
     DEMO_PLAYERS.push(...list);
     buildTokens();
     renderer.shadowMap.needsUpdate = true;
-    applyCam(); renderer.render(scene, cam); syncLabels(); stat();
+    applyCam(); renderer.render(scene, cam); stat();
   },
   /* 换路面样式验收（只改外观，路径不动）：
      __MPB.setTrack({ surface:{ width:.8, color:'#333', pattern:{type:'stripes',period:1.4,duty:.5,color:'#e8eef7'} } }) */
@@ -779,7 +820,7 @@ window.__MPB = {
     M.Models.register('track', patch);
     rebuildTrack();
     buildTokens();                       // 路面宽度变了，落点要跟着重算
-    applyCam(); renderer.render(scene, cam); syncLabels(); stat();
+    applyCam(); renderer.render(scene, cam); stat();
   },
   trackPath: () => { TRACK = M.Models.get('track');
     const q = sampleTrack(TRACK.path.half, TRACK.path.corner);
