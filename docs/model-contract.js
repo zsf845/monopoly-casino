@@ -1,5 +1,5 @@
 /*
- * 3D 棋盘 · 模型契约（v2.1 · S2b + 冠层形状可换）
+ * 3D 棋盘 · 模型契约（v2.2 · S2b + 冠层形状可换 + 场景参数下沉）
  * ---------------------------------------------------------------------------
  * 定位：骨架期最简模型注册表。只描述「是什么」，不描述「放哪、怎么合批」。
  *       后续要渲染得更精致，只改这张表（Models.register），调用点零改动。
@@ -24,10 +24,18 @@
  *   铁路 / 公用事业 houses 0~3 是**扩能 / 扩容等级**，不是房子 → tier = station，数量 = 等级。
  *   landmark n → crown 视觉：3 环封顶，第 4 层起顶珠逐层长高（30 层不可能逐环堆）。
  *
- * 未覆盖：真正的 GLB / GLTF 资源（partGeo / unitGeo 里没有 `src` 分支）。
+ * v2.2（2026-11-15 P0）：**场景参数下沉，修掉契约漂移**。
+ *   1. `track` 从 v1 的圆角环 `{path:{half,corner}}` 重写为现在的「4 条直路 + 拐角街口」，
+ *      字段与页面旧 ROAD 常量同名；页面已不存在的环形 path 整块删除。
+ *   2. 新增 `scene`：名称卡 / 名称图集 / 格板 / 中央广场 / 棋子泊位的全部可调参数。
+ *      以前这些是预览页里的 const，换门牌或改泊位要改渲染层；现在 register 即可。
+ *   至此「模型 + 场景外观」都只改这一张表，渲染层只负责把参数翻译成 Three.js 对象。
+ *
+ * 未覆盖：真正的 GLB / GLTF 资源（partGeo / unitGeo 里没有 `src` 分支，也没有 loader）。
  *         要上美术模型时，加一个 loader 分支即可，契约结构不用动。
  *
- * 边界：本文件不碰 three.js / 坐标 / 材质 / 合批桶 / state。
+ * 边界：本文件不碰 three.js / 世界坐标计算 / 材质实例 / 合批桶 / state。
+ *       只给「参数与规则」，位置怎么算、实例怎么合批仍归渲染层。
  *       零依赖，浏览器全局 MP3DModels 或 node require 均可。
  *
  * 注意：desc.color 仅作示意。真走 InstancedMesh.instanceColor 时颜色是乘性叠加，
@@ -103,27 +111,68 @@
     replaceWith: '真正的 Q 版人物（GLTF 走 src 字段）'
   });
 
-  /* 环形跑道：**路面外观可换，路径不可换**。
-     路径同时是棋子落点（trackAnchor）和 S3 走格动画的唯一来源，换外观时不要动 path。 */
+  /* 路网（v2.2 重写）：**四条直路穿过 9 个边格，四个拐角中断**。
+     ⚠ v1 这里是圆角环 `{ path:{half:4.175, corner:0.375} }`，S2b-5 改成直路后
+       页面早已不读它，数值也和 12.1 宽的棋盘对不上 —— 属于契约漂移，整块删除。
+     straightTiles × U = 9.00，半长 4.50 == INNER，两端正好止于角格内侧面；
+     W / edgeStart 已直接读它，但 gridPos 的分段边界（i<=10/20/30）仍按 9 写死，
+     真要改边格数得连 gridPos 一起改 —— 属于棋盘拓扑，不是日常调参项。
+     下面这些字段与页面旧 ROAD 常量同名同值，调路宽 / 路色只改这里，渲染层零改动。 */
   define('track', {
-    label: '环形跑道',
-    path: { half: 4.175, corner: 0.375 },     // 中心线圆角矩形；圆心 = half - corner
-    surface: {
-      width: 0.65,
-      color: '#0b1119',
-      roughness: 0.93,
-      /* null = 纯色。斑马线 / 车道线走这里：
-         { type:'stripes', period:1.4, duty:0.5, color:'#e8eef7' }
-         period 是沿路径方向的重复长度（世界单位），不是像素 */
-      pattern: null
+    label: '路网：4 条直路穿边格，拐角是街口',
+    straightTiles: 9,              // 每条直边的边格数
+    corners: 'street',             // 拐角不铺沥青，棋子直接落格心
+    width: 0.54,                   // 沥青宽：4.52 ~ 5.06
+    gap: 0.02,                     // 地块内侧面 → 沥青的缝，避免共面闪烁
+    houseGap: 0.06,                // 沥青外沿 → 建筑前脸 → 5.12
+    curb: 0.04,                    // 路缘线宽（画在路面内部，不额外占深度）
+    lane: 0.05,                    // 中央虚线宽
+    laneLen: 0.40,                 // 每段虚线长，步长 = 一格 1.00
+    color: '#121822',
+    curbColor: '#829dc4',
+    laneColor: '#e8eef7',
+    yOffset: 0.004,                // 沥青贴 TILE_TOP + 4mm（放 Y0 会被 0.18 厚地块吞掉）
+    curbLift: 0.0012,
+    laneLift: 0.0024,
+    roughness: 0.9,
+    replaceWith: '真实路面材质 / 立体路缘 / 护栏（S3 之后）'
+  });
+
+  /* 场景布局（v2.2 新增）：名称卡、格板、中央广场、棋子泊位的全部可调参数。
+     以前这些散在预览页的 const 里（ROAD / BAND_* / CELL_* / capW…），
+     换一张门牌或改泊位间距都得改渲染层；现在统一 register('scene', patch) 即可。
+     ⚠ register 是**一层深合并**：改 nameText.size 写 {nameText:{size:60}} 即可，
+       但改 berth.road 要把 {capW,rowGap} 一起给（嵌套第二层是整体替换）。 */
+  define('scene', {
+    label: '棋盘场景：名称卡 / 格板 / 广场 / 泊位',
+    band: {
+      w: 0.88, d: 0.28, h: 0.04,  // 名称卡 0.88 × 0.28 × 0.04
+      inset: 0.08,                // 卡片外沿 → 棋盘外沿：6.05 - 0.08 = 5.97
+      cornerTrim: 0.12,           // 角格色带比 1.55 格宽短 0.12 → 1.43
+      neutral: '#22314c',         // 铁路/公用/机会/命运/税收/角落格的中性底色
+      quadLift: 0.0018            // 名称 quad 盖在色带顶面上方 1.8mm
     },
-    /* 路缘：offset 正=外、负=内，相对中心线 */
-    curbs: [
-      { offset:  0.285, width: 0.06, color: '#3f5b86', opacity: 0.55 },
-      { offset: -0.285, width: 0.06, color: '#3f5b86', opacity: 0.55 }
-    ],
-    /* 沿路径重复摆放的装饰，按弧长比例定位。S3 之后填路灯 / 护栏 / 里程牌 */
-    decor: []
+    nameText: {
+      cellW: 256, cellH: 88, cols: 8,
+      font: '"PingFang SC","Microsoft YaHei",system-ui,sans-serif',
+      size: 54, minSize: 24, pad: 28,
+      light: '#f4f8ff', dark: '#0b1220', lumThreshold: 0.55
+    },
+    tile: { shrink: 0.065 },      // 格板四周留缝
+    plaza: {
+      oversize: 0.07,             // 广场 9.07：多盖 35mm 吃掉与地块之间的缝
+      yOffset: -0.005,
+      innerLift: 0.006,           // 内区人行道平面相对底座顶面的高度
+      base: '#212d42', line: '#2e3f5c', step: 0.75,
+      gridPx: 64, linePx: 2.5
+    },
+    berth: {
+      yOffset: 0.006,             // 棋子落地高度（站在 TILE_TOP + 4mm 的沥青上）
+      rowsAfter: 5,               // 同格 >5 枚转 2 排
+      stepFactor: 1.35,           // 列距 = 棋子包围盒宽 × 该系数
+      road:   { capW: 0.72, rowGap: 0.24 },   // 边格：受 0.54 路面进深限制
+      corner: { capW: 0.92, rowGap: 0.30 }    // 角格：1.55² 格心更宽敞
+    }
   });
 
   /* 地标冠层（landmark 维度）：**叠在楼顶的那一坨**，渲染层按 crownLayers() 逐层摆。
