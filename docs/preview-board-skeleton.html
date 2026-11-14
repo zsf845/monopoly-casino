@@ -189,38 +189,14 @@ const Y0 = 0.44, TH = 0.18;          /* 底座厚度：0.62 时透视侧面大�
 const TILE_TOP = Y0 + TH;            /* 地块顶面 = 一切贴面 / 建筑的落地基准 */
 const INNER = HALF - CORNER;         /* 4.50：地块内侧面到棋盘中心 */
 
-/* ---------- 道路布局：两种模式，只切这里 ----------
-   loop    ：内圈闭环跑道（方案 C，棋子永不上地块；拐角处三格锚点挤在弧上）
-   through ：四条直路穿进地块内沿，两端接到角落格；拐角不铺路
-
-   地块进深只有 1.55，through 模式下三段必须依次排列（内 → 外）：
-     内侧面 4.50 │名称色带 4.54~4.82│ 直路 4.86~5.40 │ 建筑 5.44~5.94 │ 外沿 6.05
-   名称在路内侧 = 门牌，建筑在路外侧 = 门面，棋子站路中央 —— 三者互不遮挡。
-   两个模式的差别只有「中间那 0.54 是马路还是空地」，名称与建筑永远在同一个相对位置。 */
-const HOUSE_MAX_D = 0.50;            /* 最深建筑（hotel 0.50 / mid 0.34 / low 0.30） */
-const ROAD = {
-  mode: 'through',
-  width: 0.54,                       /* 路面宽（loop 模式用 track.surface.width） */
-  bandInset: 0.04,                   /* 地块内侧面 → 名称色带的缝 */
-  bandDepth: 0.28,                   /* 名称色带进深，BAND_D 的唯一来源 */
-  bandGap: 0.04,                     /* 色带外沿 → 路面内沿的缝 */
-  houseGap: 0.04,                    /* 路面外沿 → 建筑带的缝 */
-  curbExtra: 0.055,                  /* 路肩比路面每侧宽出多少 */
-  laneW: 0.055,                      /* 中央虚线宽 */
-  roadColor: '#28323f',              /* 沥青：必须比广场亮，否则透视下只剩一条黑缝 */
-  curbColor: '#4e668f',              /* 路肩：中性亮蓝灰，勾出马路边界但不抢色带 */
-  laneColor: '#e8eef7'
-};
-const BAND_C   = () => INNER + ROAD.bandInset + ROAD.bandDepth / 2;              /* 4.68 色带中心 */
-const ROAD_IN  = () => INNER + ROAD.bandInset + ROAD.bandDepth + ROAD.bandGap;   /* 4.86 路内沿 */
-const ROAD_C   = () => ROAD_IN() + ROAD.width / 2;                               /* 5.13 路中心 */
-const HOUSE_C  = () => ROAD_IN() + ROAD.width + ROAD.houseGap + HOUSE_MAX_D / 2; /* 5.69 建筑中心 */
-const isThrough = () => ROAD.mode === 'through';
-/* 该格沿法线方向「离棋盘中心多远」，南北边看 z 深，东西边看 x 宽 */
-const depthOf = t => (t.side === 'N' || t.side === 'S') ? t.d : t.w;
-/* ⚠️「朝棋盘外」的符号只能由格心坐标现算，别信 side 标签：
-   gridPos 里 'N' 落在 -z、'S' 落在 +z、'W' 落在 -x、'E' 落在 +x，
-   按标签写死符号会把色带 / 建筑整排镜像到棋盘对面那条边上（v2.1 的实测 bug）。 */
+/* ---------- 地块卡片的分层（对齐 2D 的 .tile） ----------
+   2D 卡片是「色带贴内侧 + 名字 + 价格」；3D 这里色带整体去掉，只留两样东西：
+     名称：压在**卡片底部**（离棋盘中心最远那条边），从棋盘外侧正读
+     建筑：站在格心（地标可独占整格）
+   道路不占地块 —— 跑道恒在内圈中央空地，棋子也走在那里，地块是一整块干净的卡片。
+   归属用「整格内嵌描边」画在地块顶面（见 buildOwners），不占名称的位置。 */
+const NAME_W = 0.88, NAME_D = 0.28;  /* 旧的 0.15 宽度塞不下一个汉字 */
+const NAME_INSET = 0.115;            /* 名称条外沿到地块外沿的缝：给归属描边让出 0.097 */
 const outSign = t => (t.side === 'N' || t.side === 'S')
   ? (t.cz >= 0 ? 1 : -1)
   : (t.cx >= 0 ? 1 : -1);
@@ -319,61 +295,47 @@ const layer = new T.Group();
 scene.add(layer);
 
 const TILE_MAT = new T.MeshStandardMaterial({ color:'#2c3d5c', roughness:.72, metalness:.06 });
-const BAND_MAT = new T.MeshStandardMaterial({ color:'#ffffff', roughness:.6,  metalness:.05 }); // 纯白 × instanceColor
 
 const mtx = new T.Matrix4(), qt = new T.Quaternion(), vp = new T.Vector3(), vs = new T.Vector3();
 const col = new T.Color();
 
 const tiles = BOARD.map((d, i) => ({ ...tileRect(i), data: d, i }));
 
-/* --- 5.1 格板 + 色带（名称印在色带上，不悬浮） ---
-   40 格全有色带：地产用分组色，其余（铁路/公用/机会/命运/税收/角落）用中性色。
-   尺寸统一 0.88 × 0.28 —— 旧的 0.15 宽度塞不下一个汉字。 */
-const BAND_W = 0.88, BAND_D = ROAD.bandDepth, BAND_H = 0.04;
-const BAND_NEUTRAL = '#22314c';
+/* --- 5.1 格板 + 名称位置（色带已去掉，名称直接印在地块面上） ---
+   2D 的卡片是「色带贴内侧 + 名字 + 价格」，色带一旦去掉，名字就应该沉到**卡片底部**
+   （离棋盘中心最远的那条边），这样从棋盘外侧看，每一行字都贴着棋盘的边沿读。 */
 
 const bodies = new T.InstancedMesh(new T.BoxGeometry(1, TH, 1), TILE_MAT, 40);
 bodies.castShadow = bodies.receiveShadow = true;
 layer.add(bodies);
 
-const bands = new T.InstancedMesh(new T.BoxGeometry(1, 1, 1), BAND_MAT, tiles.length);
-bands.receiveShadow = true;
-layer.add(bands);
-
-/* 色带矩形：长边贴地块长边，短边贴**棋盘内侧**（离中心 4.68）。
-   角落格（1.55²）比普通格宽，色带跟着放长，否则四个角看起来像贴了张小标签；
-   但名称 quad 仍是 0.88 宽居中，避免 1.6 倍横向拉伸。
-   两种模式同一条线：内侧面永远先让给名称，中间那段才是路（through）或空地（loop）。 */
-function bandRect(t) {
+/* 名称矩形：长边贴地块长边，短边贴**棋盘外沿**（卡片底部，中心半径 5.86）。
+   角落格（1.55²）比普通格宽，字条跟着放长，否则四个角看起来像贴了张小标签；
+   但名称 quad 仍是 0.88 宽居中，避免 1.6 倍横向拉伸。 */
+function nameRect(t) {
   const horiz = (t.side === 'N' || t.side === 'S');            // 南北边：长边沿 x
-  const len = t.data.t === 'corner' ? (horiz ? t.w : t.d) - 0.12 : BAND_W;
-  const d = BAND_C();
+  const len = t.data.t === 'corner' ? (horiz ? t.w : t.d) - 0.12 : NAME_W;
+  const d = HALF - NAME_INSET - NAME_D / 2;                    // 5.795（外沿 5.935，描边内沿 5.953）
   if (horiz) {
-    return { cx: t.cx, cz: outSign(t) * d, w: len, d: BAND_D, horiz: true };
+    return { cx: t.cx, cz: outSign(t) * d, w: len, d: NAME_D, horiz: true };
   }
-  return { cx: outSign(t) * d, cz: t.cz, w: BAND_D, d: len, horiz: false };
+  return { cx: outSign(t) * d, cz: t.cz, w: NAME_D, d: len, horiz: false };
 }
 
-/* 色带与地块本体都是静态的，但 through/loop 切换要重算 → 包成可重建 */
-function layoutBands() {
+/* 地块本体与名称位置都是静态的，但换道路模式要重算 → 包成可重建 */
+function layoutTiles() {
   for (const t of tiles) {
     mtx.compose(vp.set(t.cx, Y0 + TH / 2, t.cz), qt.identity(), vs.set(t.w - 0.065, 1, t.d - 0.065));
     bodies.setMatrixAt(t.i, mtx);
-
-    const br = bandRect(t);
-    t.band = br;
-    mtx.compose(vp.set(br.cx, Y0 + TH + BAND_H / 2, br.cz), qt.identity(), vs.set(br.w, BAND_H, br.d));
-    bands.setMatrixAt(t.i, mtx);
-    bands.setColorAt(t.i, col.set(t.data.g ? GROUPS[t.data.g] : BAND_NEUTRAL));
+    t.name = nameRect(t);
   }
   bodies.instanceMatrix.needsUpdate = true;
-  bands.instanceMatrix.needsUpdate = true;
-  if (bands.instanceColor) bands.instanceColor.needsUpdate = true;
 }
-layoutBands();
+layoutTiles();
 
 /* --- 5.1b 名称图集：40 个格名画进一张 canvas，所有 quad 合并成 1 个 mesh ---
    为什么用图集：40 个独立材质 = 40 drawcall；合并 geometry + 单图集 = 1。
+   底色透明（色带已去掉），深色地块上用近白字 + 一圈暗描边保证小字号也读得出。
    朝向规则：四边都「从各自的棋盘外侧正读」，字的 up 指向该边的棋盘外方向。
    默认镜头在北侧（-z），所以近端北边 11 格正读，远端南边倒读、东西两侧侧躺 —— 真实棋盘就是这样。 */
 const CELL_W = 256, CELL_H = 88, COLS = 8;
@@ -388,19 +350,16 @@ function nameTexture() {
 
   tiles.forEach((t, k) => {
     const x0 = (k % COLS) * CELL_W, y0 = Math.floor(k / COLS) * CELL_H;
-    const base = t.data.g ? GROUPS[t.data.g] : BAND_NEUTRAL;
-    g.fillStyle = base;
-    g.fillRect(x0, y0, CELL_W, CELL_H);
-
-    /* 字色按底色亮度翻转：黄色 / 天蓝分组色上白字会糊成一片 */
-    const c = new T.Color(base);
-    const lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
-    g.fillStyle = lum > 0.55 ? '#0b1220' : '#f4f8ff';
+    /* 不铺底色：色带去掉后名称直接落在地块面上，透出地块自身的深蓝 */
+    g.clearRect(x0, y0, CELL_W, CELL_H);
+    g.shadowColor = 'rgba(4,8,16,.75)';
+    g.shadowBlur = 6;
+    g.fillStyle = '#eef4ff';
 
     let fs = 54;
     g.textAlign = 'center';
     g.textBaseline = 'middle';
-    do { fs -= 2; g.font = `600 ${fs}px ${FONT}`; }
+    do { fs -= 2; g.font = `700 ${fs}px ${FONT}`; }
     while (g.measureText(t.data.n).width > CELL_W - 28 && fs > 24);
     g.fillText(t.data.n, x0 + CELL_W / 2, y0 + CELL_H / 2 + 1);
 
@@ -433,16 +392,16 @@ function buildNames() {
   const CX = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
 
   tiles.forEach((t, k) => {
-    const br = t.band;
+    const nr = t.name;
     const ry = t.side === 'S' ? 0 : t.side === 'N' ? Math.PI
              : t.side === 'W' ? -Math.PI / 2 : Math.PI / 2;
     /* 'YXZ'：先绕 X 放平（法线朝 +y），再绕 Y 转到该边的阅读方向 */
     q4.setFromEuler(e.set(-Math.PI / 2, ry, 0, 'YXZ'));
-    m4.compose(p4.set(br.cx, Y0 + TH + BAND_H + 0.0015, br.cz), q4, one);
+    m4.compose(p4.set(nr.cx, TILE_TOP + 0.0016, nr.cz), q4, one);
 
     const R = rects[k], base = k * 4;
     for (let j = 0; j < 4; j++) {
-      v4.set(CX[j][0] * BAND_W / 2, CX[j][1] * BAND_D / 2, 0).applyMatrix4(m4);
+      v4.set(CX[j][0] * NAME_W / 2, CX[j][1] * NAME_D / 2, 0).applyMatrix4(m4);
       pos.push(v4.x, v4.y, v4.z);
     }
     uv.push(R.u0, R.v0, R.u1, R.v0, R.u1, R.v1, R.u0, R.v1);
@@ -455,8 +414,10 @@ function buildNames() {
   geo.setIndex(idx);
   geo.computeVertexNormals();
 
-  nameMesh = new T.Mesh(geo, new T.MeshStandardMaterial({ map: tex, roughness: .58, metalness: .02 }));
-  nameMesh.receiveShadow = true;
+  /* 贴画式文字：不吃光照，暗色地块上远看仍亮；depthWrite 关掉，不会和地块顶面打架 */
+  nameMesh = new T.Mesh(geo, new T.MeshBasicMaterial({
+    map: tex, transparent: true, depthWrite: false, alphaTest: 0.04
+  }));
   layer.add(nameMesh);
 }
 buildNames();
@@ -509,21 +470,6 @@ function unitGeo(geo, topRatio, seg) {
   }
 }
 
-/* through 模式：建筑带被直路挤到地块**外**半段，整批沿外法线外移（格心 5.275 → 5.69）。
-   ⚠️ 位移按**该档建筑的径向进深**算，不是按档位常数 —— low 0.30 / mid 0.34 / station 0.22 /
-   hotel 0.50 的「前脸」全都压在同一条线 5.44 上，摆在一起才像一条街，而不是各自漂在院里。
-   角格不铺路、也没有建筑，恒为 0。冠层必须用同一个位移，否则会飘在楼顶外沿。 */
-const FRONT_LINE = () => ROAD_IN() + ROAD.width + ROAD.houseGap;   // 5.44 建筑前脸基线
-
-function houseShift(t, depth) {
-  if (!isThrough() || t.data.t === 'corner') return { dx: 0, dz: 0 };
-  const d = (FRONT_LINE() + depth / 2 - (HALF - depthOf(t) / 2)) * outSign(t);
-  const horiz = (t.side === 'N' || t.side === 'S');
-  return horiz ? { dx: 0, dz: d } : { dx: d, dz: 0 };
-}
-/* 径向进深：size = [w, h, d]，缺 d 时按方底处理 */
-const depthOfDesc = (desc) => desc ? (desc.size[2] == null ? desc.size[0] : desc.size[2]) : 0;
-
 function buildHouses() {
   for (const m of houseMeshes) { layer.remove(m); m.geometry.dispose(); m.material.dispose(); }
   houseMeshes.length = 0;
@@ -553,11 +499,10 @@ function buildHouses() {
       mesh.receiveShadow = true;
       slots.forEach((s, k) => {
         const horiz = (s.t.side === 'N' || s.t.side === 'S');
-        const sh = houseShift(s.t, depthOfDesc(desc));       // 四条边的位移方向不同，逐格算
         /* part.pos 是「部件中心相对地块顶面」的偏移，单部件自动落到 size/2 */
-        mtx.compose(vp.set(s.t.cx + (horiz ? s.off : 0) + sh.dx,
+        mtx.compose(vp.set(s.t.cx + (horiz ? s.off : 0),
                            TILE_TOP + part.pos[1],
-                           s.t.cz + (horiz ? 0 : s.off) + sh.dz),
+                           s.t.cz + (horiz ? 0 : s.off)),
           qt.identity(), vs.set(1, 1, 1));
         mesh.setMatrixAt(k, mtx);
         mesh.setColorAt(k, col.set(part.color === 'self' ? '#ffffff' : part.color));
@@ -584,11 +529,10 @@ function buildCrown() {
     const desc = st.tier === 'empty' ? null
       : (st.tier === 'station' ? M.Models.get('station') : M.Models.get('house', st.tier));
     const top = TILE_TOP + (desc ? desc.size[1] : 0);        // 踩在建筑包围盒顶上
-    const sh = houseShift(t, depthOfDesc(desc));             // 楼移了，冠层按**同一档进深**跟着移
     for (const L of M.crownLayers(st.crown, { base: st.crownBase })) {
       const key = `${L.geo}|${L.topRatio}|${L.seg}`;
       if (!groups.has(key)) groups.set(key, { geo: L.geo, tr: L.topRatio, seg: L.seg, items: [] });
-      groups.get(key).items.push({ x: t.cx + sh.dx, z: t.cz + sh.dz, y: top + L.y, size: L.size, color: L.color });
+      groups.get(key).items.push({ x: t.cx, z: t.cz, y: top + L.y, size: L.size, color: L.color });
     }
   }
 
@@ -608,33 +552,46 @@ function buildCrown() {
   crownMesh.cur = crownMesh.list[0] || null;   // 兼容旧句柄
 }
 
-/* 归属条：贴地放在地块**外沿**（色带在内侧，两者不打架），颜色 = 玩家色。
-   为什么不染色带：色带承载街区分组色，染色会丢掉「集齐整组」的读图能力，
-   归属是第二维信息，必须单独占一条。S4 换成地契卡 / 小旗时只改这里。 */
-const OWNER_D = 0.09, OWNER_H = 0.026, OWNER_LEN = 0.66;
+/* 归属标记：**整格内嵌描边**（对齐 2D 的 `.tile.owned { box-shadow: inset 0 0 0 2px }`）。
+   为什么不再用「外沿一条色条」：那一条既占了名称的位置，又只有 26mm 高，
+   俯视看是贴纸、平视看几乎没有；改成描边之后，一块地的归属直接从整格的轮廓读出来，
+   和名称（贴卡片底部）也不抢地方。
+   成本：4 段细条 × 28 格 = 112 个实例，同一个 InstancedMesh → 仍 1 drawcall。
+   每段按格宽现算长度，所以 1.00 的边格和 1.55 的角格描边一样粗，不会角格糊成粗框。 */
+const FRAME = {
+  w: 0.075,                             /* 描边宽度 */
+  h: 0.014,                             /* 凸出地块顶面的高度 */
+  inset: 0.022,                         /* 描边内沿到地块边的距离 */
+  color: null                           /* 空：用玩家色；给色值则整体覆盖（调参用） */
+};
 
 function buildOwners() {
   dropMesh(ownerMesh);
-  const items = [];
+  const segs = [];                      // {x,z,w,d,color} 四段拼一格
   for (const t of tiles) {
     const cell = cellOf(t.i);
     if (cell.owner == null) continue;
-    const horiz = (t.side === 'N' || t.side === 'S');
-    const out = outSign(t);                                     // 指向棋盘外沿
-    /* 只占格长的 66%：留出间隙，避免 40 格连成一条连续的边线（会被读成棋盘边框） */
-    items.push(horiz
-      ? { x: t.cx, z: t.cz + out * (t.d / 2 - OWNER_D / 2 - 0.012), w: t.w * OWNER_LEN, d: OWNER_D }
-      : { x: t.cx + out * (t.w / 2 - OWNER_D / 2 - 0.012), z: t.cz, w: OWNER_D, d: t.d * OWNER_LEN });
-    items[items.length - 1].color = playerColor(cell.owner);
+    const color = FRAME.color || playerColor(cell.owner);
+    const iw = t.w - 2 * FRAME.inset;    // 描边中线框内的净宽 / 净深
+    const id = t.d - 2 * FRAME.inset;
+    const hw = iw / 2, hd = id / 2;
+    /* 上下两条通长，左右两条缩短 2 个描边宽 → 四段不重叠，省掉共面闪烁 */
+    segs.push({ x: t.cx, z: t.cz - hd + FRAME.w / 2, w: iw, d: FRAME.w, color });
+    segs.push({ x: t.cx, z: t.cz + hd - FRAME.w / 2, w: iw, d: FRAME.w, color });
+    const short = id - 2 * FRAME.w;
+    if (short > 0.02) {
+      segs.push({ x: t.cx - hw + FRAME.w / 2, z: t.cz, w: FRAME.w, d: short, color });
+      segs.push({ x: t.cx + hw - FRAME.w / 2, z: t.cz, w: FRAME.w, d: short, color });
+    }
   }
-  if (!items.length) return;
+  if (!segs.length) return;
 
-  const mesh = new T.InstancedMesh(new T.BoxGeometry(1, 1, 1), instMat(), items.length);
+  const mesh = new T.InstancedMesh(new T.BoxGeometry(1, 1, 1), instMat(), segs.length);
   mesh.receiveShadow = true;
-  items.forEach((it, k) => {
-    mtx.compose(vp.set(it.x, TILE_TOP + OWNER_H / 2, it.z), qt.identity(), vs.set(it.w, OWNER_H, it.d));
+  segs.forEach((s, k) => {
+    mtx.compose(vp.set(s.x, TILE_TOP + FRAME.h / 2, s.z), qt.identity(), vs.set(s.w, FRAME.h, s.d));
     mesh.setMatrixAt(k, mtx);
-    mesh.setColorAt(k, col.set(it.color));
+    mesh.setColorAt(k, col.set(s.color));
   });
   mesh.instanceColor.needsUpdate = true;
   layer.add(mesh);
@@ -650,16 +607,6 @@ function rebuildAll() {
   applyCam(); renderer.render(scene, cam); stat();
 }
 
-/* 切换道路布局是**全量重排**：色带位置、名称、路面、建筑、冠层、泊位全部跟着变，
-   所以不能只重建跑道。顺序有依赖：先定色带（layoutBands）→ 名称读 t.band → 其余跟建筑。 */
-function applyRoad() {
-  layoutBands();
-  buildNames();
-  rebuildTrack();
-  rebuildAll();
-  buildBerths();
-  applyCam(); renderer.render(scene, cam); stat();
-}
 buildHouses();
 buildCrown();
 buildOwners();
@@ -823,81 +770,6 @@ function partGeo(p) {
 const trackMeshes = [];
 let plazaMesh = null;
 
-/* ---------- through：四条直路穿进地块 ----------
-   每条长 9.0（正好 9 个边格 × 1.0），两端顶到角落格内侧面（±4.50），中间不闭合。
-   拐角不铺路 —— 角格是 1.55² 的整块地面，棋子直接站在上面（泊位台）。
-   四条路同几何、只差绕 Y 旋转 → 路面 / 路肩 / 中线各 1 个 InstancedMesh，各 1 drawcall。 */
-function buildStraightRoads() {
-  const surf = TRACK.surface;
-  const L = CORNER + 9 * U;              // 9.0
-  const halfL = L / 2;                   // 4.50
-  const c = ROAD_C();                    // 5.13：路中心，位置由上面 4.50 → 色带 → 路 推出来
-  /* ⚠️ 路在地块**范围内**，地块是 0.18 厚的实体（顶面 TILE_TOP），
-     路必须贴在地块顶面上；放 Y0 高度会被地块整块吞掉，只从格缝里露出一线。 */
-  const y = TILE_TOP;
-  const spots = [
-    { x: 0, z: -c, ry: 0 },              // 南
-    { x: 0, z:  c, ry: 0 },              // 北
-    { x: -c, z: 0, ry: Math.PI / 2 },    // 西
-    { x:  c, z: 0, ry: Math.PI / 2 }     // 东
-  ];
-  const flat = (s) => new T.Quaternion().setFromEuler(new T.Euler(-Math.PI / 2, s.ry, 0, 'YXZ'));
-
-  /* 路肩：比路面每侧宽 curbExtra，垫低 1.5mm —— 远看就是一道浅色收边 */
-  const curb = new T.InstancedMesh(new T.PlaneGeometry(L + 0.05, ROAD.width + ROAD.curbExtra * 2),
-    new T.MeshStandardMaterial({ color: ROAD.curbColor, roughness: .88, metalness: .03 }), 4);
-  curb.receiveShadow = true;
-  spots.forEach((s, k) => {
-    mtx.compose(vp.set(s.x, y + 0.0008, s.z), flat(s), vs.set(1, 1, 1));
-    curb.setMatrixAt(k, mtx);
-  });
-  scene.add(curb); trackMeshes.push(curb);
-
-  /* 路面 */
-  const mat = new T.MeshStandardMaterial({
-    color: ROAD.roadColor, roughness: surf.roughness == null ? .93 : surf.roughness, metalness: 0
-  });
-  if (surf.pattern) { mat.map = patternTexture(surf.pattern, L); mat.color.set(0xffffff); }
-  const road = new T.InstancedMesh(new T.PlaneGeometry(L, ROAD.width), mat, 4);
-  road.receiveShadow = true;
-  spots.forEach((s, k) => {
-    mtx.compose(vp.set(s.x, y + 0.0022, s.z), flat(s), vs.set(1, 1, 1));
-    road.setMatrixAt(k, mtx);
-  });
-  scene.add(road); trackMeshes.push(road);
-
-  /* 中央虚线：短段拼（贴图在 9 米长路上会被拉成一条实线） */
-  const DASH = 0.34, PERIOD = 0.60, n = Math.floor(L / PERIOD);
-  const lane = new T.InstancedMesh(new T.PlaneGeometry(DASH, ROAD.laneW),
-    new T.MeshBasicMaterial({ color: ROAD.laneColor, transparent: true, opacity: .72 }), n * 4);
-  let k2 = 0;
-  for (const s of spots) {
-    const q = flat(s);
-    for (let i = 0; i < n; i++) {
-      const t2 = -halfL + PERIOD / 2 + i * PERIOD;
-      mtx.compose(vp.set(s.ry ? s.x : t2, y + 0.0032, s.ry ? t2 : s.z), q, vs.set(1, 1, 1));
-      lane.setMatrixAt(k2++, mtx);
-    }
-  }
-  scene.add(lane); trackMeshes.push(lane);
-
-  /* 中央广场：一直铺到地块内侧面（±4.50，与色带内沿同一条线）。
-     直路已经退到 4.86，广场与路之间那一圈就是名称色带，不再需要人行道过渡。 */
-  if (plazaMesh) { scene.remove(plazaMesh); plazaMesh.geometry.dispose(); plazaMesh.material.dispose(); }
-  const plazaHalf = halfL;
-  plazaMesh = new T.Mesh(new T.PlaneGeometry(plazaHalf * 2, plazaHalf * 2),
-    new T.MeshStandardMaterial({
-      color: 0xffffff, roughness: .95, metalness: 0,
-      map: gridTexture('#1b2740', '#26364f', plazaHalf * 2, 0.78)
-    }));
-  plazaMesh.rotation.x = -Math.PI / 2;
-  plazaMesh.position.y = Y0 + 0.009;
-  plazaMesh.receiveShadow = true;
-  scene.add(plazaMesh);
-
-  renderer.shadowMap.needsUpdate = true;
-}
-
 function rebuildTrack() {
   for (const m of trackMeshes) {
     scene.remove(m);
@@ -908,7 +780,6 @@ function rebuildTrack() {
   trackMeshes.length = 0;
 
   TRACK = M.Models.get('track');
-  if (isThrough()) return buildStraightRoads();
 
   const half = TRACK.path.half, corner = TRACK.path.corner;
   const surf = TRACK.surface;
@@ -960,7 +831,8 @@ function rebuildTrack() {
   if (plazaMesh) { scene.remove(plazaMesh); plazaMesh.geometry.dispose(); plazaMesh.material.dispose(); }
   const pHalf = half - surf.width / 2 - 0.05;
   plazaMesh = new T.Mesh(new T.ShapeGeometry(roundedPath(new T.Shape(), pHalf, pHalf * 0.17), 14),
-    new T.MeshStandardMaterial({ color: '#172033', roughness: .95, metalness: 0 }));
+    new T.MeshStandardMaterial({ color: 0xffffff, roughness: .95, metalness: 0,
+      map: gridTexture('#182236', '#243350', pHalf * 2, 0.78) }));
   plazaMesh.rotation.x = -Math.PI / 2;
   plazaMesh.position.y = Y0 + 0.009;
   plazaMesh.receiveShadow = true;
@@ -1001,8 +873,8 @@ function trackAnchor(i) {
 const BERTH = {
   on: true,
   edgeInset: 0.14,                       // loop 模式：泊位中心到地块内侧面的距离
-  cornerIn: 0.80,                        // 角格泊位中心：4.50 + 0.80 = 5.30（避开门内侧的色带，色带外沿 4.82）
-  pad: { corner: [0.88, 0.016, 0.88] },
+  cornerIn: 0.80,                        // 角格泊位中心：4.50 + 0.80 = 5.30（台面半径 0.40 → 5.70，给底部名称 5.72 让位）
+  pad: { corner: [0.80, 0.016, 0.80] },
   padColor: '#3b4d6d'                     // 角落泊位台：比地块亮一档，看得出是一个「站位」
 };
 
@@ -1015,10 +887,9 @@ function berthPoint(i) {
              nx: sx * Math.SQRT1_2, nz: sz * Math.SQRT1_2, on: 'tile' };
   }
   const s = outSign(t);
-  /* through：直路就铺在名称与建筑之间，棋子站路中央（5.13），仍在自家格界内、间距 = 格距 1.00
-     loop   ：棋子退到内圈环道，离格心 0.915 */
-  const d = isThrough() ? ROAD_C() : INNER - BERTH.edgeInset;
-  const y = isThrough() ? TILE_TOP + 0.0035 : TRACK_Y + 0.008;
+  /* 棋子退到内圈环道，离格心 0.915；相邻间距 = 格距 1.00 */
+  const d = INNER - BERTH.edgeInset;
+  const y = TRACK_Y + 0.008;
   const horiz = (t.side === 'N' || t.side === 'S');
   const nx = horiz ? 0 : s;                 // 外法线 = 从棋盘中心指向地块
   const nz = horiz ? s : 0;
@@ -1087,9 +958,9 @@ function buildTokens() {
       /* 行距：角格以泊位台圆心对称（台子是圆的，偏一侧会踩到台外）；
          through 模式泊位就在路中央，两侧各有 0.27，同样对称铺；
          loop 模式泊位贴着环道外沿，只能朝棋盘内退（朝外一步顶进地块侧壁）。 */
-      const dep = (a.on === 'tile' || isThrough())
-        ? (r - (rows - 1) / 2) * 0.26
-        : r * 0.26;
+      const dep = a.on === 'tile'
+        ? (r - (rows - 1) / 2) * 0.26      /* 角格以圆台圆心对称 */
+        : r * 0.26;                        /* 边格贴环道外沿，只能朝内退 */
       seats.push({ x: a.x + a.tx * off - a.nx * dep, z: a.z + a.tz * off - a.nz * dep, y: a.y, pl });
     });
   }
@@ -1242,7 +1113,7 @@ function stat() {
   const dc  = renderer.info.render.calls;
   hud.innerHTML =
     `<b>40 格 · 真 state 形状（${ST.players.length} 人 · ${owned}/${OWN_IDX.length} 格有主）</b>\n` +
-    `道路 ${ROAD.mode === 'through' ? '四条直路穿地块' : '内圈闭环'} · 路面 ${(isThrough() ? ROAD.width : TRACK.surface.width).toFixed(2)}\n` +
+    `道路 内圈闭合环路 · 路面 ${TRACK.surface.width.toFixed(2)}\n` +
     `drawcall ${dc} · 三角形 ${tri.toLocaleString()}\n` +
     `旅馆 ${hotel} · 地标 ${lmkTiles} 格/${lmkLayers} 层 · 抵押 ${mortgaged}\n` +
     `low 1/2 ${low1}/${low2} · mid 1/2 ${mid1}/${mid2} · 空地 ${empty}\n` +
@@ -1277,14 +1148,6 @@ window.__MPB = {
   /* ---- 真 state 接口：唯一的数据入口，形状与服务端快照一致 ---- */
   state: () => JSON.parse(JSON.stringify(ST)),
   setState: (s) => { ST = normalizeState(s); rebuildAll(); },
-  /* 道路布局切换：__MPB.setRoad('loop') ←→ __MPB.setRoad('through') */
-  setRoad: (mode) => {
-    if (mode !== 'loop' && mode !== 'through') return ROAD.mode;
-    ROAD.mode = mode;
-    applyRoad();
-    return ROAD.mode;
-  },
-  road: () => ROAD.mode,
   /* 单字段补丁：__MPB.setCell(1, {houses:5, landmark:2}) */
   setCell: (i, patch) => { Object.assign(ST.board[i], patch); rebuildAll(); },
   /* 批量：__MPB.setCells({1:{houses:5}, 3:{landmark:3}}) */
@@ -1320,18 +1183,16 @@ window.__MPB = {
     return { total: q.total, points: q.pts.length }; },
   /* 调试跑道落点：__MPB.anchors() → 40 个 {i,name,x,z} */
   anchors: () => tiles.map((t) => ({ i: t.i, name: t.data.n, ...trackAnchor(t.i) })),
-  /* 布局自查：__MPB.layout() → 每格色带 / 直路 / 建筑三条半径 + 色带是否落在自家格内
-     不变量：bandOnTile 全 true、bandR < roadR[0]、houseR[0] > roadR[1]（名在内 / 楼在外） */
+  /* 布局自查：__MPB.layout() → 每格名称条半径 + 是否落在自家格内 + 归属描边的半径带
+     不变量：nameOnTile 全 true、nameR ≈ 5.80（贴卡片底部）、frameR 全在 [5.93, 6.03] */
   layout: () => tiles.map((t) => {
-    const b = t.band;
+    const b = t.name;
     const horiz = (t.side === 'N' || t.side === 'S');
-    const edge = t.data.t !== 'corner';
     return {
       i: t.i, name: t.data.n, side: t.side,
-      bandOnTile: Math.abs(b.cx - t.cx) <= t.w / 2 + 1e-6 && Math.abs(b.cz - t.cz) <= t.d / 2 + 1e-6,
-      bandR: +(horiz ? Math.abs(b.cz) : Math.abs(b.cx)).toFixed(3),
-      roadR: [+ROAD_IN().toFixed(3), +(ROAD_IN() + ROAD.width).toFixed(3)],
-      houseR: (isThrough() && edge) ? [+FRONT_LINE().toFixed(3), +(FRONT_LINE() + HOUSE_MAX_D).toFixed(3)] : null
+      nameOnTile: Math.abs(b.cx - t.cx) <= t.w / 2 + 1e-6 && Math.abs(b.cz - t.cz) <= t.d / 2 + 1e-6,
+      nameR: +(horiz ? Math.abs(b.cz) : Math.abs(b.cx)).toFixed(3),
+      frameR: [+(HALF - FRAME.inset - FRAME.w).toFixed(3), +(HALF - FRAME.inset).toFixed(3)]
     };
   }),
   /* 泊位：__MPB.berths() / __MPB.berthAudit() / __MPB.setBerth(false) 对照旧锚点 */
