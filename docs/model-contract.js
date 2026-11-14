@@ -1,14 +1,21 @@
 /*
- * 3D 棋盘 · 模型契约（S0 数据层）
+ * 3D 棋盘 · 模型契约（v2 · S2b 接真 state）
  * ---------------------------------------------------------------------------
  * 定位：骨架期最简模型注册表。只描述「是什么」，不描述「放哪、怎么合批」。
  *       后续要渲染得更精致，只改这张表（Models.register），调用点零改动。
  *
- * 规格（2026-11-14 用户拍板）：
- *   纯三档模型 low / mid / landmark，每档内用模型数量 1 和 2 表示。
- *   houses 0 → 空态；1,2 → low；3,4 → mid；5 → landmark。
- *   每档内：奇数 houses 摆 1 个，偶数摆 2 个（landmark 只有 5，落 1 个）。
- *   共 3 个模型资源 + 1 空态，展开 6 个视觉态。
+ * v2 相对 v1 的唯一实质变化：**地标不再是房子的一档**。
+ *   真 state 里 `houses 0~5`（5 = 旅馆）与 `landmark 0~30`（每层 ×2）是两个独立维度，
+ *   v1 把 houses=5 当成地标 → 接真 state 后旅馆会显示成地标，而地标卡没有任何反馈。
+ *   现在：
+ *     tier  = 建筑体量，只有 low / mid / hotel（+ 铁路公用的 station、空态 empty）
+ *     crown = 地标冠层，独立维度，叠在楼顶（空地立地标时自带基座）
+ *
+ * 规格（2026-11-14 用户拍板 + 2026-11-14 S2b 裁决）：
+ *   houses 0 → 空态；1,2 → low；3,4 → mid；5 → hotel（旅馆，1 座）。
+ *   每档内：奇数 houses 摆 1 个，偶数摆 2 个。
+ *   铁路 / 公用事业 houses 0~3 是**扩能 / 扩容等级**，不是房子 → tier = station，数量 = 等级。
+ *   landmark n → crown 视觉：3 环封顶，第 4 层起顶珠逐层长高（30 层不可能逐环堆）。
  *
  * 边界：本文件不碰 three.js / 坐标 / 材质 / 合批桶 / state。
  *       零依赖，浏览器全局 MP3DModels 或 node require 均可。
@@ -23,14 +30,20 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  var TIERS = ['low', 'mid', 'landmark'];
+  var TIERS = ['low', 'mid', 'hotel'];
+
+  /* 各类型格子的建筑等级上限（与 src/board.js 的 maxLevelOf 同口径）。
+     地产 5（4 房 + 旅馆），铁路 3（扩能），公用 3（扩容）。 */
+  var LEVEL_MAX = { property: 5, railroad: 3, utility: 3 };
+  var LANDMARK_MAX = 30;
+
   var REGISTRY = Object.create(null);
 
   function define(key, desc) {
     REGISTRY[key] = Object.freeze(Object.assign({ key: key }, desc));
   }
 
-  // 格宽 1.0 为基准；size = [w, h, d]
+  // 格宽 1.0 为基准；size = [w, h, d]，pos = 部件中心相对「落地基准面」的偏移
   define('house.low', {
     label: '低层小屋',
     geo: 'box', size: [0.30, 0.32, 0.30],
@@ -43,12 +56,27 @@
     color: '#9fb4c4', castShadow: true,
     replaceWith: '精致高楼 / 8 街区基调'
   });
-  define('house.landmark', {
-    label: '通用地标占位',
-    geo: 'box', size: [0.38, 0.92, 0.38],
-    color: '#e0b96a', castShadow: true,
-    replaceWith: '8 个重点城市专属地标（桂林/丽江/哈尔滨/青岛/成都/苏州/广州/上海）'
+  /* houses = 5：**旅馆**（真 state 的 rent[5] 档）。与 v1 的「地标档」不是一件事。 */
+  define('house.hotel', {
+    label: '旅馆（houses=5）',
+    geo: 'composite',
+    size: [0.50, 0.64, 0.50],          // 包围盒：主体 0.56 + 屋顶 0.08
+    castShadow: true,
+    parts: [
+      { name: 'body', geo: 'box', size: [0.40, 0.56, 0.40], pos: [0, 0.28, 0], color: '#b9c6d6' },
+      /* 红顶：与 2D 棋盘「绿色=房屋 / 红色=旅馆」的标识呼应，远景一眼分得出旅馆和 4 栋房 */
+      { name: 'roof', geo: 'box', size: [0.50, 0.08, 0.50], pos: [0, 0.60, 0], color: '#e2725b' }
+    ],
+    replaceWith: '精致旅馆（屋顶招牌 / 雨棚）'
   });
+  /* 铁路 / 公用事业：houses 0~3 = 扩能 / 扩容等级，摆 1~3 个单元，不是住宅楼 */
+  define('station', {
+    label: '扩能 / 扩容单元（铁路、公用事业 houses 0~3）',
+    geo: 'cyl', size: [0.22, 0.20, 0.22],
+    color: '#7b8ea6', castShadow: true,
+    replaceWith: '🚄 车厢 / ⚡ 机组'
+  });
+
   /* 复合造型：parts 每项 = 一个基本体，渲染层按 part 各出一个 InstancedMesh（单部件仍走同一函数）。
      color: 'self' 表示吃实例色（玩家色），十六进制串表示固定色。
      换真正的 Q 版人物时：加 `src: 'xx.glb'` 即可，part 层不用动。 */
@@ -88,6 +116,22 @@
     decor: []
   });
 
+  /* 地标冠层（landmark 维度）：**叠在楼顶的那一坨**，渲染层按 crownLayers() 逐层摆。
+     规格来源：真 state landmark 0~30 每层 ×2，但 30 层逐环堆会有 3 个单位高 → 视觉必须收敛。
+     收敛规则：环数封顶 3，第 4 层起不再加环，改为顶珠逐层长高（每层 +30%，封顶 2.2 倍）。
+     所以 1/2/3/4/5/9 层依次是「1 环 / 2 环 / 3 环 / 3 环+高尖 / 3 环+更高尖」，单调可读。 */
+  define('crown', {
+    label: '地标冠层（landmark 每层 ×2 的可视化）',
+    geo: 'cyl',
+    ring: { size: [0.28, 0.052, 0.28], color: '#f2c85c' },      // 单环：外径 / 厚
+    taper: 0.84,          // 逐层收缩比（每上一层直径 ×0.84）
+    gap: 0.018,           // 环间净空（= 环厚的 35%：再大就像悬空、再小就分不出层数）
+    ringsMax: 3,          // 视觉环数上限
+    cap: { size: [0.11, 0.09, 0.11], color: '#fff2c0', grow: 0.55, growMax: 2.8 },  // 顶珠
+    base: { size: [0.34, 0.10, 0.34], color: '#8a94a6' },       // 空地上的地标基座（没楼可踩时用）
+    maxLevel: LANDMARK_MAX
+  });
+
   // 唯一替换入口。换造型只改这里，调用点与 modelsFor 规则都不动。
   function register(key, desc) {
     if (!REGISTRY[key]) throw new Error('[MP3DModels] 未知 key: ' + key);
@@ -96,36 +140,79 @@
   }
 
   function get(kind, level) {
-    if (kind === 'token') return REGISTRY.token;
-    if (kind === 'track') return REGISTRY.track;
-    if (kind !== 'house') throw new Error('[MP3DModels] 未知 kind: ' + kind);
+    if (kind !== 'house') {
+      if (!REGISTRY[kind]) throw new Error('[MP3DModels] 未知 kind: ' + kind);
+      return REGISTRY[kind];                 // token / track / crown / station
+    }
     if (level === 'empty' || level === null || level === undefined) return null;
     var key = 'house.' + level;
     if (!REGISTRY[key]) throw new Error('[MP3DModels] 未知 level: ' + level);
     return REGISTRY[key];
   }
 
-  /* 把「单部件」和「复合部件」抹平成同一形状，渲染层只用这一个函数 */
+  /* 把「单部件」和「复合部件」抹平成同一形状，渲染层只用这一个函数。
+     pos 语义统一为**部件中心**相对落地基准面的偏移（与 token 一致），
+     所以单部件的 pos 落到 size[1]/2 —— 底面正好贴地。 */
   function partsOf(desc) {
     if (!desc) return [];
     if (desc.parts && desc.parts.length) return desc.parts;
-    return [{ name: desc.key, geo: desc.geo, size: desc.size, pos: [0, 0, 0],
+    return [{ name: desc.key, geo: desc.geo, size: desc.size, pos: [0, desc.size[1] / 2, 0],
               color: desc.color, castShadow: desc.castShadow }];
   }
 
-  // houses 0~5 → { tier, count, key }
-  function modelsFor(houses) {
-    var h = Math.max(0, Math.min(5, Math.trunc(Number(houses) || 0)));
-    if (h === 0) return { tier: 'empty', count: 0, key: null };
-    var tier = TIERS[Math.ceil(h / 2) - 1];
-    return {
-      tier: tier,
-      count: h % 2 === 1 ? 1 : 2,
-      key: 'house.' + tier
-    };
+  function int(v) { return Math.trunc(Number(v) || 0); }
+
+  // houses 0~5 → { tier, count, key }（v1 单参调用保持可用，landmark 默认 0）
+  function modelsFor(houses, landmark, kind) {
+    var k = kind || 'property';
+    var maxH = LEVEL_MAX[k] == null ? 5 : LEVEL_MAX[k];
+    var h = Math.max(0, Math.min(maxH, int(houses)));
+    var lmk = Math.max(0, Math.min(LANDMARK_MAX, int(landmark)));
+    var out = { tier: 'empty', count: 0, key: null, crown: lmk, crownBase: false, crownKey: lmk ? 'crown' : null };
+
+    if (k === 'property') {
+      if (h > 0) {
+        out.tier = TIERS[Math.ceil(h / 2) - 1];          // 1,2→low  3,4→mid  5→hotel
+        out.count = h % 2 === 1 ? 1 : 2;                 // 奇数→1 个，偶数→2 个（hotel 只有 5 → 1 个）
+        out.key = 'house.' + out.tier;
+      }
+    } else if (h > 0) {
+      /* 铁路 / 公用事业：等级 = 单元数量（扩能 / 扩容），不套房子三档 */
+      out.tier = 'station';
+      out.count = h;
+      out.key = 'station';
+    }
+    /* 空地立地标时冠层没楼可踩 → 自带基座，否则会浮在半空 */
+    out.crownBase = out.tier === 'empty' && lmk > 0;
+    return out;
   }
 
-  // 6 个视觉态展开（决策记录 1.2 表的机器可读版）
+  /* 把「层数」翻译成「一串要摆的冠层单元」：{size, color, y}，y 相对楼顶。
+     纯数据，渲染层只负责按 y 叠上去并合成一个 InstancedMesh。 */
+  function crownLayers(level, opt) {
+    var d = REGISTRY.crown;
+    var n = Math.max(0, Math.min(d.maxLevel, int(level)));
+    if (!n) return [];
+
+    var out = [], y = 0, i;
+    if (opt && opt.base) {
+      out.push({ size: d.base.size, color: d.base.color, y: y + d.base.size[1] / 2 });
+      y += d.base.size[1];
+    }
+    var rings = Math.min(n, d.ringsMax);
+    for (i = 0; i < rings; i++) {
+      var w = d.ring.size[0] * Math.pow(d.taper, i), hh = d.ring.size[1];
+      out.push({ size: [w, hh, w], color: d.ring.color, y: y + d.gap + hh / 2 });
+      y += d.gap + hh;
+    }
+    /* 第 ringsMax+1 层起顶珠长高：层数再多也读得出「更值钱」 */
+    var grow = Math.min(1 + d.cap.grow * Math.max(0, n - d.ringsMax), d.cap.growMax);
+    var ch = d.cap.size[1] * grow;
+    out.push({ size: [d.cap.size[0], ch, d.cap.size[2]], color: d.cap.color, y: y + d.gap + ch / 2 });
+    return out;
+  }
+
+  // 6 个「地产」视觉态展开（houses 0~5；landmark 恒 0，地标另行叠加）
   var VISUAL_STATES = Array.from({ length: 6 }, function (_, h) {
     var s = modelsFor(h);
     return Object.assign({ houses: h }, s, {
@@ -135,9 +222,12 @@
 
   return {
     TIERS: TIERS,
+    LEVEL_MAX: LEVEL_MAX,
+    LANDMARK_MAX: LANDMARK_MAX,
     REGISTRY: REGISTRY,
     VISUAL_STATES: VISUAL_STATES,
     Models: { get: get, register: register, partsOf: partsOf },
-    modelsFor: modelsFor
+    modelsFor: modelsFor,
+    crownLayers: crownLayers
   };
 });

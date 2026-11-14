@@ -66,16 +66,20 @@ function slab(cx, cz){                        // 统一 1×1 格板，提供边�
 }
 
 function addHouse(desc, x, z, ry){            // 契约调用点：只读 desc，不写死任何造型
-  const [w, h, d] = desc.size;
-  const geo = desc.geo === 'cyl'
-    ? new T.CylinderGeometry(w / 2, w / 2, h, 12)
-    : new T.BoxGeometry(w, h, d);
-  const m = new T.Mesh(geo, matFor(desc.color));
-  m.position.set(x, h / 2, z);
-  m.rotation.y = ry;
-  m.castShadow = desc.castShadow !== false;
-  m.receiveShadow = true;
-  layer.add(m);
+  /* 与棋盘页同一个 idiom：单部件 / 复合部件（旅馆 = 主体 + 红顶）都走 partsOf，
+     part.pos 是「部件中心相对地面」的偏移。 */
+  for (const part of M.Models.partsOf(desc)) {
+    const [w, h, d] = part.size;
+    const geo = part.geo === 'cyl'
+      ? new T.CylinderGeometry(w / 2, w / 2, h, 12)
+      : new T.BoxGeometry(w, h, d);
+    const m = new T.Mesh(geo, matFor(part.color === 'self' ? '#ffffff' : part.color));
+    m.position.set(x + part.pos[0], part.pos[1], z + part.pos[2]);
+    m.rotation.y = ry;
+    m.castShadow = desc.castShadow !== false;
+    m.receiveShadow = true;
+    layer.add(m);
+  }
 }
 
 function cnv(w, h, draw){
@@ -86,7 +90,7 @@ function cnv(w, h, draw){
   return t;
 }
 
-const TIER_CN = { empty: '空地', low: '小屋', mid: '大楼', landmark: '地标' };
+const TIER_CN = { empty: '空地', low: '小屋', mid: '大楼', hotel: '旅馆' };
 function signFor(s){                          // 精简文案：只在 ×2 时标数量
   const text = s.tier === 'empty' ? TIER_CN.empty
     : `h${s.houses} · ${TIER_CN[s.tier]}${s.count === 2 ? ' ×2' : ''}`;
