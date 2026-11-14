@@ -1,0 +1,1181 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<title>3D 棋盘 · 真实对局观战（/board3d/?room=房号）</title>
+<style>
+  :root{ --bg:#070b12; --fg:#e6edf7; --dim:#8fa3bd; }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--fg);
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+  #cv{display:block;width:100%;height:100%;touch-action:none}
+  #hud{position:fixed;left:10px;top:10px;padding:7px 10px;border-radius:9px;
+    background:rgba(8,13,20,.72);border:1px solid rgba(120,160,220,.18);
+    font:11px/1.55 ui-monospace,Menlo,Consolas,monospace;color:var(--dim);pointer-events:none;
+    backdrop-filter:blur(8px);white-space:pre}
+  #hud b{color:#cfe0f5;font-weight:600}
+  #tip{position:fixed;left:50%;transform:translateX(-50%);bottom:14px;padding:6px 13px;border-radius:999px;
+    background:rgba(8,13,20,.7);border:1px solid rgba(120,160,220,.16);
+    font-size:11.5px;color:var(--dim);pointer-events:none;white-space:nowrap;backdrop-filter:blur(8px)}
+  #bar{position:fixed;right:10px;top:10px;display:flex;flex-direction:column;gap:6px}
+  #bar button{padding:6px 11px;border-radius:8px;border:1px solid rgba(120,160,220,.22);
+    background:rgba(14,22,34,.86);color:#cfe0f5;font-size:12px;cursor:pointer}
+  #bar button:active{background:rgba(40,70,110,.9)}
+  /* 地块名称现已印在地块色带上（见 5.1b 名称图集），不再有 DOM 悬浮标签 */
+  @media (max-width:760px){
+    #hud{font-size:10px;padding:5px 8px;left:8px;top:8px}
+    #tip{font-size:10.5px;padding:5px 10px;bottom:10px}
+  }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="hud">加载中…</div>
+<div id="bar"><button id="btnReset">复位视角</button></div>
+<div id="tip">拖拽旋转 · 滚轮/捏合缩放 · 右键/双指平移 · 双击复位</div>
+
+<!-- 模型契约：普通 script，挂到 globalThis.MP3DModels -->
+<script src="./model-contract.js"></script>
+<!-- socket.io 客户端由本服务（server.js）自动提供；无 room 参数时页面保持 demo 预览 -->
+<script src="/socket.io/socket.io.js"></script>
+<script>
+// 页面级错误浮层（headless 抓不到时也能看）
+addEventListener('error', function(e){
+  var d = document.getElementById('errbox') || document.createElement('pre');
+  d.id = 'errbox';
+  d.style.cssText = 'position:fixed;left:0;bottom:0;color:#f88;font:11px monospace;z-index:99;' +
+    'white-space:pre-wrap;max-width:100vw;background:rgba(30,0,0,.9);padding:6px';
+  d.textContent = (e.error && e.error.stack) || e.message || 'err';
+  document.body.appendChild(d);
+});
+</script>
+
+<script type="module">
+import * as T from './vendor/three.module.min.js';
+
+const M = MP3DModels;
+if (!M) throw new Error('model-contract.js 未加载');
+
+/* ============================================================
+   1. 真实棋盘数据（与 2D src/board.js 逐格一致）
+   ============================================================ */
+const GROUPS = {
+  brown:'#a16207', lightblue:'#38bdf8', pink:'#e879f9', orange:'#fb923c',
+  red:'#8b5cf6', yellow:'#facc15', green:'#06b6d4', darkblue:'#3b82f6'
+};
+
+const BOARD = [
+  {n:'起点',   t:'corner', i:'🏁'}, {n:'桂林', g:'brown',     p:60},
+  {n:'命运',   t:'icon'},           {n:'丽江', g:'brown',     p:60},
+  {n:'所得税', t:'icon'},           {n:'京广铁路', t:'icon',  p:200, k:'railroad'},
+  {n:'兰州',   g:'lightblue', p:100},{n:'机会', t:'icon'},
+  {n:'银川',   g:'lightblue', p:100},{n:'西宁', g:'lightblue', p:120},
+  {n:'监狱',   t:'corner', i:'🔒'}, {n:'哈尔滨', g:'pink',    p:140},
+  {n:'国家电网', t:'icon',  p:150, k:'utility'}, {n:'长春', g:'pink',      p:140},
+  {n:'沈阳',   g:'pink',    p:160}, {n:'京沪铁路', t:'icon',  p:200, k:'railroad'},
+  {n:'成都',   g:'red',     p:220}, {n:'命运', t:'icon'},
+  {n:'重庆',   g:'red',     p:220}, {n:'昆明', g:'red',       p:240},
+  {n:'游乐场', t:'corner', i:'🎡'}, {n:'郑州', g:'orange',    p:180},
+  {n:'机会',   t:'icon'},           {n:'济南', g:'orange',    p:180},
+  {n:'青岛',   g:'orange',  p:200}, {n:'陇海铁路', t:'icon',  p:200, k:'railroad'},
+  {n:'武汉',   g:'yellow',  p:260}, {n:'南京', g:'yellow',    p:260},
+  {n:'自来水', t:'icon',    p:150, k:'utility'}, {n:'苏州', g:'yellow',    p:280},
+  {n:'入狱',   t:'corner', i:'👮'}, {n:'广州', g:'green',     p:300},
+  {n:'深圳',   g:'green',   p:300}, {n:'命运', t:'icon'},
+  {n:'东莞',   g:'green',   p:320}, {n:'哈大铁路', t:'icon',  p:200, k:'railroad'},
+  {n:'机会',   t:'icon'},           {n:'北京', g:'darkblue',  p:350},
+  {n:'奢侈税', t:'icon'},           {n:'上海', g:'darkblue',  p:400}
+];
+
+/* ============================================================
+   1b. state（只读，形状与真 state 完全一致）
+   ------------------------------------------------------------
+   来源是 server 房间快照：
+     s.board[i]   = { owner:'p1'|null, houses:0~5, landmark:0~30, mortgaged:bool }
+     s.players[]  = { id, name, color, pos:0~39 }
+   本页不自己造字段、不写 state，只在 setState 时整块替换后重建。
+   `houses` 与 `landmark` 是两个**独立维度**：
+     houses 5 = 旅馆（rent[5]），不是地标；landmark 每层 ×2，加盖时归零（升级即重建）。
+     铁路 / 公用事业的 houses 0~3 是扩能 / 扩容等级，不是房子。
+   ============================================================ */
+const EMPTY_CELL = { owner: null, houses: 0, landmark: 0, mortgaged: false };
+
+const DEMO_SEED = {
+  players: [
+    { id: 'p1', name: '小林', color: '#e24b4a', pos: 1 },
+    { id: 'p2', name: '阿岚', color: '#378add', pos: 9 },
+    { id: 'p3', name: '老周', color: '#1d9e75', pos: 24 },
+    { id: 'p4', name: 'Yuki', color: '#ef9f27', pos: 5 },
+    { id: 'p5', name: '大熊', color: '#a855f7', pos: 26 },
+    { id: 'p6', name: '喵',   color: '#e879f9', pos: 5 }    // 与 Yuki 同格：验同格多子错开
+  ],
+  /* 只写有主的格子：o=owner h=houses l=landmark m=mortgaged */
+  cells: {
+    1:  { o: 'p1', h: 5 },            // 桂林 旅馆
+    3:  { o: 'p1', h: 5, l: 3 },       // 丽江 旅馆 + 3 层地标
+    5:  { o: 'p2', h: 2 },             // 京广铁路 扩能 2 级
+    6:  { o: 'p2', h: 3 },
+    8:  { o: 'p2', h: 4 },
+    9:  { o: 'p2', h: 2, l: 1 },
+    11: { o: 'p3', h: 1 },
+    12: { o: 'p4', h: 1 },             // 国家电网 扩容 1 级
+    13: { o: 'p3', h: 2 },
+    14: { o: 'p3', h: 3, l: 5 },       // 沈阳 5 层地标 → 视觉封顶 3 环 + 高尖
+    15: { o: 'p4', h: 3, l: 1 },       // 京沪铁路 扩能 3 级 + 1 层地标
+    16: { o: 'p4', h: 4 },
+    18: { o: 'p4', l: 1 },             // 重庆 **空地**立地标 → 必须自带基座
+    19: { o: 'p4', h: 2 },
+    21: { o: 'p5', h: 1 },
+    23: { o: 'p5', m: true },          // 济南 空地抵押
+    24: { o: 'p5', h: 3 },
+    25: { o: 'p5', h: 1 },
+    26: { o: 'p5', h: 4, m: true },    // 武汉 抵押
+    27: { o: 'p5', h: 2 },
+    28: { o: 'p6', h: 2 },             // 自来水 扩容 2 级
+    29: { o: 'p6' },
+    31: { o: 'p6', h: 1 },
+    32: { o: 'p6', h: 2 },
+    34: { o: 'p6', h: 4 },
+    35: { o: 'p3' },                   // 哈大铁路 未扩能
+    37: { o: 'p3', h: 5 },             // 北京 旅馆
+    39: { o: 'p6', h: 5, l: 1 }        // 上海 旅馆 + 1 层
+  }
+};
+
+/* 任何来源（真 state / 本页假数据 / 调试口）都先抹成这一个形状再消费：
+   缺字段补默认、数值夹到合法区间，渲染层就不必到处兜底。 */
+function normalizeState(s) {
+  const src = (s && s.board) || [];
+  const board = BOARD.map((d, i) => {
+    const c = src[i] || {};
+    return {
+      owner: c.owner == null ? null : c.owner,
+      houses: Math.max(0, Math.min(5, Math.trunc(Number(c.houses) || 0))),
+      landmark: Math.max(0, Math.min(30, Math.trunc(Number(c.landmark) || 0))),
+      mortgaged: !!c.mortgaged
+    };
+  });
+  const players = ((s && s.players) || []).map(p => ({
+    id: p.id, name: p.name, color: p.color,
+    pos: Math.max(0, Math.min(39, Math.trunc(Number(p.pos) || 0)))
+  }));
+  return { board, players };
+}
+
+function seedState(seed) {
+  const board = BOARD.map(() => Object.assign({}, EMPTY_CELL));
+  for (const k in seed.cells) {
+    const c = seed.cells[k];
+    Object.assign(board[+k], {
+      owner: c.o || null, houses: c.h | 0, landmark: c.l | 0, mortgaged: !!c.m
+    });
+  }
+  return normalizeState({ board, players: seed.players });
+}
+
+let ST = seedState(DEMO_SEED);
+const cellOf = (i) => ST.board[i] || EMPTY_CELL;
+/* 格子类型决定 houses 的语义：property 是房子，railroad/utility 是扩能/扩容 */
+const tileKind = (t) => t.data.k || (t.data.g ? 'property' : 'other');
+const playerColor = (id) => {
+  const p = ST.players.find(q => q.id === id);
+  return p ? p.color : '#8fa3bd';
+};
+
+/* ============================================================
+   2. 棋盘几何（与 2D gridPos / 1.55fr + 9×1fr 一致）
+   ============================================================ */
+/* 边格数来自契约拓扑；棋盘宽 / edgeStart 都用它，避免 9 散落两处（改契约后刷新页面生效） */
+const SIDE_TILES = M.Models.get('track').straightTiles;
+const U = 1, CORNER = 1.55, W = CORNER * 2 + SIDE_TILES * U, HALF = W / 2;
+const Y0 = 0.44, TH = 0.18;          /* 底座厚度：0.62 时透视侧面大片死黑，压到 0.44 */
+const TILE_TOP = Y0 + TH;            /* 地块顶面 = 一切贴面 / 建筑的落地基准 */
+const INNER = HALF - CORNER;         /* 4.50：地块内侧面到棋盘中心 */
+
+/* ---------- 道路 + 卡片的分层（内 → 外，地块进深预算 4.50 ~ 6.05 = 1.55） ----------
+   路**穿过地块**：只穿 4 条直边，到拐角 4 格中断（角格是街口，不铺沥青）。
+   分层顺序由用户定：道路贴最内圈 → 建筑在路外 → 名称卡片压到地块**最外侧**。
+     地块内侧面 4.50 │ 沥青 4.52~5.06 │ 建筑前脸 5.12（hotel 到 5.62）│ 名称卡 5.69~5.97 │ 外沿 6.05
+   为什么名称放最外侧：它是「门牌」，从棋盘外沿往里读最顺；建筑夹在路与门牌之间，
+   正好形成「马路 → 门面 → 招牌」的街景层次，卡片也不再被楼挡住。
+   为什么路必须贴内沿：中央空地四角被 1.55² 的角格吃到 4.50，
+   路再往外就把整块地切成两半、建筑与门牌都没地方站。
+   色带是 2D 卡片上的「颜色基底」，抬高 0.04 做成一张贴上去的门牌卡，不是印在地块面上。 */
+/* ---------- 场景参数：全部来自契约（v2.2 的 track / scene） ----------
+   以前这里是 ROAD / BAND_* / CELL_* 一堆页面级 const，换张门牌或改泊位都要改渲染层。
+   现在只改 model-contract.js（或 __MPB.setModel / setRoad / setScene）即可。
+   ⚠ register() 每次返回**新的冻结对象**，所以这些缓存必须在 relayout() 里重新取；
+     派生半径一律走函数现算，不缓存结果。 */
+let ROAD, SC, BAND_W, BAND_D, BAND_H, BAND_NEUTRAL, BAND_QUAD_LIFT;
+let CELL_W, CELL_H, COLS, FONT_NAME, FONT_SIZE, FONT_MIN, FONT_PAD;
+let INK_LIGHT, INK_DARK, LUM_TH;
+function syncScene() {
+  ROAD = M.Models.get('track');
+  SC   = M.Models.get('scene');
+  BAND_W = SC.band.w; BAND_D = SC.band.d; BAND_H = SC.band.h;
+  BAND_NEUTRAL = SC.band.neutral; BAND_QUAD_LIFT = SC.band.quadLift;
+  const tx = SC.nameText;
+  CELL_W = tx.cellW; CELL_H = tx.cellH; COLS = tx.cols;
+  FONT_NAME = tx.font; FONT_SIZE = tx.size; FONT_MIN = tx.minSize; FONT_PAD = tx.pad;
+  INK_LIGHT = tx.light; INK_DARK = tx.dark; LUM_TH = tx.lumThreshold;
+}
+syncScene();
+const ROAD_IN  = () => INNER + ROAD.gap;                                  /* 4.52 */
+const ROAD_OUT = () => ROAD_IN() + ROAD.width;                            /* 5.06 */
+const ROAD_C   = () => (ROAD_IN() + ROAD_OUT()) / 2;                      /* 4.79 = 泊位 */
+const FRONT    = () => ROAD_OUT() + ROAD.houseGap;                        /* 5.12 建筑前脸 */
+const BAND_C   = () => HALF - SC.band.inset - BAND_D / 2;                 /* 5.83 名称卡中心（最外侧） */
+/* 该格沿法线方向「离棋盘中心多远」，南北边看 z 深，东西边看 x 宽 */
+const depthOf = t => (t.side === 'N' || t.side === 'S') ? t.d : t.w;
+/* ⚠️「朝棋盘外」的符号只能由格心坐标现算，别信 side 标签：
+   gridPos 里 'N' 落在 -z、'S' 落在 +z、'W' 落在 -x、'E' 落在 +x，
+   按标签写死符号会把色带 / 建筑整排镜像到棋盘对面那条边上（v2.1 的实测 bug）。 */
+const outSign = t => (t.side === 'N' || t.side === 'S')
+  ? (t.cz >= 0 ? 1 : -1)
+  : (t.cx >= 0 ? 1 : -1);
+
+function gridPos(i) {
+  if (i <= 10) return { r: 11, c: 11 - i, s: 'S' };
+  if (i <= 20) return { r: 21 - i, c: 1, s: 'W' };
+  if (i <= 30) return { r: 1, c: i - 19, s: 'N' };
+  return { r: i - 29, c: 11, s: 'E' };
+}
+const edgeStart = k => k === 1 ? 0 : k === 11 ? CORNER + SIDE_TILES * U : CORNER + (k - 2) * U;
+const edgeSize  = k => (k === 1 || k === 11) ? CORNER : U;
+
+function tileRect(i) {
+  const p = gridPos(i);
+  const sx = edgeStart(p.c), sz = edgeStart(p.r);
+  const w = edgeSize(p.c), d = edgeSize(p.r);
+  return { cx: sx + w / 2 - HALF, cz: sz + d / 2 - HALF, w, d, side: p.s };
+}
+
+/* ============================================================
+   3. 渲染器 / 场景 / 灯光
+   ============================================================ */
+const canvas = document.getElementById('cv');
+const renderer = new T.WebGLRenderer({ canvas, antialias: true, alpha: false });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = T.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate = false;          // 静态场景：只烘一次
+renderer.outputColorSpace = T.SRGBColorSpace;
+
+const BG = '#070b12';
+const scene = new T.Scene();
+scene.background = new T.Color(BG);
+scene.fog = new T.Fog(BG, 30, 70);
+
+scene.add(new T.HemisphereLight(0xbcd4ff, 0x0d1420, 0.85));
+
+const dir = new T.DirectionalLight(0xfff3dc, 2.6);
+dir.position.set(-8, 15, 10);
+dir.castShadow = true;
+dir.shadow.mapSize.set(2048, 2048);
+{
+  const sc = dir.shadow.camera;
+  sc.left = -8.5; sc.right = 8.5; sc.top = 8.5; sc.bottom = -8.5;   // 棋盘 12.1 → 半幅 8.5 刚好
+  sc.near = 1; sc.far = 42;
+  sc.updateProjectionMatrix();
+}
+dir.shadow.bias = -0.0006;
+dir.shadow.normalBias = 0.02;
+scene.add(dir);
+
+const rim = new T.DirectionalLight(0x6f8cff, 0.5);
+rim.position.set(6, 7, -8);
+scene.add(rim);
+
+const cam = new T.PerspectiveCamera(66, 1, 0.1, 120);
+
+/* ============================================================
+   4. 静态底座 / 桌台
+   ============================================================ */
+const mEdge = new T.MeshStandardMaterial({ color:'#1d2b45', roughness:.65, metalness:.15 });
+const mBase = new T.MeshStandardMaterial({ color:'#101a2e', roughness:.9,  metalness:.02 });
+
+const table = new T.Mesh(new T.PlaneGeometry(80, 80),
+  new T.MeshStandardMaterial({ color:'#0a1020', roughness:1, metalness:0 }));
+table.rotation.x = -Math.PI / 2;
+table.position.y = -0.012;
+table.receiveShadow = true;
+scene.add(table);
+
+const base = new T.Mesh(new T.BoxGeometry(W + 0.55, Y0, W + 0.55),
+  [mEdge, mEdge, mBase, mBase, mEdge, mEdge]);
+base.position.y = Y0 / 2;          /* 顶面 = Y0：地块底面正好落在 Y0，不再悬空出一道缝 */
+base.receiveShadow = true;
+scene.add(base);
+
+/* 中央区：三层。人行道（浅）→ 环形跑道（深）→ 中央广场（中）
+   跑道为什么必须在中央空地：房子建在格心（地标可独占整格），棋子若也站格心必然穿模。
+   把棋子整体退到这条环道，与任意建筑的水平间距恒 ≥ 0.7。 */
+const inner = new T.Mesh(new T.PlaneGeometry(10.2, 10.2),
+  new T.MeshStandardMaterial({ color: '#2c3c58', roughness: .95, metalness: 0 }));
+inner.rotation.x = -Math.PI / 2;
+inner.position.y = Y0 + SC.plaza.innerLift;
+inner.receiveShadow = true;
+scene.add(inner);
+
+/* ============================================================
+   5. 40 格 + 建筑 / 地标冠层 / 归属条（桶式实例化合批）
+   ------------------------------------------------------------
+   思路：一个维度一个 InstancedMesh 桶，桶内只有「同一几何 + 同一材质」的实例。
+   建筑体量 / 地标冠层 / 归属条是**三个独立维度**，各自成桶 —— 加一层地标不加 drawcall。
+   尺寸、颜色、环数全部来自契约 modelsFor() / crownLayers()，调用点只读结果。
+   ============================================================ */
+const layer = new T.Group();
+scene.add(layer);
+
+const TILE_MAT = new T.MeshStandardMaterial({ color:'#2c3d5c', roughness:.72, metalness:.06 });
+
+const mtx = new T.Matrix4(), qt = new T.Quaternion(), vp = new T.Vector3(), vs = new T.Vector3();
+const col = new T.Color();
+
+const tiles = BOARD.map((d, i) => ({ ...tileRect(i), data: d, i }));
+
+/* --- 5.1 格板 + 名称色带 ---
+   2D 卡片是「色带 + 名字 + 价格」；3D 保留颜色基底（色带），名字印在色带顶面。
+   色带不是印在地块上，而是抬高到 0.66 的一张小卡片，并且压到地块**最外侧**（中心 5.83）：
+   从内到外是「沥青 → 建筑 → 门牌」，卡片像挂在街尾的招牌，不再被楼挡住。 */
+const bodies = new T.InstancedMesh(new T.BoxGeometry(1, TH, 1), TILE_MAT, 40);
+bodies.castShadow = bodies.receiveShadow = true;
+layer.add(bodies);
+
+const BAND_MAT = new T.MeshStandardMaterial({ color: '#ffffff', roughness: .6, metalness: .04 });
+const bands = new T.InstancedMesh(new T.BoxGeometry(1, 1, 1), BAND_MAT, tiles.length);
+bands.receiveShadow = true;
+layer.add(bands);
+
+/* 名称卡矩形：长边贴地块长边，短边贴**棋盘外沿**（中心半径 5.83，外沿 5.97）。
+   角落格（1.55²）比普通格宽，卡片跟着放长，否则四个角看起来像贴了张小标签；
+   名称 quad 与色带等大，文字按物理宽度居中缩放（见 nameTexture），不会被拉伸。 */
+function bandRect(t) {
+  const horiz = (t.side === 'N' || t.side === 'S');            // 南北边：长边沿 x
+  const len = t.data.t === 'corner' ? (horiz ? t.w : t.d) - SC.band.cornerTrim : BAND_W;
+  const d = BAND_C();
+  if (horiz) {
+    return { cx: t.cx, cz: outSign(t) * d, w: len, d: BAND_D, horiz: true };
+  }
+  return { cx: outSign(t) * d, cz: t.cz, w: BAND_D, d: len, horiz: false };
+}
+
+/* 地块本体与色带位置都是静态的，但调路宽要重算 → 包成可重建 */
+function layoutTiles() {
+  for (const t of tiles) {
+    mtx.compose(vp.set(t.cx, Y0 + TH / 2, t.cz), qt.identity(), vs.set(t.w - SC.tile.shrink, 1, t.d - SC.tile.shrink));
+    bodies.setMatrixAt(t.i, mtx);
+
+    const br = bandRect(t);
+    t.name = br;
+    mtx.compose(vp.set(br.cx, TILE_TOP + BAND_H / 2, br.cz), qt.identity(), vs.set(br.w, BAND_H, br.d));
+    bands.setMatrixAt(t.i, mtx);
+    bands.setColorAt(t.i, col.set(t.data.g ? GROUPS[t.data.g] : BAND_NEUTRAL));
+  }
+  bodies.instanceMatrix.needsUpdate = true;
+  bands.instanceMatrix.needsUpdate = true;
+  if (bands.instanceColor) bands.instanceColor.needsUpdate = true;
+}
+layoutTiles();
+
+/* --- 5.1b 名称图集：40 个格名画进一张 canvas，所有 quad 合并成 1 个 mesh ---
+   为什么用图集：40 个独立材质 = 40 drawcall；合并 geometry + 单图集 = 1。
+   底色 = 该格的分组色 / 中性色，和色带本体的 instanceColor 同源 —— 印上去就是一整张卡片。
+   字色按底色亮度翻转：黄色 / 天蓝上白字会糊成一片。
+   朝向规则：四边都「从各自的棋盘外侧正读」，字的 up 指向该边的棋盘外方向。
+   默认镜头在北侧（-z），所以近端北边 11 格正读，远端南边倒读、东西两侧侧躺 —— 真实棋盘就是这样。 */
+/* 图集单元尺寸 / 字体 / 字色都在契约 scene.nameText 里，syncScene() 已取出为 CELL_W 等 */
+function nameTexture() {
+  const cv = document.createElement('canvas');
+  cv.width = CELL_W * COLS;
+  cv.height = CELL_H * Math.ceil(tiles.length / COLS);
+  const g = cv.getContext('2d');
+  const FONT = FONT_NAME;
+  const rects = [];
+
+  tiles.forEach((t, k) => {
+    const x0 = (k % COLS) * CELL_W, y0 = Math.floor(k / COLS) * CELL_H;
+    const base = t.data.g ? GROUPS[t.data.g] : BAND_NEUTRAL;
+    g.fillStyle = base;
+    g.fillRect(x0, y0, CELL_W, CELL_H);
+
+    const c = new T.Color(base);
+    const lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+    g.fillStyle = lum > LUM_TH ? INK_DARK : INK_LIGHT;
+
+    /* 名称 quad 与色带盒顶面等大；角格色带放长到 1.43，UV 若仍按整个单元铺满，
+       字会被横向拉伸 1.6×。所以底色铺满整格、文字按「物理宽度」反压一次，
+       所有格子（含东西边）落地的字号 / 字宽完全一致。 */
+    const longLen = Math.max(t.name.w, t.name.d);
+    const sx = BAND_W / longLen;
+
+    let fs = FONT_SIZE;
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    do { fs -= 2; g.font = `700 ${fs}px ${FONT}`; }
+    while (g.measureText(t.data.n).width > CELL_W - FONT_PAD && fs > FONT_MIN);
+    g.save();
+    g.translate(x0 + CELL_W / 2, y0 + CELL_H / 2 + 1);
+    g.scale(sx, 1);
+    g.fillText(t.data.n, 0, 0);
+    g.restore();
+
+    rects.push({
+      u0: x0 / cv.width, u1: (x0 + CELL_W) / cv.width,
+      v0: 1 - (y0 + CELL_H) / cv.height, v1: 1 - y0 / cv.height
+    });
+  });
+
+  const tex = new T.CanvasTexture(cv);
+  tex.colorSpace = T.SRGBColorSpace;
+  tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());   // 斜视时字不糊
+  return { tex, rects };
+}
+
+let nameMesh = null;
+
+function buildNames() {
+  if (nameMesh) {
+    layer.remove(nameMesh);
+    nameMesh.geometry.dispose();
+    nameMesh.material.map.dispose();
+    nameMesh.material.dispose();
+  }
+  const { tex, rects } = nameTexture();
+
+  const pos = [], uv = [], idx = [];
+  const e = new T.Euler(), m4 = new T.Matrix4(), q4 = new T.Quaternion();
+  const p4 = new T.Vector3(), one = new T.Vector3(1, 1, 1), v4 = new T.Vector3();
+  const CX = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+
+  tiles.forEach((t, k) => {
+    const br = t.name;
+    const ry = t.side === 'S' ? 0 : t.side === 'N' ? Math.PI
+             : t.side === 'W' ? -Math.PI / 2 : Math.PI / 2;
+    /* 'YXZ'：先绕 X 放平（法线朝 +y），再绕 Y 转到该边的阅读方向 */
+    q4.setFromEuler(e.set(-Math.PI / 2, ry, 0, 'YXZ'));
+    m4.compose(p4.set(br.cx, TILE_TOP + BAND_H + BAND_QUAD_LIFT, br.cz), q4, one);
+
+    const R = rects[k], base = k * 4;
+    /* quad 与色带盒顶面**完全等大**：长边 = 切向、短边 = 径向。
+       旧写法 min(br.w, BAND_W) 有两个 bug：
+         · 东西边 br.w 恰好是 0.28 的径向厚度 → quad 变成 0.28²，字被压成 1/3 宽；
+         · 角格只印中间 0.88，露出的色带顶面与 quad 材质亮度不同 → 看成「两个图层」。
+       现在统一取 max/min，quad 盖满色带顶面，卡片只有一层。 */
+    const qw = Math.max(br.w, br.d);       // 切向 0.88（角格 1.43）
+    const qd = Math.min(br.w, br.d);       // 径向 0.28
+    for (let j = 0; j < 4; j++) {
+      v4.set(CX[j][0] * qw / 2, CX[j][1] * qd / 2, 0).applyMatrix4(m4);
+      pos.push(v4.x, v4.y, v4.z);
+    }
+    uv.push(R.u0, R.v0, R.u1, R.v0, R.u1, R.v1, R.u0, R.v1);
+    idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  });
+
+  const geo = new T.BufferGeometry();
+  geo.setAttribute('position', new T.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new T.Float32BufferAttribute(uv, 2));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+
+  /* 不透明：底色已经烧进图集，和色带盒的顶面完全重合 → 不做透明排序，也不吃光照 */
+  nameMesh = new T.Mesh(geo, new T.MeshBasicMaterial({ map: tex }));
+  layer.add(nameMesh);
+}
+buildNames();
+
+/* --- 5.2 建筑 / 地标冠层 / 归属条：三个独立维度，各自合批 ---
+   维度一 houses   → 建筑体量（low / mid / hotel；铁路/公用是 station 扩能单元）
+   维度二 landmark → 楼顶冠层（crownLayers 给的是一串单元，不是一个档位）
+   维度三 owner    → 地块归属条（沿棋盘外沿的一条色条）
+
+   三者互不影响：加盖会把 landmark 清零（引擎规则），所以「旅馆 + 地标」与
+   「4 栋房 + 地标」必须能同时正确显示。尺寸 / 颜色 / 环数一律从契约读。 */
+const houseMeshes = [];
+/* 冠层按「形状」分批：同形状共用 1 个 InstancedMesh（默认全 cyl → 仍是 1 drawcall），
+   换形状（torus / sphere / box…）只是多一批，层数再多也不涨。 */
+const crownMesh = { cur: null, list: [] };
+
+/* 每个动态桶一份独立材质：合批靠 InstancedMesh，不靠共享材质，
+   这样重建时 dispose 掉旧材质不会误伤别人正在用的材质（v1 就是共享 HOUSE_MAT 又 dispose）。 */
+const instMat = () => new T.MeshStandardMaterial({ color: 0xffffff, roughness: .55, metalness: .05 });
+
+function dropMesh(bucket, list) {
+  if (!bucket.cur) return;
+  layer.remove(bucket.cur);
+  bucket.cur.geometry.dispose();
+  bucket.cur.material.dispose();
+  bucket.cur = null;
+  if (list) list.length = 0;
+}
+
+/* 多网格句柄：冠层一批不定几个 mesh，统一走这个 */
+function dropBucket(bucket) {
+  if (!bucket.list) return dropMesh(bucket);
+  for (const m of bucket.list) { layer.remove(m); m.geometry.dispose(); m.material.dispose(); }
+  bucket.list.length = 0;
+  bucket.cur = null;
+}
+
+/* 单位几何：尺寸全交给实例缩放，所以每种形状只建一次 -->
+   同形状的层无论多少都只有 1 个 drawcall。topRatio / seg 只对 cyl 生效。 */
+function unitGeo(geo, topRatio, seg) {
+  const n = seg || 10;
+  const tr = topRatio == null ? 0.84 : topRatio;
+  switch (geo) {
+    case 'box':    return new T.BoxGeometry(1, 1, 1);
+    case 'cone':   return new T.ConeGeometry(0.5, 1, n);
+    case 'sphere': return new T.SphereGeometry(0.5, Math.max(8, n), Math.max(6, Math.round(n * 0.7)));
+    case 'torus':  return new T.TorusGeometry(0.35, 0.15, 8, Math.max(8, n * 2));  // 外径 = 1
+    default:       return new T.CylinderGeometry(0.5, 0.5 * tr, 1, n);
+  }
+}
+
+/* 建筑带夹在直路与名称卡之间，且各档进深不同（low .30 / mid .34 / station .22 / hotel .50），
+   所以不能统一按格心位移 —— 按「前脸对齐」反推中心，靠路那一面才是一条整齐的街。
+   冠层必须用同一档进深跟着移，否则会飘在楼顶外沿。 */
+function houseShift(t, depth) {
+  const d = (FRONT() + depth / 2) - (HALF - depthOf(t) / 2);
+  const s = outSign(t);
+  const horiz = (t.side === 'N' || t.side === 'S');
+  return horiz ? { dx: 0, dz: s * d } : { dx: s * d, dz: 0 };
+}
+
+function buildHouses() {
+  for (const m of houseMeshes) { layer.remove(m); m.geometry.dispose(); m.material.dispose(); }
+  houseMeshes.length = 0;
+
+  const buckets = new Map();                     // tier → [{t, off}]，位移等拿到该档进深后再算
+  for (const t of tiles) {
+    const cell = cellOf(t.i);
+    const st = M.modelsFor(cell.houses, cell.landmark, tileKind(t));
+    if (!st.count) continue;
+    const horiz = (t.side === 'N' || t.side === 'S');        // 南北边：长边沿 x
+    const half = (horiz ? t.w : t.d) / 2 - 0.12;
+    /* 1 个居中；2 个 ±0.55half；3 个（铁路扩能满级）±0.85half。间距按格宽推，不写死 */
+    const spread = half * (st.count >= 3 ? 0.85 : 0.55);
+    if (!buckets.has(st.tier)) buckets.set(st.tier, []);
+    const arr = buckets.get(st.tier);
+    for (let k = 0; k < st.count; k++) {
+      const off = st.count === 1 ? 0 : -spread + 2 * spread * k / (st.count - 1);
+      arr.push({ t, off });
+    }
+  }
+
+  for (const [tier, slots] of buckets) {
+    const desc = tier === 'station' ? M.Models.get('station') : M.Models.get('house', tier);
+    for (const part of M.Models.partsOf(desc)) {
+      const mesh = new T.InstancedMesh(partGeo(part), instMat(), slots.length);
+      mesh.castShadow = !!desc.castShadow;
+      mesh.receiveShadow = true;
+      slots.forEach((s, k) => {
+        const horiz = (s.t.side === 'N' || s.t.side === 'S');
+        const sh = houseShift(s.t, desc.size[2]);          // 四条边的位移方向不同，逐格算
+        /* part.pos 是「部件中心相对地块顶面」的偏移，单部件自动落到 size/2 */
+        mtx.compose(vp.set(s.t.cx + (horiz ? s.off : 0) + sh.dx,
+                           TILE_TOP + part.pos[1],
+                           s.t.cz + (horiz ? 0 : s.off) + sh.dz),
+          qt.identity(), vs.set(1, 1, 1));
+        mesh.setMatrixAt(k, mtx);
+        mesh.setColorAt(k, col.set(part.color === 'self' ? '#ffffff' : part.color));
+      });
+      mesh.instanceColor.needsUpdate = true;
+      layer.add(mesh);
+      houseMeshes.push(mesh);
+    }
+  }
+}
+
+/* 地标冠层：全部层级合成**一个** InstancedMesh（1 drawcall）。
+   几何用一个单位柱（直径 1、高 1），每层的粗细/高度全靠实例缩放 ——
+   所以「加一层」不增加 drawcall，层数上限 30 也不会炸。 */
+function buildCrown() {
+  dropBucket(crownMesh);
+  /* 按 (geo, topRatio, seg) 分组：契约说这层是什么形状，就往对应桶里塞。
+     默认三部分都是 cyl/0.84/10 → 只有 1 个桶 → 仍是 1 drawcall。 */
+  const groups = new Map();
+  for (const t of tiles) {
+    const cell = cellOf(t.i);
+    const st = M.modelsFor(cell.houses, cell.landmark, tileKind(t));
+    if (!st.crown) continue;
+    const desc = st.tier === 'empty' ? null
+      : (st.tier === 'station' ? M.Models.get('station') : M.Models.get('house', st.tier));
+    const dep = desc ? desc.size[2] : 0.34;                  // 空地只有基座（0.34 见方）
+    const top = TILE_TOP + (desc ? desc.size[1] : 0);        // 踩在建筑包围盒顶上
+    const sh = houseShift(t, dep);                           // 楼移了，冠层必须跟着移
+    for (const L of M.crownLayers(st.crown, { base: st.crownBase })) {
+      const key = `${L.geo}|${L.topRatio}|${L.seg}`;
+      if (!groups.has(key)) groups.set(key, { geo: L.geo, tr: L.topRatio, seg: L.seg, items: [] });
+      groups.get(key).items.push({ x: t.cx + sh.dx, z: t.cz + sh.dz, y: top + L.y, size: L.size, color: L.color });
+    }
+  }
+
+  for (const g of groups.values()) {
+    const mesh = new T.InstancedMesh(unitGeo(g.geo, g.tr, g.seg), instMat(), g.items.length);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    g.items.forEach((it, k) => {
+      mtx.compose(vp.set(it.x, it.y, it.z), qt.identity(), vs.set(it.size[0], it.size[1], it.size[2]));
+      mesh.setMatrixAt(k, mtx);
+      mesh.setColorAt(k, col.set(it.color));
+    });
+    mesh.instanceColor.needsUpdate = true;
+    layer.add(mesh);
+    crownMesh.list.push(mesh);
+  }
+  crownMesh.cur = crownMesh.list[0] || null;   // 兼容旧句柄
+}
+
+/* 归属标记：**暂时留空**（用户要求先删掉内嵌描边，做法后面再定）。
+   buildOwners() 与 FRAME 参数整块移除；rebuildAll 不再调用它。
+   归属数据仍在 state 里（cellOf(t.i).owner），HUD 的「xx/28 格有主」照旧统计，
+   等归属的视觉方案定了一起补 —— 候选：门前地垫 / 院墙小旗 / 地契卡立牌。 */
+
+function rebuildAll() {
+  buildHouses();
+  buildCrown();
+  buildTokens();
+  renderer.shadowMap.needsUpdate = true;
+  applyCam(); renderer.render(scene, cam); stat();
+}
+
+buildHouses();
+buildCrown();
+
+/* 调参用：路宽 / 色带位置一动，整盘都要重排（色带、名称、建筑、冠层、泊位、棋子） */
+function relayout() {
+  syncScene();          // register 换的是新对象，必须重新取缓存，否则页面还在用旧参数
+  layoutTiles();
+  buildNames();
+  rebuildRoads();
+  buildHouses();
+  buildCrown();
+  buildTokens();
+  renderer.shadowMap.needsUpdate = true;
+  applyCam(); renderer.render(scene, cam); stat();
+}
+
+/* ============================================================
+   5.3 四条直路 + 中央广场
+   ------------------------------------------------------------
+   路穿过地块，但只穿 4 条直边：每条长 9.00（9 个边格 × 1.00），
+   两端正好停在地块内侧面 ±4.50 —— 四个拐角**不铺沥青**（角格是街口）。
+   沥青 / 路缘 / 中央虚线全部是同一套薄片，共用一个 InstancedMesh + instanceColor → 1 drawcall。
+   路面必须贴在地块顶面（TILE_TOP）：放到 Y0 会被 0.18 厚的地块整块吞掉（实测只剩几条黑缝）。
+   ============================================================ */
+
+/* 广场铺装：程序化方砖网格。纯色大平面在透视下就是一块黑洞，
+   加一层 0.5 单位的砖缝，深度和尺度立刻读得出来（1 张 64px canvas，成本 0）。 */
+function gridTexture(base, line, size, step) {
+  const cv = document.createElement('canvas');
+  const px = SC.plaza.gridPx;
+  cv.width = cv.height = px;
+  const g = cv.getContext('2d');
+  g.fillStyle = base; g.fillRect(0, 0, px, px);
+  g.strokeStyle = line; g.lineWidth = SC.plaza.linePx;
+  g.strokeRect(0, 0, px, px);
+  const tex = new T.CanvasTexture(cv);
+  tex.colorSpace = T.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = T.RepeatWrapping;
+  tex.anisotropy = 8;
+  tex.repeat.set(size / step, size / step);
+  return tex;
+}
+
+/* 单个基本体；复合部件的每一项与「单部件模型」走同一个函数 */
+function partGeo(p) {
+  const w = p.size[0], h = p.size[1], d = p.size[2] == null ? p.size[0] : p.size[2];
+  switch (p.geo) {
+    case 'cyl':    return new T.CylinderGeometry(w / 2, w / 2, h, 14);
+    case 'cone':   return new T.ConeGeometry(w / 2, h, 14);
+    case 'sphere': return new T.SphereGeometry(w / 2, 14, 10);
+    default:       return new T.BoxGeometry(w, h, d);
+  }
+}
+
+const roadMeshes = [];
+let plazaMesh = null;
+
+function rebuildRoads() {
+  for (const m of roadMeshes) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }
+  roadMeshes.length = 0;
+
+  const L = ROAD.straightTiles * U;      // 9.00；半长 4.50 == INNER，正好止于角格内侧面
+  const half = L / 2;
+  const c = ROAD_C();                    // 4.79 路中心 = 泊位
+  const y = TILE_TOP + ROAD.yOffset;
+  const items = [];
+
+  for (const s of [-1, 1]) {
+    /* 南北边（沿 x）与东西边（沿 z）各一条 */
+    items.push({ x: 0, z: s * c, w: L, d: ROAD.width, y, color: ROAD.color });
+    items.push({ x: s * c, z: 0, w: ROAD.width, d: L, y, color: ROAD.color });
+    /* 路缘：画在路面内部两侧，不额外占深度 */
+    for (const k of [-1, 1]) {
+      const off = k * (ROAD.width / 2 - ROAD.curb / 2);
+      items.push({ x: 0, z: s * c + off, w: L, d: ROAD.curb, y: y + ROAD.curbLift, color: ROAD.curbColor });
+      items.push({ x: s * c + off, z: 0, w: ROAD.curb, d: L, y: y + ROAD.curbLift, color: ROAD.curbColor });
+    }
+    /* 中央虚线：每格一段，步长 = 格宽 1.00，正好落在 9 个边格中心 */
+    for (let k = 0; k < ROAD.straightTiles; k++) {
+      const q = -half + U / 2 + k * U;   // -4 … 4
+      items.push({ x: q, z: s * c, w: ROAD.laneLen, d: ROAD.lane, y: y + ROAD.laneLift, color: ROAD.laneColor });
+      items.push({ x: s * c, z: q, w: ROAD.lane, d: ROAD.laneLen, y: y + ROAD.laneLift, color: ROAD.laneColor });
+    }
+  }
+
+  /* 一个平面几何装全部薄片：靠实例缩放 + instanceColor 区分沥青 / 路缘 / 虚线 */
+  const mesh = new T.InstancedMesh(new T.PlaneGeometry(1, 1),
+    new T.MeshStandardMaterial({ color: 0xffffff, roughness: ROAD.roughness, metalness: 0 }), items.length);
+  mesh.receiveShadow = true;
+  qt.setFromEuler(new T.Euler(-Math.PI / 2, 0, 0));      // 平放：局部 x→世界 x，局部 y→世界 -z
+  items.forEach((it, k) => {
+    mtx.compose(vp.set(it.x, it.y, it.z), qt, vs.set(it.w, it.d, 1));
+    mesh.setMatrixAt(k, mtx);
+    mesh.setColorAt(k, col.set(it.color));
+  });
+  mesh.instanceColor.needsUpdate = true;
+  scene.add(mesh);
+  roadMeshes.push(mesh);
+
+  /* 中央广场：铺满 ±4.50（与地块内侧面严丝合缝），只比地块顶面低 14mm ——
+     两者齐平之后，「路穿过地块 → 到拐角中断 → 中央广场」才是同一块地坪。 */
+  if (plazaMesh) {
+    scene.remove(plazaMesh);
+    plazaMesh.geometry.dispose();
+    if (plazaMesh.material.map) plazaMesh.material.map.dispose();
+    plazaMesh.material.dispose();
+  }
+  const PS = 2 * INNER + SC.plaza.oversize;   // 9.07：多盖 35mm，吃掉广场与地块之间的缝
+  plazaMesh = new T.Mesh(new T.PlaneGeometry(PS, PS),
+    new T.MeshStandardMaterial({ color: 0xffffff, roughness: .95, metalness: 0,
+      map: gridTexture(SC.plaza.base, SC.plaza.line, PS, SC.plaza.step) }));
+  plazaMesh.rotation.x = -Math.PI / 2;
+  plazaMesh.position.y = TILE_TOP + SC.plaza.yOffset;   // 与地块顶面几乎齐平，只差 5mm
+  plazaMesh.receiveShadow = true;
+  scene.add(plazaMesh);
+
+  renderer.shadowMap.needsUpdate = true;
+}
+
+/* ---------- 5.4 棋子：位置直接读 state.players[].pos，停在自家门口的路上 ---------- */
+
+/* 路网锚点：直路中心线（4.79）上的落点。四边是直角，拐角点 = (±4.79, ±4.79)。
+   S3 的走格动画沿这条直角环插值；关掉泊位时棋子也退回这里。 */
+function trackAnchor(i) {
+  const t = tiles[i];
+  const c = ROAD_C();
+  const s = outSign(t);
+  if (t.data.t === 'corner') {
+    const sx = t.cx > 0 ? 1 : -1, sz = t.cz > 0 ? 1 : -1;
+    return { x: sx * c, z: sz * c, tx: 1, tz: 0 };
+  }
+  return (t.side === 'N' || t.side === 'S')
+    ? { x: t.cx, z: s * c, tx: 1, tz: 0 }
+    : { x: s * c, z: t.cz, tx: 0, tz: 1 };
+}
+
+/* ---------- 5.4a 泊位：把「走」与「停」拆开 ----------
+   路穿过地块之后，棋子直接停在自家门前那条路上 —— 不再有「内圈环道」这个中间层：
+     · 36 个边格：泊位 = 路中心线，半径 4.79，相邻间距 = 格距 1.00，站在自家门前的沥青上
+     · 4 个角格：直接落在**地块正中间**（1.55² 的空面），不垫圆台 ——
+       拐角没有路，就不该有「站位」这种交通设施，棋子往格心一放最干净
+   pos 仍是唯一真相，规则层零改动。 */
+const BERTH = { on: true };
+
+function berthPoint(i) {
+  const t = tiles[i];
+  const c = ROAD_C();
+  const s = outSign(t);
+  if (t.data.t === 'corner') {
+    /* 角格：格心落地。多子时沿 z 排两排（square 格，横竖都够 1.55） */
+    return { x: t.cx, z: t.cz, y: TILE_TOP + SC.berth.yOffset,
+             tx: 1, tz: 0, nx: 0, nz: 1, on: 'tile' };
+  }
+  const y = TILE_TOP + SC.berth.yOffset;   // 站路面（路面贴在地块顶面 + ROAD.yOffset）
+  const horiz = (t.side === 'N' || t.side === 'S');
+  const nx = horiz ? 0 : s;              // 外法线 = 从棋盘中心指向地块
+  const nz = horiz ? s : 0;
+  return horiz
+    ? { x: t.cx, z: s * c, y, tx: 1, tz: 0, nx, nz, on: 'road' }
+    : { x: s * c, z: t.cz, y, tx: 0, tz: 1, nx, nz, on: 'road' };
+}
+
+const tokenMeshes = [];
+
+function buildTokens() {
+  for (const m of tokenMeshes) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }
+  tokenMeshes.length = 0;
+  const roster = (ST.players || []).filter(p => p.pos != null);
+  if (!roster.length) return;
+
+  const desc = M.Models.get('token');
+  const parts = M.Models.partsOf(desc);          // 单部件 / 复合部件抹平成一串 part
+  const step = (desc.size[0] || 0.2) * SC.berth.stepFactor;
+
+  const byPos = new Map();
+  for (const p of roster) {
+    if (!byPos.has(p.pos)) byPos.set(p.pos, []);
+    byPos.get(p.pos).push(p);
+  }
+
+  /* 落座：同格多子在泊位内铺开。1 排最多 5 枚，再多转 2 排。
+     边格受路面进深 0.54 限制，两排以泊位中心对称铺；角格是 1.55² 的格心，
+     可用宽度 0.92、行距 0.30，比路边宽松一档。 */
+  const seats = [];
+  for (const [pos, list] of byPos) {
+    const a = BERTH.on ? berthPoint(pos)
+      : Object.assign(trackAnchor(pos), { y: TILE_TOP + SC.berth.yOffset, nx: 0, nz: 0, on: 'road' });
+    const rows = list.length > SC.berth.rowsAfter ? 2 : 1;
+    const cols = Math.ceil(list.length / rows);
+    const seatSpec = a.on === 'tile' ? SC.berth.corner : SC.berth.road;
+    const capW = seatSpec.capW, rowGap = seatSpec.rowGap;
+    const st = cols > 1 ? Math.min(step, capW / (cols - 1)) : step;
+    list.forEach((pl, j) => {
+      const r = Math.floor(j / cols), c = j % cols;
+      const inRow = Math.min(cols, list.length - r * cols);
+      const off = (c - (inRow - 1) / 2) * st;
+      const dep = (r - (rows - 1) / 2) * rowGap;
+      seats.push({ x: a.x + a.tx * off - a.nx * dep, z: a.z + a.tz * off - a.nz * dep, y: a.y, pl });
+    });
+  }
+
+  for (const part of parts) {
+    const mesh = new T.InstancedMesh(partGeo(part),
+      new T.MeshStandardMaterial({ color: 0xffffff, roughness: .42, metalness: .12 }),
+      seats.length);
+    mesh.castShadow = !!desc.castShadow;
+
+    seats.forEach((s, k) => {
+      mtx.compose(
+        vp.set(s.x + part.pos[0], s.y + part.pos[1], s.z + part.pos[2]),
+        qt.identity(), vs.set(1, 1, 1));
+      mesh.setMatrixAt(k, mtx);
+      mesh.setColorAt(k, col.set(part.color === 'self' ? (s.pl.color || '#ffffff') : (part.color || '#ffffff')));
+    });
+    mesh.instanceColor.needsUpdate = true;
+    scene.add(mesh);
+    tokenMeshes.push(mesh);
+  }
+}
+rebuildRoads();
+buildTokens();
+
+/* ============================================================
+   6. 自由镜头（球坐标，与 S1 同一套）
+   ============================================================ */
+const LIM = { d: [4, 46], el: [0.14, 1.36] };
+
+function presetView() {
+  const wide = innerWidth >= innerHeight * 1.05;
+  return wide
+    ? { d: 13.4, el: 0.78, az: Math.PI, tx: 0, ty: 0.82, tz: 0 }
+    : { d: 22.0, el: 0.92, az: Math.PI, tx: 0, ty: 0.62, tz: 0 };
+  /* 竖屏 aspect 0.462 → 横向半角只有 0.30；12.1 单位宽的棋盘必须 d≈21 才装得下，
+     整盘可见就必然小（1 格≈28px）。要看清细节靠捏合放大，这与 level-ladder 的结论一致。 */
+}
+let view = presetView();
+
+function applyCam() {
+  const ce = Math.cos(view.el);
+  cam.position.set(
+    view.tx + Math.sin(view.az) * ce * view.d,
+    view.ty + Math.sin(view.el) * view.d,
+    view.tz + Math.cos(view.az) * ce * view.d
+  );
+  cam.lookAt(view.tx, view.ty, view.tz);
+  scene.fog.near = view.d * 1.5;
+  scene.fog.far  = view.d * 4.0;
+}
+
+let raf = 0;
+function draw() {
+  applyCam();
+  renderer.render(scene, cam);
+}
+function requestRender() {
+  if (!raf) raf = requestAnimationFrame(() => { raf = 0; draw(); });
+}
+
+/* ---------- 交互 ---------- */
+const el = canvas;
+const HFOV = () => Math.tan(cam.fov * Math.PI / 360);
+let drag = null;
+
+function panBy(dx, dy) {
+  const k = view.d * 2 * HFOV() / innerHeight;
+  const sa = Math.sin(view.az), ca = Math.cos(view.az);
+  view.tx += (-ca * dx - sa * dy) * k;
+  view.tz += ( sa * dx - ca * dy) * k;
+}
+
+el.addEventListener('pointerdown', e => {
+  el.setPointerCapture(e.pointerId);
+  drag = { mode: (e.button === 2 || e.ctrlKey) ? 'pan' : 'rot', x: e.clientX, y: e.clientY };
+});
+el.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.mode === 'rot') {
+    view.az -= dx * 0.005;
+    view.el = Math.min(LIM.el[1], Math.max(LIM.el[0], view.el - dy * 0.005));
+  } else panBy(dx, dy);
+  requestRender();
+});
+addEventListener('pointerup',     () => { drag = null; });
+addEventListener('pointercancel', () => { drag = null; });
+el.addEventListener('contextmenu', e => e.preventDefault());
+
+el.addEventListener('wheel', e => {
+  e.preventDefault();
+  view.d = Math.min(LIM.d[1], Math.max(LIM.d[0], view.d * (e.deltaY > 0 ? 1.12 : 0.89)));
+  requestRender();
+}, { passive: false });
+
+let pinch = null;
+el.addEventListener('touchstart', e => {
+  if (e.touches.length === 2) {
+    const [a, b] = e.touches;
+    pinch = { d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+              mx: (a.clientX + b.clientX) / 2, my: (a.clientY + b.clientY) / 2 };
+    drag = null;
+  }
+}, { passive: true });
+el.addEventListener('touchmove', e => {
+  if (!pinch || e.touches.length !== 2) return;
+  e.preventDefault();
+  const [a, b] = e.touches;
+  const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+  const mx = (a.clientX + b.clientX) / 2, my = (a.clientY + b.clientY) / 2;
+  view.d = Math.min(LIM.d[1], Math.max(LIM.d[0], view.d * pinch.d / Math.max(d, 1)));
+  panBy(mx - pinch.mx, my - pinch.my);
+  pinch = { d, mx, my };
+  requestRender();
+}, { passive: false });
+addEventListener('touchend', () => { pinch = null; });
+el.addEventListener('dblclick', e => { e.preventDefault(); resetView(); });
+document.getElementById('btnReset').addEventListener('click', () => resetView());
+
+function resetView() { view = presetView(); requestRender(); }
+
+/* ============================================================
+   8. 尺寸 / 成本 / 启动
+   ============================================================ */
+const hud = document.getElementById('hud');
+const OWN_IDX = tiles.filter(t => t.data.g || t.data.k).map(t => t.i);   // 28 个可持有格
+
+function stat() {
+  let empty = 0, low1 = 0, low2 = 0, mid1 = 0, mid2 = 0, hotel = 0, stations = 0;
+  let owned = 0, mortgaged = 0, lmkTiles = 0, lmkLayers = 0;
+  for (const t of tiles) {
+    const c = cellOf(t.i);
+    if (c.owner != null) owned++;
+    if (c.mortgaged) mortgaged++;
+    if (c.landmark > 0) { lmkTiles++; lmkLayers += c.landmark; }
+    const kind = tileKind(t);
+    if (kind === 'property') {
+      if (c.houses === 0) empty++;
+      else if (c.houses === 1) low1++;
+      else if (c.houses === 2) low2++;
+      else if (c.houses === 3) mid1++;
+      else if (c.houses === 4) mid2++;
+      else hotel++;
+    } else if (kind !== 'other' && c.houses > 0) stations += c.houses;
+  }
+  const tri = renderer.info.render.triangles;
+  const dc  = renderer.info.render.calls;
+  hud.innerHTML =
+    `<b>40 格 · 真 state 形状（${ST.players.length} 人 · ${owned}/${OWN_IDX.length} 格有主）</b>\n` +
+    `道路 四条直路穿边格（拐角中断）· 路面 ${ROAD.width.toFixed(2)}\n` +
+    `drawcall ${dc} · 三角形 ${tri.toLocaleString()}\n` +
+    `旅馆 ${hotel} · 地标 ${lmkTiles} 格/${lmkLayers} 层 · 抵押 ${mortgaged}\n` +
+    `low 1/2 ${low1}/${low2} · mid 1/2 ${mid1}/${mid2} · 空地 ${empty}\n` +
+    `扩能/扩容单元 ${stations} 个 · 棋子 ${ST.players.length} 枚`;
+}
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  cam.aspect = innerWidth / innerHeight;
+  cam.updateProjectionMatrix();
+  draw();
+}
+
+addEventListener('resize', () => { view = presetView(); resize(); });
+
+/* 首帧：烘阴影 → 渲染 → 报成本 */
+renderer.shadowMap.needsUpdate = true;
+resize();
+stat();
+
+/* 测试口（headless 用，rAF 在无 BeginFrame 时不跑） */
+function poke() {
+  renderer.shadowMap.needsUpdate = true;
+  applyCam(); renderer.render(scene, cam); stat();
+}
+
+window.__MPB = {
+  scene, renderer, cam, models: M,
+  view: () => view, resetView, requestRender,
+  renderNow: () => { applyCam(); renderer.render(scene, cam); stat(); },
+
+  /* ---- 真 state 接口：唯一的数据入口，形状与服务端快照一致 ---- */
+  state: () => JSON.parse(JSON.stringify(ST)),
+  setState: (s) => { ST = normalizeState(s); rebuildAll(); },
+  /* 单字段补丁：__MPB.setCell(1, {houses:5, landmark:2}) */
+  setCell: (i, patch) => { Object.assign(ST.board[i], patch); rebuildAll(); },
+  /* 批量：__MPB.setCells({1:{houses:5}, 3:{landmark:3}}) */
+  setCells: (map) => {
+    for (const k in map) Object.assign(ST.board[+k], map[k]);
+    rebuildAll();
+  },
+  /* 兼容旧调试口 */
+  setHouses: (map) => {
+    for (const k in map) ST.board[+k].houses = map[k] | 0;
+    rebuildAll();
+  },
+  setLandmark: (map) => {
+    for (const k in map) ST.board[+k].landmark = map[k] | 0;
+    rebuildAll();
+  },
+  /* 换棋子验收：__MPB.setPlayers([{id:'x',color:'#e24b4a',pos:0}]) —— 同 pos 自动错开 */
+  setPlayers: (list) => { ST.players = normalizeState({ board: ST.board, players: list }).players; rebuildAll(); },
+
+  /* ---- 场景调参（v2.2：参数全在契约里，register 后整盘重排） ----
+     __MPB.setRoad({width:.62,color:'#2f3a49'}) / __MPB.setScene({band:{inset:.12}})
+     旧口 setRoad({bandInset}) 仍可用，内部映射到 scene.band.inset。 */
+  setRoad: (patch) => {
+    const p = { ...(patch || {}) };
+    if (p.bandInset != null) {
+      M.Models.register('scene', { band: { inset: p.bandInset } });
+      delete p.bandInset;
+    }
+    if (Object.keys(p).length) M.Models.register('track', p);
+    relayout();
+    return { ...M.Models.get('track'), bandInset: M.Models.get('scene').band.inset };
+  },
+  road: () => ({ ...ROAD, bandInset: SC.band.inset,
+                 inR: +ROAD_IN().toFixed(3), outR: +ROAD_OUT().toFixed(3),
+                 bandR: +BAND_C().toFixed(3), front: +FRONT().toFixed(3) }),
+  setScene: (patch) => { M.Models.register('scene', patch || {}); relayout(); return { ...M.Models.get('scene') }; },
+  /* 注意别叫 scene —— 上面 __MPB.scene 是 Three.js 场景对象，同名会把它覆盖掉 */
+  sceneCfg: () => JSON.parse(JSON.stringify(M.Models.get('scene'))),
+  trackCfg: () => ({ ...M.Models.get('track') }),
+  /* 换模型验收：setModel('crown', {ring:{...}}) 只重建模型；
+     setModel('track'|'scene', ...) 是场景参数，必须整盘重排。 */
+  setModel: (key, patch) => {
+    M.Models.register(key, patch);
+    (key === 'track' || key === 'scene') ? relayout() : rebuildAll();
+  },
+
+  /* 路网：__MPB.roadNet() → 四条直路的长度 / 位置 / 拐角缺口，验收用 */
+  roadNet: () => ({ straightTiles: ROAD.straightTiles,
+                    length: +(ROAD.straightTiles * U).toFixed(3),
+                    half: +(ROAD.straightTiles * U / 2).toFixed(3),
+                    center: +ROAD_C().toFixed(3),
+                    inner: +ROAD_IN().toFixed(3), outer: +ROAD_OUT().toFixed(3),
+                    corners: ROAD.corners }),
+  /* 调试跑道落点：__MPB.anchors() → 40 个 {i,name,x,z} */
+  anchors: () => tiles.map((t) => ({ i: t.i, name: t.data.n, ...trackAnchor(t.i) })),
+  /* 布局自查：__MPB.layout() → 每格「路 / 建筑前脸 / 名称卡」三段半径 + 卡片是否落在自家格内
+     不变量：nameOnTile 全 true、front < bandR[0]、bandR[1] < 6.05（外沿） */
+  layout: () => tiles.map((t) => {
+    const b = t.name;
+    const horiz = (t.side === 'N' || t.side === 'S');
+    const d = Math.abs(horiz ? b.cz : b.cx);
+    return {
+      i: t.i, name: t.data.n, side: t.side, corner: t.data.t === 'corner',
+      nameOnTile: Math.abs(b.cx - t.cx) <= t.w / 2 + 1e-6 && Math.abs(b.cz - t.cz) <= t.d / 2 + 1e-6,
+      nameR: +d.toFixed(3),
+      bandR: [+(d - BAND_D / 2).toFixed(3), +(d + BAND_D / 2).toFixed(3)],
+      roadR: [+ROAD_IN().toFixed(3), +ROAD_OUT().toFixed(3)],
+      front: +FRONT().toFixed(3)
+    };
+  }),
+  /* 泊位：__MPB.berths() / __MPB.berthAudit() / __MPB.setBerth(false) 对照旧锚点 */
+  berths: () => tiles.map((t) => ({ i: t.i, name: t.data.n, ...berthPoint(t.i) })),
+  setBerth: (on) => { BERTH.on = !!on; buildTokens(); poke(); },
+  berthAudit: () => {
+    const near = (P) => {
+      let min = Infinity, at = null;
+      for (let i = 0; i < P.length; i++) for (let j = i + 1; j < P.length; j++) {
+        const d = Math.hypot(P[i].x - P[j].x, P[i].z - P[j].z);
+        if (d < min) { min = d; at = [i, j, tiles[i].data.n, tiles[j].data.n]; }
+      }
+      return { gap: +min.toFixed(3), at };
+    };
+    const P = tiles.map(t => berthPoint(t.i));
+    const Q = tiles.map(t => trackAnchor(t.i));
+    /* 泊位离自家格心 vs 离最近邻格心：判「站错门」 */
+    const wrong = P.map((p, i) => {
+      let best = Infinity, who = -1;
+      for (const t of tiles) {
+        const d = Math.hypot(p.x - t.cx, p.z - t.cz);
+        if (d < best) { best = d; who = t.i; }
+      }
+      return { i, name: tiles[i].data.n, nearestTile: who, nearestName: tiles[who].data.n, d: +best.toFixed(3) };
+    }).filter(r => r.nearestTile !== r.i);
+    return { berth: near(P), anchor: near(Q), wrongSide: wrong,
+             drawcall: renderer.info.render.calls, on: BERTH.on };
+  },
+  /* 当前每个有主格子的渲染判定（验收用，不必截图也能对） */
+  audit: () => tiles.map((t) => {
+    const c = cellOf(t.i);
+    const st = M.modelsFor(c.houses, c.landmark, tileKind(t));
+    return { i: t.i, name: t.data.n, kind: tileKind(t), owner: c.owner,
+             houses: c.houses, landmark: c.landmark, mortgaged: c.mortgaged,
+             cx: t.cx, cz: t.cz, side: t.side, w: t.w, d: t.d,
+             tier: st.tier, count: st.count, crown: st.crown,
+             crownUnits: st.crown ? M.crownLayers(st.crown, { base: st.crownBase }).length : 0 };
+  })
+};
+
+/* ============================================================
+   10.1 真实后端观战接线（本页专属；docs/ 预览版没有这一段）
+   用法：/board3d/?room=房号 —— 服务端 serialize() 快照经
+   normalizeState() 抹平后走 __MPB.setState()，渲染层零改动。
+   无 room 参数 = demo 预览，行为与 docs 版完全一致。
+   ============================================================ */
+const ROOM_ID = new URLSearchParams(location.search).get('room');
+const roomBar = document.createElement('div');
+roomBar.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:9;' +
+  'background:rgba(8,13,20,.78);border:1px solid rgba(120,160,220,.18);color:#dfe9f7;' +
+  'font:12px/1.5 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;' +
+  'padding:6px 14px;border-radius:9px;white-space:nowrap;pointer-events:none';
+document.body.appendChild(roomBar);
+function paintBar(txt, warn) {
+  roomBar.textContent = txt;
+  roomBar.style.borderColor = warn ? 'rgba(220,120,90,.55)' : 'rgba(120,160,220,.18)';
+}
+
+if (ROOM_ID) {
+  __MPB.setState({ board: [], players: [] });      // 观战模式先清盘，等首帧快照
+  paintBar(`连接中 · 房间 ${ROOM_ID} …`, true);
+  const sock = io({ reconnectionDelay: 600, reconnectionDelayMax: 4000 });
+  sock.on('connect', () => {
+    sock.emit('room:watch', { roomId: ROOM_ID, name: '3D 观战', emoji: '🎲' }, (res) => {
+      if (res && res.error) paintBar(`进房失败：${res.error}`, true);
+    });
+  });
+  sock.on('state', (s) => {
+    __MPB.setState(s);
+    window.__B3.lastRaw = s;                        // 验证用：收到的服务端原快照
+    window.__B3.lastStateAt = Date.now();
+    const cur = s.players && s.players[s.turnIndex];
+    const lastLog = (s.logs && s.logs.length) ? String(s.logs[s.logs.length - 1].text) : '';
+    const clip = lastLog.length > 26 ? lastLog.slice(0, 25) + '…' : lastLog;
+    paintBar(`房间 ${s.id} · 第 ${s.round} 回合` +
+             (cur && cur.name ? ` · 轮到 ${cur.name}` : '') +
+             (clip ? ` · ${clip}` : ''));
+  });
+  sock.on('disconnect', () => paintBar('连接断开，重连中…', true));
+  window.__B3 = { socket: sock, lastRaw: null, lastStateAt: 0 };   // 测试钩子
+} else {
+  paintBar('演示数据 · 加 ?room=房号 接入真实对局');
+}
+
+window.__MPB_DONE = true;
+</script>
+</body>
+</html>
