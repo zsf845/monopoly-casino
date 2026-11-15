@@ -293,6 +293,30 @@ app.get('/api/status', (req, res) => res.json(statusPayload(statusKeyOk(req.quer
 app.get('/healthz', (req, res) => res.json(statusPayload(false)));   // 探活不需要口令，永远脱敏
 app.get('/status', (req, res) => res.type('html').send(statusPage()));
 
+/* ============================================================
+   客户端排查日志（手机端黑屏时用）
+   页面把错误 / 里程碑 POST 上来，再 GET /api/clientlog 读回。
+   纯内存环形缓冲（最多 300 条），重启即清；只收诊断字段，不收业务数据。
+   ============================================================ */
+const CLIENT_LOGS = [];
+app.post('/api/clientlog', express.json({ limit: '32kb' }), (req, res) => {
+  const b = req.body || {};
+  CLIENT_LOGS.push({
+    at: new Date().toISOString(),
+    ip: String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').slice(0, 40),
+    kind: String(b.kind || '').slice(0, 24),
+    msg: String(b.msg || '').slice(0, 600),
+    url: String(b.url || '').slice(0, 200),
+    ua: String(b.ua || '').slice(0, 200),
+    webgl: b.webgl === true,
+    webgl2: b.webgl2 === true,
+    cookie: b.cookie !== false
+  });
+  if (CLIENT_LOGS.length > 300) CLIENT_LOGS.shift();
+  res.json({ ok: true, n: CLIENT_LOGS.length });
+});
+app.get('/api/clientlog', (req, res) => res.json(CLIENT_LOGS));
+
 /** @type {Map<string, Room>} */
 const rooms = new Map();
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
