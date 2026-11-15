@@ -974,11 +974,154 @@ function berthPoint(i) {
 
 const tokenMeshes = [];
 
+/* ---------- 5.4b 走格动画（S3） ----------
+   位置唯一真相仍是 state.players[].pos —— 这一层只管「怎么走过去」：
+   pos 变化 → 沿直角环的路心锚点逐格插值，末端落到泊位座位（多子错开的那一格）。
+   全部作用在 InstancedMesh 的**实例矩阵**上，与棋子造型无关：
+   register('token', …) 换任何模型（方块 / GLB / 复合部件），动画逻辑一行都不用改。
+   几个必须守住的边界：
+     · 传送（回起点 / 入狱 / 抽卡）不铺假路径 —— 位移 > maxStep 直接落位
+     · setState 每秒一次，重建时若该玩家还在走，接着走，不能跳回终点
+     · headless 没有 rAF，用 __MPB.animTick(ms) 手动推进（与浏览器同一套时钟） */
+const TOK = {
+  clock: 0, raf: 0, last: 0,
+  move: new Map(),        // pid -> {pts, seg, L, t0, dur, end, idx}
+  cur: new Map(),         // pid -> 当前渲染位置（跨 rebuild 保持连续）
+  prevPos: new Map(),     // pid -> 上一快照的 pos
+  seats: [],              // 实例下标 -> {pid, x, y, z}
+  parts: [],              // [{mesh, part}]
+  cfg: { step: 150, delay: 240, maxStep: 12, hop: 0.10, settle: 170 }
+};
+
+const easeInOut = (u) => (u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2);
+
+/* 路心锚点 → 路径点；起点用「当前渲染位置」，终点用「泊位座位」
+   拐角格不铺沥青，中间经过拐角时走**路心拐点**（±4.79）而不是格心，
+   这样转角是沿直角环拐过去的，不会斜着切进地块。 */
+function tokenPath(fromPos, toPos, startPt, endPt) {
+  const N = tiles.length;
+  const pts = [{ x: startPt.x, y: startPt.y, z: startPt.z }];
+  const delta = ((toPos - fromPos) % N + N) % N;
+  for (let k = 1; k < delta; k++) {
+    const idx = (fromPos + k) % N;
+    if (tiles[idx].data.t === 'corner') {
+      const a = trackAnchor(idx), b = berthPoint(idx);
+      pts.push({ x: a.x, y: b.y, z: a.z });
+    } else {
+      const a = berthPoint(idx);
+      pts.push({ x: a.x, y: a.y, z: a.z });
+    }
+  }
+  pts.push({ x: endPt.x, y: endPt.y, z: endPt.z });
+  const seg = [];
+  let L = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const d = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].z - pts[i - 1].z);
+    seg.push(d); L += d;
+  }
+  return { pts, seg, L };
+}
+
+/* 沿路径按弧长取点；每段内叠一个 sin 小跳，看起来是「一步一步迈」而不是滑冰 */
+function tokenSample(m, u) {
+  const pt = m.pts;
+  if (pt.length === 1 || !(m.L > 1e-4)) return Object.assign({}, pt[pt.length - 1]);
+  const target = Math.min(1, Math.max(0, u)) * m.L;
+  let acc = 0;
+  for (let i = 0; i < m.seg.length; i++) {
+    const d = m.seg[i];
+    if (acc + d >= target || i === m.seg.length - 1) {
+      const f = d > 1e-5 ? (target - acc) / d : 1;
+      const a = pt[i], b = pt[i + 1];
+      return {
+        x: a.x + (b.x - a.x) * f,
+        y: a.y + (b.y - a.y) * f + TOK.cfg.hop * Math.sin(Math.PI * Math.min(1, Math.max(0, f))),
+        z: a.z + (b.z - a.z) * f
+      };
+    }
+    acc += d;
+  }
+  return Object.assign({}, pt[pt.length - 1]);
+}
+
+function evalMotion(m) {
+  const t = (TOK.clock - m.t0) / m.dur;
+  if (t <= 0) return tokenSample(m, 0);
+  if (t >= 1) return Object.assign({}, m.end);
+  return tokenSample(m, easeInOut(t));
+}
+
+/* 只改位置：每个部件各一个 InstancedMesh，同一实例下标共用同一个座位坐标 */
+function writeSeat(k, pos) {
+  for (const { mesh, part } of TOK.parts) {
+    mtx.compose(
+      vp.set(pos.x + part.pos[0], pos.y + part.pos[1], pos.z + part.pos[2]),
+      qt.identity(), vs.set(1, 1, 1));
+    mesh.setMatrixAt(k, mtx);
+  }
+}
+
+/* 推进一帧，返回是否还有人在走 */
+function tokenTick() {
+  if (!TOK.parts.length) { TOK.move.clear(); return false; }
+  let running = false;
+  TOK.move.forEach((m, pid) => {
+    const pos = evalMotion(m);
+    writeSeat(m.idx, pos);
+    TOK.cur.set(pid, pos);
+    if (TOK.clock >= m.t0 + m.dur) {
+      TOK.move.delete(pid);
+      TOK.cur.set(pid, Object.assign({}, m.end));
+      writeSeat(m.idx, m.end);
+    } else running = true;
+  });
+  for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
+  renderer.shadowMap.needsUpdate = true;
+  draw();
+  if (!running && TOK.watch) { clearTimeout(TOK.watch); TOK.watch = 0; }
+  return running;
+}
+
+function tokenLoop() {
+  TOK.raf = 0;
+  const now = performance.now();
+  const dt = TOK.last ? Math.min(64, now - TOK.last) : 16;
+  TOK.last = now;
+  TOK.clock += dt;
+  if (tokenTick()) TOK.raf = requestAnimationFrame(tokenLoop);
+  else TOK.last = 0;
+}
+/* 兜底落位：后台标签页 / 省电模式下 rAF 会被节流或停掉，
+   定时器保证棋子一定停在终点，不会卡在半路。正常前台时它只是空跑。 */
+function tokenFinish() {
+  if (!TOK.move.size) return;
+  TOK.move.forEach((m, pid) => { TOK.cur.set(pid, Object.assign({}, m.end)); writeSeat(m.idx, m.end); });
+  TOK.move.clear();
+  if (TOK.watch) { clearTimeout(TOK.watch); TOK.watch = 0; }
+  for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
+  renderer.shadowMap.needsUpdate = true;
+  draw();
+}
+
+function tokenKick() {
+  if (!TOK.move.size) return;
+  if (TOK.watch) clearTimeout(TOK.watch);
+  let remain = 0;
+  TOK.move.forEach((m) => { remain = Math.max(remain, m.t0 + m.dur - TOK.clock); });
+  TOK.watch = setTimeout(() => { TOK.watch = 0; tokenFinish(); }, remain + 260);
+  if (TOK.raf) return;
+  if (typeof requestAnimationFrame !== 'function') return;
+  TOK.last = 0;
+  TOK.raf = requestAnimationFrame(tokenLoop);
+}
+
 function buildTokens() {
   for (const m of tokenMeshes) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }
   tokenMeshes.length = 0;
+  TOK.parts.length = 0;
+  TOK.seats.length = 0;
   const roster = (ST.players || []).filter(p => p.pos != null);
-  if (!roster.length) return;
+  if (!roster.length) { TOK.move.clear(); TOK.cur.clear(); TOK.prevPos.clear(); return; }
 
   const desc = M.Models.get('token');
   const parts = M.Models.partsOf(desc);          // 单部件 / 复合部件抹平成一串 part
@@ -1016,18 +1159,76 @@ function buildTokens() {
       new T.MeshStandardMaterial({ color: 0xffffff, roughness: .42, metalness: .12 }),
       seats.length);
     mesh.castShadow = !!desc.castShadow;
-
+    mesh.instanceMatrix.setUsage(T.DynamicDrawUsage);   // 每帧改矩阵
     seats.forEach((s, k) => {
-      mtx.compose(
-        vp.set(s.x + part.pos[0], s.y + part.pos[1], s.z + part.pos[2]),
-        qt.identity(), vs.set(1, 1, 1));
-      mesh.setMatrixAt(k, mtx);
       mesh.setColorAt(k, col.set(part.color === 'self' ? (s.pl.color || '#ffffff') : (part.color || '#ffffff')));
     });
     mesh.instanceColor.needsUpdate = true;
     scene.add(mesh);
     tokenMeshes.push(mesh);
+    TOK.parts.push({ mesh, part });
   }
+
+  /* ---- 决定每个座位「是直接落位还是走过去」 ---- */
+  const seen = new Set();
+  seats.forEach((s, k) => {
+    const pid = s.pl.id;
+    seen.add(pid);
+    TOK.seats[k] = { pid, x: s.x, y: s.y, z: s.z };
+    const end = { x: s.x, y: s.y, z: s.z };
+    const prevPos = TOK.prevPos.get(pid);
+    const cur = TOK.cur.get(pid);
+    const active = TOK.move.get(pid);
+
+    if (active && prevPos === s.pl.pos) {         // 还在走，且目标没变 → 接着走
+      active.idx = k;
+      writeSeat(k, TOK.cur.get(pid) || end);
+      return;
+    }
+    if (!cur) {                                   // 首次出现：直接落位
+      TOK.move.delete(pid);
+      TOK.cur.set(pid, end);
+      writeSeat(k, end);
+      return;
+    }
+
+    const N = tiles.length;
+    const delta = prevPos == null ? 0 : ((s.pl.pos - prevPos) % N + N) % N;
+    if (delta > 0 && delta <= TOK.cfg.maxStep) {  // 正常走格
+      const path = tokenPath(prevPos, s.pl.pos, cur, end);
+      TOK.move.set(pid, {
+        ...path, end, idx: k, from: prevPos, to: s.pl.pos,
+        t0: TOK.clock + TOK.cfg.delay,
+        dur: Math.min(900, Math.max(220, TOK.cfg.step * delta))
+      });
+      writeSeat(k, cur);
+    } else if (delta > 0 || Math.hypot(cur.x - end.x, cur.z - end.z) > 0.02) {
+      /* 传送（位移过大）或同格重排（有人来/走）→ 短促归位，不铺路径 */
+      const path = { pts: [{ x: cur.x, y: cur.y, z: cur.z }, end], seg: [Math.hypot(cur.x - end.x, cur.z - end.z)], L: Math.hypot(cur.x - end.x, cur.z - end.z) };
+      if (path.L > 0.02 && delta === 0) {
+        TOK.move.set(pid, { ...path, end, idx: k, from: prevPos, to: s.pl.pos, t0: TOK.clock, dur: TOK.cfg.settle });
+      } else {
+        TOK.move.delete(pid);                     // 真传送：直接落地
+        TOK.cur.set(pid, end);
+        writeSeat(k, end);
+      }
+    } else {
+      TOK.move.delete(pid);
+      TOK.cur.set(pid, end);
+      writeSeat(k, end);
+    }
+  });
+
+  /* 离场玩家：清掉残留运动，免得回来时从旧位置起步 */
+  for (const pid of [...TOK.move.keys()]) if (!seen.has(pid)) TOK.move.delete(pid);
+  for (const pid of [...TOK.cur.keys()]) if (!seen.has(pid)) TOK.cur.delete(pid);
+  for (const p of roster) TOK.prevPos.set(p.id, p.pos);
+
+  for (const { mesh } of TOK.parts) {
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.computeBoundingSphere();
+  }
+  tokenKick();
 }
 rebuildRoads();
 buildTokens();
@@ -1046,12 +1247,23 @@ const DIE_PIPS = {
   4: [[0, 0], [2, 0], [0, 2], [2, 2]], 5: [[0, 0], [2, 0], [1, 1], [0, 2], [2, 2]],
   6: [[0, 0], [1, 0], [2, 0], [0, 2], [1, 2], [2, 2]]
 };
-/* 一张 canvas 出两张纹理：map（点漆 + 象牙白底色 + 微颗粒）与 bump（点坑高度）。
+/* 一张 canvas 出两张纹理：map（点漆 + 近白底色 + 微颗粒）与 bump（点坑高度）。
    真骰子的点是**凹进去灌漆**的，不是印上去的黑圆 —— 所以 map 里点带坑沿暗环、
-   坑底有明暗差，bump 里点是低洼，立体感交给光照去出，而不是靠画。 */
+   坑底有明暗差，bump 里点是低洼，立体感交给光照去出，而不是靠画。
+   v2.5 赌场骰：契约 face.red.values 列出的点数（1 / 4）用红漆灌坑，
+   坑壁受光侧 / 坑底暗色也要跟着换红，不能用全局的近黑。 */
 function dieFaceMaps(v, f) {
   const S = f.px, pips = DIE_PIPS[v] || [];
-  const cell = S / (f.cell || 4), r = S * (f.pipR || 0.076);
+  const r = S * (f.pipR || 0.076);
+  /* 点位布局（v2.6.1）：**以面中心为轴对称** —— 外两点中心距 = spread × 面宽，
+     中间一点在正中。旧的 cell 是「网格等分数」，cell≠4 时三档会歪到
+     0.29 / 0.59 / 0.88（第三档直接压上圆角带），所以换成对称公式。 */
+  const spread = f.spread == null ? 0.5 : f.spread;
+  const pipPos = (k) => S * (0.5 + (k - 1) * spread / 2);
+  const red = (f.red && (f.red.values || [1, 4]).indexOf(v) >= 0) ? f.red : null;
+  const ink = red ? red.ink : f.ink;
+  const inkEdge = red ? (red.inkEdge || red.ink) : (f.inkEdge || f.ink);
+  const inkDark = red ? (red.inkDark || '#0a0c11') : '#0a0c11';
 
   const cv = document.createElement('canvas');
   cv.width = cv.height = S;
@@ -1071,28 +1283,30 @@ function dieFaceMaps(v, f) {
 
   const pitW = r * (1 + (f.pit || 0));
   pips.forEach(([cx, cy]) => {
-    const x = cell * (cx + 1), y = cell * (cy + 1);
+    const x = pipPos(cx), y = pipPos(cy);
 
-    /* 坑沿：一圈比点大的暗影，让点「陷」下去 */
-    const ring = g.createRadialGradient(x, y, r * 0.55, x, y, pitW);
+    /* 坑沿：一圈贴着点的窄暗环，让点「陷」下去（v2.5：环宽收到 0.9r~1.2r，环越宽越糊） */
+    const ring = g.createRadialGradient(x, y, r * 0.90, x, y, pitW);
     ring.addColorStop(0, 'rgba(0,0,0,0)');
-    ring.addColorStop(0.62, 'rgba(22,24,30,0.5)');
+    ring.addColorStop(0.42, 'rgba(14,16,22,0.40)');
     ring.addColorStop(1, 'rgba(0,0,0,0)');
     g.fillStyle = ring;
     g.beginPath(); g.arc(x, y, pitW, 0, Math.PI * 2); g.fill();
 
-    /* 点漆：坑壁靠光一侧（左上）提亮一点，读起来是凹面而不是平面黑饼 */
-    const ink = g.createRadialGradient(x - r * 0.32, y - r * 0.32, r * 0.06, x, y, r);
-    ink.addColorStop(0, f.inkEdge || f.ink);
-    ink.addColorStop(0.5, f.ink);
-    ink.addColorStop(1, '#0a0c11');
-    g.fillStyle = ink;
+    /* 点漆：主体实色，只有坑壁受光侧（左上）一小圈提亮 —— 读起来是亮面凹坑
+       ⚠ 渐变变量不能叫 ink —— 会遮住外面的点漆颜色字符串（v2.5 并行改动引入的坑） */
+    const gInk = g.createRadialGradient(x - r * 0.32, y - r * 0.32, r * 0.06, x, y, r);
+    gInk.addColorStop(0, inkEdge);
+    gInk.addColorStop(0.18, ink);
+    gInk.addColorStop(0.82, ink);
+    gInk.addColorStop(1, inkDark);
+    g.fillStyle = gInk;
     g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
   });
 
   const map = new T.CanvasTexture(cv);
   map.colorSpace = T.SRGBColorSpace;      // 与现有图集同口径，避免过曝
-  map.anisotropy = 4;
+  map.anisotropy = 8;
 
   /* bump：白 = 高（骰面），黑 = 低（点坑）。坑壁要陡（0~0.8 都压在深黑、
      最后 20% 才爬回白），缓过渡会把「坑」糊成「浅盘」 */
@@ -1103,7 +1317,7 @@ function dieFaceMaps(v, f) {
     const bg = bv.getContext('2d');
     bg.fillStyle = '#ffffff'; bg.fillRect(0, 0, S, S);
     pips.forEach(([cx, cy]) => {
-      const x = cell * (cx + 1), y = cell * (cy + 1);
+      const x = pipPos(cx), y = pipPos(cy);
       const rg = bg.createRadialGradient(x, y, 0, x, y, r * 1.02);
       rg.addColorStop(0, '#000000');
       rg.addColorStop(0.8, '#080808');
@@ -1113,7 +1327,7 @@ function dieFaceMaps(v, f) {
     });
     bump = new T.CanvasTexture(bv);
     bump.colorSpace = T.NoColorSpace || '';   // 高度图不能走 sRGB
-    bump.anisotropy = 4;
+    bump.anisotropy = 8;
   }
 
   /* roughnessMap 因子图：骰面抛光（低）、点漆哑光（高）—— 高光避开点数，正是真骰子 */
@@ -1126,7 +1340,7 @@ function dieFaceMaps(v, f) {
     rgc.fillStyle = 'rgb(' + g8(f.rough.face) + ',' + g8(f.rough.face) + ',' + g8(f.rough.face) + ')';
     rgc.fillRect(0, 0, S, S);
     pips.forEach(([cx, cy]) => {
-      const x = cell * (cx + 1), y = cell * (cy + 1);
+      const x = pipPos(cx), y = pipPos(cy);
       const pf = f.rough.pip, ff = f.rough.face;
       const rg = rgc.createRadialGradient(x, y, 0, x, y, r * 1.05);
       rg.addColorStop(0, 'rgb(' + g8(pf) + ',' + g8(pf) + ',' + g8(pf) + ')');
@@ -1137,13 +1351,14 @@ function dieFaceMaps(v, f) {
     });
     rough = new T.CanvasTexture(rv);
     rough.colorSpace = T.NoColorSpace || '';
-    rough.anisotropy = 4;
+    rough.anisotropy = 8;
   }
   return { map, bump, rough };
 }
 
-/* 程序环境贴图（只挂骰子）：上亮下暗的室内梯度 + 两块顶灯光斑。
-   clearcoat 有东西可反才出「抛光」的光泽，否则只剩直射光的小亮点。 */
+/* 程序环境贴图（只挂骰子）：暗室 + 两块顶灯光斑。
+   v2.5 教训：中灰带的环境被 clearcoat 全反射会把灰蒙到点数上、糊掉坑沿 ——
+   所以整体压暗成「暗室 + 灯」，清漆只在灯位出小亮斑，其余地方保持贴图本色。 */
 let _diceEnv = null;
 function diceEnvMap() {
   if (_diceEnv) return _diceEnv;
@@ -1151,14 +1366,16 @@ function diceEnvMap() {
   cv.width = w; cv.height = h;
   const g = cv.getContext('2d');
   const grad = g.createLinearGradient(0, 0, 0, h);
-  grad.addColorStop(0, '#dfe6f2');
-  grad.addColorStop(0.45, '#46536f');
-  grad.addColorStop(1, '#0d111c');
+  grad.addColorStop(0, '#e9eff9');
+  grad.addColorStop(0.30, '#2a3244');
+  grad.addColorStop(0.70, '#0a0e18');
+  grad.addColorStop(1, '#05070c');
   g.fillStyle = grad; g.fillRect(0, 0, w, h);
-  [[0.22, 0.18, 90], [0.72, 0.14, 110]].forEach(([px, py, rr]) => {
+  [[0.22, 0.18, 70], [0.72, 0.14, 85]].forEach(([px, py, rr]) => {
     const spot = g.createRadialGradient(px * w, py * h, 0, px * w, py * h, rr);
-    spot.addColorStop(0, 'rgba(255,248,230,0.95)');
-    spot.addColorStop(1, 'rgba(255,248,230,0)');
+    spot.addColorStop(0, 'rgba(255,250,235,1)');
+    spot.addColorStop(0.5, 'rgba(255,250,235,0.55)');
+    spot.addColorStop(1, 'rgba(255,250,235,0)');
     g.fillStyle = spot;
     g.beginPath(); g.arc(px * w, py * h, rr, 0, Math.PI * 2); g.fill();
   });
@@ -1513,6 +1730,25 @@ window.__MPB = {
   scene, renderer, cam, models: M,
   view: () => view, resetView, requestRender,
   renderNow: () => { applyCam(); renderer.render(scene, cam); stat(); },
+
+  /* ---- 走格动画（S3）验收口：headless 没有 rAF，手动推时钟 ----
+     __MPB.animTick(30)  推进 30ms、渲染一帧，返回 {running, cur}
+     __MPB.animTo(1400)  一直推到走完（最多 600 步），返回步数 */
+  tokenState: () => ({
+    moving: [...TOK.move.keys()],
+    cur: [...TOK.cur.entries()].map(([id, p]) => ({ id, x: +p.x.toFixed(3), y: +p.y.toFixed(3), z: +p.z.toFixed(3) })),
+    seats: TOK.seats.map(s => s && { pid: s.pid, x: +s.x.toFixed(3), z: +s.z.toFixed(3) })
+  }),
+  animTick: (ms) => {
+    TOK.clock += ms == null ? 16 : ms;
+    return { running: tokenTick(), cur: [...TOK.cur.entries()].map(([id, p]) => ({ id, x: +p.x.toFixed(3), z: +p.z.toFixed(3) })) };
+  },
+  animTo: (maxMs) => {
+    const cap = maxMs == null ? 4000 : maxMs;
+    let t = 0, n = 0;
+    while (t < cap && n < 600) { TOK.clock += 16; t += 16; n++; if (!tokenTick()) break; }
+    return { steps: n, ms: t };
+  },
 
   /* ---- 真 state 接口：唯一的数据入口，形状与服务端快照一致 ---- */
   state: () => JSON.parse(JSON.stringify(ST)),

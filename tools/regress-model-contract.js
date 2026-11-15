@@ -349,7 +349,7 @@ ok('替换骰子 / 骰盘：只调 register，落点规则与 partsOf 形态不�
   M.Models.register('diceTray', { deckY: 0.22 });
   const d1 = M.Models.get('dice'), t1 = M.Models.get('diceTray');
   assert.strictEqual(d1.geo, 'sphere');
-  assert.strictEqual(d1.face.px, 256, '深合并保留未覆盖的点数参数');
+  assert.strictEqual(d1.face.px, 1024, '深合并保留未覆盖的点数参数（v2.5 贴图提到 1024）');
   assert.strictEqual(t1.parts.length, trayParts, '盘厚变化不动部件表');
   assert.ok(Math.abs(M.diceLayout()[0].y - (t1.yOffset + 0.22 + d1.lift + 0.45)) < 1e-9, '抬盘 → 骰子跟着抬高');
 
