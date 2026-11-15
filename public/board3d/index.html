@@ -990,7 +990,17 @@ const TOK = {
   prevPos: new Map(),     // pid -> 上一快照的 pos
   seats: [],              // 实例下标 -> {pid, x, y, z}
   parts: [],              // [{mesh, part}]
-  cfg: { step: 150, delay: 240, maxStep: 12, hop: 0.10, settle: 170 }
+  /* 节拍对齐 2D animateMove：它每格 `await sleep(HOP_MS=165)`，
+     棋子本身带 .16s ease 过渡 —— 即「一格 165ms、格内一次加减速」。
+     这里同样 165ms 一格，格内前 hopAir 走抛物线、余下落定，形成逐格顿挫。 */
+  cfg: {
+    hopStep: 165,           // 每格时长（= 2D HOP_MS）
+    hopAir: 0.72,           // 格内空中占比，剩下 28% 落定（约 46ms 的「哒」）
+    hopLift: 0.26,          // 跳跃抬升（棋子总高 0.38，一格 1.0）
+    delay: 240,             // 收到快照到起跳的缓冲
+    maxStep: 12,            // 位移超过它按传送处理（骰子最大 12）
+    settle: 170             // 同格重排的近距归位
+  }
 };
 
 const easeInOut = (u) => (u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2);
@@ -1022,8 +1032,8 @@ function tokenPath(fromPos, toPos, startPt, endPt) {
   return { pts, seg, L };
 }
 
-/* 沿路径按弧长取点；每段内叠一个 sin 小跳，看起来是「一步一步迈」而不是滑冰 */
-function tokenSample(m, u) {
+/* 沿路径按弧长平滑取点（只给「同格重排」这类近距归位用，不叠跳跃） */
+function tokenSlide(m, u) {
   const pt = m.pts;
   if (pt.length === 1 || !(m.L > 1e-4)) return Object.assign({}, pt[pt.length - 1]);
   const target = Math.min(1, Math.max(0, u)) * m.L;
@@ -1035,7 +1045,7 @@ function tokenSample(m, u) {
       const a = pt[i], b = pt[i + 1];
       return {
         x: a.x + (b.x - a.x) * f,
-        y: a.y + (b.y - a.y) * f + TOK.cfg.hop * Math.sin(Math.PI * Math.min(1, Math.max(0, f))),
+        y: a.y + (b.y - a.y) * f,
         z: a.z + (b.z - a.z) * f
       };
     }
@@ -1044,11 +1054,28 @@ function tokenSample(m, u) {
   return Object.assign({}, pt[pt.length - 1]);
 }
 
+/* 逐格跳跃：路径的每一段 = 一格，一段用 hopStep 毫秒走完。
+   段内前 hopAir 做抛物线（水平 easeOutQuad：起跳快、落地缓，与 2D 的 .16s ease 同手感），
+   余下时间棋子已经落在格上不动 —— 这就是「一格一格跳」的顿挫来源。
+   与旧的「整条路径一次 easeInOut」相比：中段不再 2 倍速划过，每格都自带起落。 */
 function evalMotion(m) {
-  const t = (TOK.clock - m.t0) / m.dur;
-  if (t <= 0) return tokenSample(m, 0);
-  if (t >= 1) return Object.assign({}, m.end);
-  return tokenSample(m, easeInOut(t));
+  const t = TOK.clock - m.t0;
+  if (t <= 0) return Object.assign({}, m.pts[0]);
+  if (m.mode === 'settle') {                       // 同格重排：平滑挪一小步，不跳
+    const u = t / m.dur;
+    return u >= 1 ? Object.assign({}, m.end) : tokenSlide(m, easeInOut(u));
+  }
+  const u = t / TOK.cfg.hopStep;                   // 已经走到第几格（浮点）
+  const i = Math.floor(u);
+  if (i >= m.seg.length) return Object.assign({}, m.end);
+  const f = Math.min(1, (u - i) / TOK.cfg.hopAir); // 格内空中进度
+  const e = 1 - (1 - f) * (1 - f);                 // easeOutQuad
+  const a = m.pts[i], b = m.pts[i + 1];
+  return {
+    x: a.x + (b.x - a.x) * e,
+    y: a.y + (b.y - a.y) * e + TOK.cfg.hopLift * Math.sin(Math.PI * f),
+    z: a.z + (b.z - a.z) * e
+  };
 }
 
 /* 只改位置：每个部件各一个 InstancedMesh，同一实例下标共用同一个座位坐标 */
@@ -1198,15 +1225,16 @@ function buildTokens() {
       const path = tokenPath(prevPos, s.pl.pos, cur, end);
       TOK.move.set(pid, {
         ...path, end, idx: k, from: prevPos, to: s.pl.pos,
+        mode: 'hop',
         t0: TOK.clock + TOK.cfg.delay,
-        dur: Math.min(900, Math.max(220, TOK.cfg.step * delta))
+        dur: path.seg.length * TOK.cfg.hopStep     // 一格 165ms，与 2D 同节奏
       });
       writeSeat(k, cur);
     } else if (delta > 0 || Math.hypot(cur.x - end.x, cur.z - end.z) > 0.02) {
       /* 传送（位移过大）或同格重排（有人来/走）→ 短促归位，不铺路径 */
       const path = { pts: [{ x: cur.x, y: cur.y, z: cur.z }, end], seg: [Math.hypot(cur.x - end.x, cur.z - end.z)], L: Math.hypot(cur.x - end.x, cur.z - end.z) };
       if (path.L > 0.02 && delta === 0) {
-        TOK.move.set(pid, { ...path, end, idx: k, from: prevPos, to: s.pl.pos, t0: TOK.clock, dur: TOK.cfg.settle });
+        TOK.move.set(pid, { ...path, end, idx: k, from: prevPos, to: s.pl.pos, mode: 'settle', t0: TOK.clock, dur: TOK.cfg.settle });
       } else {
         TOK.move.delete(pid);                     // 真传送：直接落地
         TOK.cur.set(pid, end);
@@ -1741,7 +1769,7 @@ window.__MPB = {
   }),
   animTick: (ms) => {
     TOK.clock += ms == null ? 16 : ms;
-    return { running: tokenTick(), cur: [...TOK.cur.entries()].map(([id, p]) => ({ id, x: +p.x.toFixed(3), z: +p.z.toFixed(3) })) };
+    return { running: tokenTick(), cur: [...TOK.cur.entries()].map(([id, p]) => ({ id, x: +p.x.toFixed(3), y: +p.y.toFixed(3), z: +p.z.toFixed(3) })) };
   },
   animTo: (maxMs) => {
     const cap = maxMs == null ? 4000 : maxMs;
@@ -1749,6 +1777,11 @@ window.__MPB = {
     while (t < cap && n < 600) { TOK.clock += 16; t += 16; n++; if (!tokenTick()) break; }
     return { steps: n, ms: t };
   },
+  /* 走格节奏调参（只影响之后的走格）：
+     __MPB.animCfg({ hopStep: 200, hopLift: 0.32, hopAir: 0.7 })
+     hopStep 每格毫秒（2D 是 165）/ hopLift 抬升 / hopAir 格内空中占比 */
+  animCfg: (patch) => Object.assign(TOK.cfg, patch || {}),
+  animCfgNow: () => Object.assign({}, TOK.cfg),
 
   /* ---- 真 state 接口：唯一的数据入口，形状与服务端快照一致 ---- */
   state: () => JSON.parse(JSON.stringify(ST)),
