@@ -1046,24 +1046,177 @@ const DIE_PIPS = {
   4: [[0, 0], [2, 0], [0, 2], [2, 2]], 5: [[0, 0], [2, 0], [1, 1], [0, 2], [2, 2]],
   6: [[0, 0], [1, 0], [2, 0], [0, 2], [1, 2], [2, 2]]
 };
-function dieFaceTexture(v, f) {
-  const S = f.px, cv = document.createElement('canvas');
+/* 一张 canvas 出两张纹理：map（点漆 + 象牙白底色 + 微颗粒）与 bump（点坑高度）。
+   真骰子的点是**凹进去灌漆**的，不是印上去的黑圆 —— 所以 map 里点带坑沿暗环、
+   坑底有明暗差，bump 里点是低洼，立体感交给光照去出，而不是靠画。 */
+function dieFaceMaps(v, f) {
+  const S = f.px, pips = DIE_PIPS[v] || [];
+  const cell = S / (f.cell || 4), r = S * (f.pipR || 0.076);
+
+  const cv = document.createElement('canvas');
   cv.width = cv.height = S;
   const g = cv.getContext('2d');
   const grad = g.createLinearGradient(0, 0, S, S);
   grad.addColorStop(0, f.top); grad.addColorStop(1, f.bottom);
   g.fillStyle = grad; g.fillRect(0, 0, S, S);
-  g.fillStyle = f.ink;
-  const cell = S / (f.cell || 4), r = S * (f.pipR || 0.076);
-  (DIE_PIPS[v] || []).forEach(([cx, cy]) => {
-    g.beginPath();
-    g.arc(cell * (cx + 1), cell * (cy + 1), r, 0, Math.PI * 2);
-    g.fill();
+
+  /* 微颗粒：固定种子的伪随机点，打散塑料式的死板反光（重建后长一个样） */
+  const grain = f.grain || 0;
+  if (grain > 0) {
+    let seed = 20261115;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    g.fillStyle = 'rgba(78,70,56,' + (grain * 0.6).toFixed(3) + ')';
+    for (let i = 0; i < 2600; i++) g.fillRect(rnd() * S, rnd() * S, 1, 1);
+  }
+
+  const pitW = r * (1 + (f.pit || 0));
+  pips.forEach(([cx, cy]) => {
+    const x = cell * (cx + 1), y = cell * (cy + 1);
+
+    /* 坑沿：一圈比点大的暗影，让点「陷」下去 */
+    const ring = g.createRadialGradient(x, y, r * 0.55, x, y, pitW);
+    ring.addColorStop(0, 'rgba(0,0,0,0)');
+    ring.addColorStop(0.62, 'rgba(22,24,30,0.5)');
+    ring.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = ring;
+    g.beginPath(); g.arc(x, y, pitW, 0, Math.PI * 2); g.fill();
+
+    /* 点漆：坑壁靠光一侧（左上）提亮一点，读起来是凹面而不是平面黑饼 */
+    const ink = g.createRadialGradient(x - r * 0.32, y - r * 0.32, r * 0.06, x, y, r);
+    ink.addColorStop(0, f.inkEdge || f.ink);
+    ink.addColorStop(0.5, f.ink);
+    ink.addColorStop(1, '#0a0c11');
+    g.fillStyle = ink;
+    g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
   });
-  const tex = new T.CanvasTexture(cv);
-  tex.colorSpace = T.SRGBColorSpace;      // 与现有图集同口径，避免过曝
-  tex.anisotropy = 4;
-  return tex;
+
+  const map = new T.CanvasTexture(cv);
+  map.colorSpace = T.SRGBColorSpace;      // 与现有图集同口径，避免过曝
+  map.anisotropy = 4;
+
+  /* bump：白 = 高（骰面），黑 = 低（点坑）。坑壁要陡（0~0.8 都压在深黑、
+     最后 20% 才爬回白），缓过渡会把「坑」糊成「浅盘」 */
+  let bump = null;
+  if (f.bump) {
+    const bv = document.createElement('canvas');
+    bv.width = bv.height = S;
+    const bg = bv.getContext('2d');
+    bg.fillStyle = '#ffffff'; bg.fillRect(0, 0, S, S);
+    pips.forEach(([cx, cy]) => {
+      const x = cell * (cx + 1), y = cell * (cy + 1);
+      const rg = bg.createRadialGradient(x, y, 0, x, y, r * 1.02);
+      rg.addColorStop(0, '#000000');
+      rg.addColorStop(0.8, '#080808');
+      rg.addColorStop(1, '#ffffff');
+      bg.fillStyle = rg;
+      bg.beginPath(); bg.arc(x, y, r * 1.02, 0, Math.PI * 2); bg.fill();
+    });
+    bump = new T.CanvasTexture(bv);
+    bump.colorSpace = T.NoColorSpace || '';   // 高度图不能走 sRGB
+    bump.anisotropy = 4;
+  }
+
+  /* roughnessMap 因子图：骰面抛光（低）、点漆哑光（高）—— 高光避开点数，正是真骰子 */
+  let rough = null;
+  if (f.rough) {
+    const rv = document.createElement('canvas');
+    rv.width = rv.height = S;
+    const rgc = rv.getContext('2d');
+    const g8 = (t) => Math.round(Math.max(0, Math.min(1, t)) * 255);
+    rgc.fillStyle = 'rgb(' + g8(f.rough.face) + ',' + g8(f.rough.face) + ',' + g8(f.rough.face) + ')';
+    rgc.fillRect(0, 0, S, S);
+    pips.forEach(([cx, cy]) => {
+      const x = cell * (cx + 1), y = cell * (cy + 1);
+      const pf = f.rough.pip, ff = f.rough.face;
+      const rg = rgc.createRadialGradient(x, y, 0, x, y, r * 1.05);
+      rg.addColorStop(0, 'rgb(' + g8(pf) + ',' + g8(pf) + ',' + g8(pf) + ')');
+      rg.addColorStop(0.85, 'rgb(' + g8(pf) + ',' + g8(pf) + ',' + g8(pf) + ')');
+      rg.addColorStop(1, 'rgb(' + g8(ff) + ',' + g8(ff) + ',' + g8(ff) + ')');
+      rgc.fillStyle = rg;
+      rgc.beginPath(); rgc.arc(x, y, r * 1.05, 0, Math.PI * 2); rgc.fill();
+    });
+    rough = new T.CanvasTexture(rv);
+    rough.colorSpace = T.NoColorSpace || '';
+    rough.anisotropy = 4;
+  }
+  return { map, bump, rough };
+}
+
+/* 程序环境贴图（只挂骰子）：上亮下暗的室内梯度 + 两块顶灯光斑。
+   clearcoat 有东西可反才出「抛光」的光泽，否则只剩直射光的小亮点。 */
+let _diceEnv = null;
+function diceEnvMap() {
+  if (_diceEnv) return _diceEnv;
+  const w = 128, h = 64, cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const g = cv.getContext('2d');
+  const grad = g.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0, '#dfe6f2');
+  grad.addColorStop(0.45, '#46536f');
+  grad.addColorStop(1, '#0d111c');
+  g.fillStyle = grad; g.fillRect(0, 0, w, h);
+  [[0.22, 0.18, 90], [0.72, 0.14, 110]].forEach(([px, py, rr]) => {
+    const spot = g.createRadialGradient(px * w, py * h, 0, px * w, py * h, rr);
+    spot.addColorStop(0, 'rgba(255,248,230,0.95)');
+    spot.addColorStop(1, 'rgba(255,248,230,0)');
+    g.fillStyle = spot;
+    g.beginPath(); g.arc(px * w, py * h, rr, 0, Math.PI * 2); g.fill();
+  });
+  _diceEnv = new T.CanvasTexture(cv);
+  _diceEnv.mapping = T.EquirectangularReflectionMapping;
+  _diceEnv.colorSpace = T.SRGBColorSpace;
+  return _diceEnv;
+}
+
+/* 圆角盒：细分立方体 → 顶点先夹到内核盒、再沿法线推回圆角半径处。
+   法线直接取「顶点 - 内核最近点」的方向（球面上的解析法线），
+   所以圆角带跨面连续，不会在棱上出现一条折痕。
+   r = 0 时退回普通 BoxGeometry（换回硬边骰也只需 register 一个数）。 */
+function roundedBoxGeo(w, h, d, r, seg) {
+  const rr = Math.max(0, Math.min(r || 0, Math.min(w, h, d) / 2 - 1e-4));
+  const s = Math.max(1, Math.round(seg || 8));
+  const g = new T.BoxGeometry(w, h, d, s, s, s);
+  if (rr <= 1e-5) return g;
+
+  const pos = g.attributes.position, nor = g.attributes.normal;
+  const hx = w / 2 - rr, hy = h / 2 - rr, hz = d / 2 - rr;
+  const v = new T.Vector3();
+  for (let i = 0; i < pos.count; i++) {
+    v.fromBufferAttribute(pos, i);
+    const cx = Math.max(-hx, Math.min(hx, v.x));
+    const cy = Math.max(-hy, Math.min(hy, v.y));
+    const cz = Math.max(-hz, Math.min(hz, v.z));
+    const dx = v.x - cx, dy = v.y - cy, dz = v.z - cz;
+    const len = Math.hypot(dx, dy, dz) || 1;      // 平面中心区 len 恒为 rr
+    pos.setXYZ(i, cx + (dx / len) * rr, cy + (dy / len) * rr, cz + (dz / len) * rr);
+    nor.setXYZ(i, dx / len, dy / len, dz / len);
+  }
+  pos.needsUpdate = true; nor.needsUpdate = true;
+  g.computeBoundingSphere();
+  return g;
+}
+
+/* 骰子材质：抛光树脂 = 清漆层（clearcoat）+ 骰面/点漆分开的粗糙度 + 程序环境反射 */
+function dieMaterial(v, d) {
+  const f = d.face, m = d.material || {};
+  const maps = dieFaceMaps(v, f);
+  const Ctor = T.MeshPhysicalMaterial || T.MeshStandardMaterial;
+  const mat = new Ctor({
+    color: 0xffffff,
+    map: maps.map,
+    bumpMap: maps.bump,
+    bumpScale: f.bump || 0,
+    roughnessMap: maps.rough,
+    roughness: m.roughness == null ? (d.roughness == null ? 0.3 : d.roughness) : m.roughness,
+    metalness: m.metalness == null ? (d.metalness || 0) : m.metalness,
+    envMap: m.env ? diceEnvMap() : null,
+    envMapIntensity: m.envIntensity == null ? 1 : m.envIntensity
+  });
+  if (mat.clearcoat !== undefined && m.clearcoat != null) {
+    mat.clearcoat = m.clearcoat;
+    mat.clearcoatRoughness = m.clearcoatRoughness == null ? 0.1 : m.clearcoatRoughness;
+  }
+  return mat;
 }
 /* BoxGeometry 的材质槽顺序是 +x,-x,+y,-y,+z,-z；相对的两种点数之和为 7 */
 const DIE_FACE_ORDER = [3, 4, 1, 6, 2, 5];
@@ -1081,7 +1234,9 @@ function clearDiceGroup() {
     if (c.geometry) c.geometry.dispose();
     for (const m of (Array.isArray(c.material) ? c.material : [c.material])) {
       if (!m) continue;
-      if (m.map) m.map.dispose();
+      for (const k of ['map', 'bumpMap', 'roughnessMap', 'normalMap']) {
+        if (m[k]) m[k].dispose();
+      }
       m.dispose();
     }
   }
@@ -1123,22 +1278,22 @@ function buildDiceSet() {
     diceGroup.add(mesh);
   }
 
-  /* ---- 骰子：box 走六面点位图，换成其它形状就退化成单色体（不炸） ---- */
+  /* ---- 骰子：box 走六面点位图 + 圆角；换成其它形状就退化成单色体（不炸） ---- */
   const s = DICE.size;
+  const matP = DICE.material || {};
   const faceMats = (DICE.geo === 'box' && DICE.face)
-    ? DIE_FACE_ORDER.map((v) => new T.MeshStandardMaterial({
-        map: dieFaceTexture(v, DICE.face),
-        roughness: DICE.roughness, metalness: DICE.metalness
-      }))
+    ? DIE_FACE_ORDER.map((v) => dieMaterial(v, DICE))
     : null;
   const solidMat = faceMats ? null : new T.MeshStandardMaterial({
-    color: '#f2efe6', roughness: DICE.roughness, metalness: DICE.metalness
+    color: '#f2efe6',
+    roughness: matP.roughness == null ? (DICE.roughness || 0.3) : matP.roughness,
+    metalness: matP.metalness == null ? (DICE.metalness || 0) : matP.metalness
   });
 
   M.diceLayout().forEach((slot, i) => {
     const geo = DICE.geo === 'box'
-      ? new T.BoxGeometry(s[0], s[1], s[2])
-      : partGeo({ geo: DICE.geo, size: s, seg: 24 });
+      ? roundedBoxGeo(s[0], s[1], s[2], DICE.round, DICE.seg)
+      : partGeo({ geo: DICE.geo, size: s, seg: DICE.seg || 24 });
     const m = new T.Mesh(geo, faceMats || solidMat);
     m.position.set(slot.x, base + slot.y, slot.z);
     if (keepQ[i]) m.quaternion.copy(keepQ[i]);

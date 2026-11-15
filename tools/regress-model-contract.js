@@ -304,6 +304,9 @@ ok('dice / diceTray：几何自洽 —— 骰子待在托面里，不压中心�
   assert.strictEqual(d.count, 2);
   assert.ok(d.size.every(v => v > 0), '尺寸必须为正');
   assert.ok(Math.abs(d.size[0] - d.size[1]) < 1e-9 && Math.abs(d.size[1] - d.size[2]) < 1e-9, '骰子是立方');
+  assert.ok(d.round >= 0 && d.round < d.size[0] / 2, '圆角半径必须小于半棱长');
+  assert.ok(d.material && d.material.clearcoat != null, '抛光清漆参数在契约里');
+  assert.ok(d.face.rough && d.face.rough.pip > d.face.rough.face, '点漆比骰面哑光');
 
   const deck = part(t, 'deck'), hub = part(t, 'hub'), base = part(t, 'base');
   assert.ok(Math.abs(deck.pos[1] + deck.size[1] / 2 - t.deckY) < 1e-9, 'deckY 必须等于托面顶面');
@@ -346,7 +349,7 @@ ok('替换骰子 / 骰盘：只调 register，落点规则与 partsOf 形态不�
   M.Models.register('diceTray', { deckY: 0.22 });
   const d1 = M.Models.get('dice'), t1 = M.Models.get('diceTray');
   assert.strictEqual(d1.geo, 'sphere');
-  assert.strictEqual(d1.face.px, 128, '深合并保留未覆盖的点数参数');
+  assert.strictEqual(d1.face.px, 256, '深合并保留未覆盖的点数参数');
   assert.strictEqual(t1.parts.length, trayParts, '盘厚变化不动部件表');
   assert.ok(Math.abs(M.diceLayout()[0].y - (t1.yOffset + 0.22 + d1.lift + 0.45)) < 1e-9, '抬盘 → 骰子跟着抬高');
 

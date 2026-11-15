@@ -120,7 +120,15 @@
   /* 骰子（v2.3）：两枚，摆在中央骰盘上。原来是页面里的 DIE_SIZE / DIE_Y / DIE_FACE_ORDER
      一堆 const —— 换骰子大小、换点数墨色、换两面间距都得改渲染层；现在 register 即可。
      geo 支持 box（六面各自贴点位图）与其它基本体（单色，走 partGeo）；
-     将来换美术骰子：给 src 加 glb，渲染层补 loader 分支，契约结构不动。 */
+     将来换美术骰子：给 src 加 glb，渲染层补 loader 分支，契约结构不动。
+
+     v2.4（2026-11-15）：**去掉塑料感**。直角盒 + 平面印刷点看起来像塑料积木，
+     真实骰子是「抛圆的棱 + 凹坑灌漆的点 + 抛光树脂面」：
+       round  棱边圆角半径（几何真圆角，不是贴图的假边）
+       seg    每面细分（圆角带上要有足够顶点才圆得起来）
+       face.bump  点坑深度（bumpMap 强度），0 = 平面印刷
+       face.pit   点坑边缘的暗环宽度，做「陷进去」的错觉
+       material   抛光清漆参数（MeshPhysicalMaterial 的 clearcoat 一档） */
   define('dice', {
     label: '骰子（两枚，摆在中央骰盘上）',
     geo: 'box',
@@ -128,16 +136,32 @@
     size: [0.86, 0.86, 0.86],      // 棱长；棋盘一格 = 1.00，视觉上略小于格宽
     gap: 1.26,                     // 两枚**中心距**：1.26 - 0.86 = 0.40 的空隙，一眼看出是两颗
     lift: 0.02,                    // 底面离盘面的缝，避免与托面共面闪烁
+    round: 0.10,                   // 棱边圆角半径（棱长的 ~12%，真骰子就是这个量级）
+    seg: 10,                       // 每面细分：圆角带 0.10 / 步长 0.086 ≈ 1.2 段，够读出圆弧
     face: {
-      px: 128,                     // 点位贴图边长（CanvasTexture，零图片请求）
+      px: 256,                     // 点位贴图边长（CanvasTexture，零图片请求）
       cell: 4,                     // 3×3 点位网格落在 4 等分格上（1/4 边距，四角点不顶边）
-      pipR: 0.076,                 // 点数半径 / 贴图边长
-      ink: '#1b2236',
-      top: '#fdfbf4', bottom: '#dcd6c7'   // 骰面渐变：上亮下暗，模拟倒角受光
+      pipR: 0.072,                 // 点数半径 / 贴图边长
+      ink: '#14171f',              // 点漆（近黑，比纯黑柔和）
+      inkEdge: '#2c3040',          // 坑壁受光的一侧，让点看起来是凹的
+      top: '#f8f3e6', bottom: '#e6ddc9',   // 象牙白树脂，不是纯白塑料
+      grain: 0.02,                 // 表面微颗粒（0~1），打散塑料式的死板高光
+      bump: 0.035,                 // 点坑 bumpScale；0 = 平面印刷
+      pit: 0.22,                   // 点边缘暗环宽度（× 点半径）
+      /* roughnessMap 因子（× material.roughness 基准）：
+         骰面抛光、点漆哑光 —— 真骰子的高光集中在面上，点数是哑的 */
+      rough: { face: 0.34, pip: 0.9 }
     },
     oppositeSum: 7,                // 相对两面点数之和
     roll: { ms: 520, turns: 3 },   // 翻滚时长 / 残余自旋圈数（与 2D rollDiceAnim 同感）
-    roughness: 0.38, metalness: 0.03,
+    /* 抛光树脂：清漆层（clearcoat）+ 轻量程序环境贴图（只挂骰子，不动全局光照），
+       高光小而亮、边缘带一道反光，像打过蜡的亚克力 */
+    material: {
+      roughness: 0.5, metalness: 0.0,    // roughness 是基准，实际 = 基准 × roughMap
+      clearcoat: 0.9, clearcoatRoughness: 0.12,
+      env: true, envIntensity: 0.85
+    },
+    roughness: 0.5, metalness: 0.0,     // 旧字段，material 缺项时兜底
     castShadow: true, receiveShadow: true,
     replaceWith: 'GLB 骰子（走 src：圆角、倒角、磨砂材质）'
   });
