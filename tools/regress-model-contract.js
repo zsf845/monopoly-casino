@@ -1,0 +1,297 @@
+/* 契约回归（v2：houses=旅馆 / landmark=独立冠层 / 铁路公用=扩能单元）
+ * 跑法：node .workbuddy/sim/regress-model-contract.js
+ * 目录被 .gitignore 忽略，属本机验收脚本，不进版本库。
+ */
+const assert = require('assert');
+const M = require('../docs/model-contract.js');
+
+let n = 0;
+function ok(name, fn) { fn(); n++; console.log('  ok  ' + name); }
+
+// 1) houses 0~5 → (tier, count)：5 是**旅馆**，不再是地标档
+const EXPECT = [
+  ['empty', 0], ['low', 1], ['low', 2],
+  ['mid', 1], ['mid', 2], ['hotel', 1],
+];
+ok('houses 0~5 展开为 6 个视觉态（5 = hotel）', () => {
+  EXPECT.forEach(([tier, count], h) => {
+    const s = M.modelsFor(h);
+    assert.strictEqual(s.tier, tier, `houses=${h} tier`);
+    assert.strictEqual(s.count, count, `houses=${h} count`);
+  });
+});
+
+ok('每档内数量恒为 1 或 2，档间规律一致', () => {
+  for (const h of [1, 2, 3, 4]) {
+    const c = M.modelsFor(h).count;
+    assert.ok(c === 1 || c === 2, `houses=${h} count=${c}`);
+  }
+  assert.strictEqual(M.modelsFor(1).count, M.modelsFor(3).count, 'low/mid 首级一致');
+  assert.strictEqual(M.modelsFor(2).count, M.modelsFor(4).count, 'low/mid 次级一致');
+});
+
+ok('模型资源只有 3 个房子档位，不随 houses 增加', () => {
+  const houseKeys = Object.keys(M.REGISTRY).filter(k => k.startsWith('house.'));
+  assert.deepStrictEqual(houseKeys.sort(), ['house.hotel', 'house.low', 'house.mid']);
+  assert.strictEqual(M.TIERS.length, 3);
+});
+
+ok('越界 / 非法输入收敛到 0~5', () => {
+  assert.deepStrictEqual(M.modelsFor(-3), {
+    tier: 'empty', count: 0, key: null, crown: 0, crownBase: false, crownKey: null
+  });
+  assert.strictEqual(M.modelsFor(99).tier, 'hotel', '满级是旅馆，不是地标');
+  assert.strictEqual(M.modelsFor(2.9).count, 2);
+  assert.strictEqual(M.modelsFor('3').tier, 'mid');
+  assert.strictEqual(M.modelsFor(undefined).tier, 'empty');
+});
+
+// 2) 规则冲突裁决：landmark 与 houses 正交
+ok('landmark 与 houses 正交：旅馆 + 地标可以同时存在', () => {
+  const s = M.modelsFor(5, 3);
+  assert.strictEqual(s.tier, 'hotel', 'houses=5 恒为旅馆');
+  assert.strictEqual(s.count, 1);
+  assert.strictEqual(s.crown, 3, 'landmark 层数独立透传');
+  assert.strictEqual(s.crownKey, 'crown');
+  assert.strictEqual(s.crownBase, false, '有楼就不用基座');
+
+  const bare = M.modelsFor(0, 2);
+  assert.strictEqual(bare.tier, 'empty');
+  assert.strictEqual(bare.crown, 2);
+  assert.strictEqual(bare.crownBase, true, '空地立地标必须自带基座，否则冠层浮空');
+
+  assert.strictEqual(M.modelsFor(3, 0).crown, 0);
+  assert.strictEqual(M.modelsFor(3, -5).crown, 0, '负层数收敛到 0');
+  assert.strictEqual(M.modelsFor(3, 999).crown, 30, '层数上限 30（防 2**n 溢出）');
+});
+
+ok('铁路 / 公用事业：houses 0~3 是扩能等级，不是房子', () => {
+  for (const kind of ['railroad', 'utility']) {
+    assert.strictEqual(M.modelsFor(0, 0, kind).tier, 'empty');
+    for (let h = 1; h <= 3; h++) {
+      const s = M.modelsFor(h, 0, kind);
+      assert.strictEqual(s.tier, 'station', `${kind} houses=${h} 应为 station`);
+      assert.strictEqual(s.count, h, '单元数 = 等级');
+    }
+    assert.strictEqual(M.modelsFor(5, 0, kind).count, 3, '等级上限 3');
+    assert.strictEqual(M.modelsFor(2, 2, kind).crown, 2, '铁路地标封顶 2 层由引擎管，契约照收');
+  }
+  assert.strictEqual(M.LEVEL_MAX.property, 5);
+  assert.strictEqual(M.LEVEL_MAX.railroad, 3);
+});
+
+// 3) 冠层：层数 → 一串单元
+ok('crownLayers：0 层不出单元，1~3 层逐环，4 层起顶珠长高', () => {
+  assert.deepStrictEqual(M.crownLayers(0), []);
+  assert.strictEqual(M.crownLayers(1).length, 2, '1 环 + 顶珠');
+  assert.strictEqual(M.crownLayers(2).length, 3);
+  assert.strictEqual(M.crownLayers(3).length, 4);
+
+  const at = (lv) => M.crownLayers(lv);
+  const capOf = (lv) => { const a = at(lv); return a[a.length - 1]; };
+  assert.strictEqual(at(4).length, at(3).length, '4 层不再加环');
+  assert.ok(capOf(4).size[1] > capOf(3).size[1], '超上限后顶珠变高');
+  assert.ok(capOf(9).size[1] > capOf(4).size[1], '层数越多顶珠越高');
+  assert.ok(capOf(30).size[1] <= capOf(3).size[1] * M.REGISTRY.crown.cap.growMax + 1e-9, '顶珠有封顶');
+
+  // 逐层收缩 + y 单调递增，保证叠得上去不悬空
+  const l3 = at(3);
+  for (let i = 1; i < 3; i++) assert.ok(l3[i].size[0] < l3[i - 1].size[0], '环逐层收缩');
+  for (let i = 1; i < l3.length; i++) assert.ok(l3[i].y > l3[i - 1].y, 'y 单调递增');
+  const bottom = l3[0].y - l3[0].size[1] / 2;
+  assert.ok(Math.abs(bottom - (M.REGISTRY.crown.gap)) < 1e-9, '底环与楼顶之间只留 gap');
+});
+
+ok('crownLayers：空地立地标先摆基座，基座顶面 = 第一环底', () => {
+  const a = M.crownLayers(2, { base: true });
+  const base = a[0];
+  assert.strictEqual(base.size[1], M.REGISTRY.crown.base.size[1]);
+  assert.strictEqual(a.length, M.crownLayers(2).length + 1);
+  const firstRing = a[1];
+  assert.ok(Math.abs((base.y + base.size[1] / 2 + M.REGISTRY.crown.gap + firstRing.size[1] / 2) - firstRing.y) < 1e-9,
+    '环必须踩在基座顶面上');
+});
+
+// 4) 核心验收：替换模型只改注册表，调用点与规则零改动
+ok('替换占位体：只调 register，调用点与 modelsFor 结果不变', () => {
+  const before = M.Models.get('house', 'mid');
+  assert.strictEqual(before.geo, 'box');
+
+  const statesBefore = M.VISUAL_STATES.map(s => `${s.tier}:${s.count}`).join('|');
+  M.Models.register('house.mid', {
+    geo: 'gltf', src: 'models/mid-tower.glb', label: '精致高楼'
+  });
+  const after = M.Models.get('house', 'mid');   // 同一个调用点
+  assert.strictEqual(after.geo, 'gltf');
+  assert.strictEqual(after.src, 'models/mid-tower.glb');
+  assert.strictEqual(after.size[1], 0.68, '未覆盖的字段保留');
+
+  assert.strictEqual(M.modelsFor(3).tier, 'mid', '规则不受模型替换影响');
+  assert.strictEqual(M.modelsFor(4).count, 2, '数量不受模型替换影响');
+  assert.strictEqual(
+    M.VISUAL_STATES.map(s => `${s.tier}:${s.count}`).join('|'),
+    statesBefore,
+    '6 态表不受影响'
+  );
+  assert.throws(() => M.Models.register('house.nope', {}), /未知 key/);
+});
+
+ok('替换冠层：换色 / 换环数只改 register，层数规则跟着走', () => {
+  M.Models.register('crown', { ringsMax: 5, ring: { size: [0.4, 0.06, 0.4], color: '#7bd' } });
+  const a = M.crownLayers(5);
+  assert.strictEqual(a.length, 6, '5 环 + 顶珠');
+  assert.strictEqual(a[0].color, '#7bd');
+  assert.strictEqual(a[0].size[0], 0.4);
+  M.Models.register('crown', { ringsMax: 3, ring: { size: [0.30, 0.055, 0.30], color: '#f2c85c' } });  // 还原
+});
+
+ok('替换冠层形状：geo 逐层透传，局部补丁不吞掉 topRatio / grow', () => {
+  const orig = M.REGISTRY.crown;
+
+  /* 只给 ring / cap 换形状，其余字段一个都不重写 */
+  M.Models.register('crown', { ring: { geo: 'torus' }, cap: { geo: 'sphere' } });
+  const a = M.crownLayers(3);
+  assert.strictEqual(a[0].geo, 'torus', 'ring 换圆环');
+  assert.strictEqual(a[a.length - 1].geo, 'sphere', 'cap 换球');
+  assert.strictEqual(a[0].topRatio, 0.84, '深合并保留 topRatio');
+  assert.ok(a.every(x => Number.isFinite(x.y) && x.size.every(Number.isFinite)),
+    '换 cap 不得丢 grow → 顶珠 y / 高度不能是 NaN');
+
+  /* 基座也能换形状，且 part 名可分辨（渲染层按 part 分组，不靠索引） */
+  M.Models.register('crown', { base: { geo: 'box' } });
+  const b = M.crownLayers(1, { base: true });
+  assert.strictEqual(b[0].part, 'base');
+  assert.strictEqual(b[0].geo, 'box');
+
+  /* 层数不变：换形状不影响「几环 + 顶珠」 */
+  assert.strictEqual(M.crownLayers(3).length, 4, '形状与层数解耦');
+
+  /* 还原：只补回形状字段，尺寸/颜色由深合并保留 */
+  M.Models.register('crown', { ring: { geo: 'cyl' }, cap: { geo: 'cyl' }, base: { geo: 'cyl' } });
+  assert.strictEqual(M.REGISTRY.crown.ring.size[0], orig.ring.size[0], '还原后尺寸未被吃掉');
+});
+
+ok('register 深合并：对象合并、数组整体替换（parts 不按索引拼接）', () => {
+  const orig = M.Models.get('house', 'hotel');
+  M.Models.register('house.hotel', { parts: [{ name: 'only', geo: 'box', size: [0.2, 0.2, 0.2], pos: [0, 0.1, 0], color: '#fff' }] });
+  assert.strictEqual(M.Models.get('house', 'hotel').parts.length, 1, 'parts 是整体替换');
+  assert.strictEqual(M.Models.get('house', 'hotel').size[1], orig.size[1], '对象字段仍保留');
+  M.Models.register('house.hotel', { parts: orig.parts });   // 还原
+  assert.strictEqual(M.Models.get('house', 'hotel').parts.length, 2);
+});
+
+ok('VISUAL_STATES 与 modelsFor 一致且 6 项', () => {
+  assert.strictEqual(M.VISUAL_STATES.length, 6);
+  M.VISUAL_STATES.forEach((v, h) => {
+    assert.strictEqual(v.houses, h);
+    const s = M.modelsFor(h);
+    assert.strictEqual(v.tier, s.tier);
+    assert.strictEqual(v.count, s.count);
+    assert.strictEqual(!!v.model, !!s.key);
+  });
+  assert.strictEqual(M.VISUAL_STATES[5].model.key, 'house.hotel');
+});
+
+ok('Models.get：token / track / scene / crown / station / 三档都可取，未知输入报错', () => {
+  assert.strictEqual(M.Models.get('token').key, 'token');
+  assert.strictEqual(M.Models.get('track').key, 'track');
+  assert.strictEqual(M.Models.get('scene').key, 'scene');
+  assert.strictEqual(M.Models.get('crown').key, 'crown');
+  assert.strictEqual(M.Models.get('station').key, 'station');
+  assert.strictEqual(M.Models.get('house', 'empty'), null);
+  assert.strictEqual(M.Models.get('house', 'low').label, '低层小屋');
+  assert.strictEqual(M.Models.get('house', 'hotel').geo, 'composite');
+  assert.throws(() => M.Models.get('house', 'tower'), /未知 level/);
+  assert.throws(() => M.Models.get('house', 'landmark'), /未知 level/);   // v1 的档位名已不存在
+  assert.throws(() => M.Models.get('dice'), /未知 kind/);
+});
+
+ok('track：4 条直路拓扑，圆角环 path 已删；换路面不动拓扑', () => {
+  const t0 = M.Models.get('track');
+  assert.strictEqual(t0.straightTiles, 9);
+  assert.strictEqual(t0.corners, 'street', '拐角是街口，不铺沥青');
+  assert.strictEqual(t0.path, undefined, 'v1 的环形 path 已删除（页面早已不读）');
+  assert.strictEqual(t0.surface, undefined, 'v1 的 surface/curbs/decor 已换成扁平字段');
+
+  M.Models.register('track', { width: 0.62, color: '#2f3a49' });
+  const t1 = M.Models.get('track');
+  assert.strictEqual(t1.width, 0.62);
+  assert.strictEqual(t1.straightTiles, 9, '换路宽不得改拓扑');
+  assert.strictEqual(t1.laneLen, t0.laneLen, '深合并保留未覆盖字段');
+  assert.strictEqual(t1.yOffset, t0.yOffset);
+  M.Models.register('track', { width: 0.54, color: '#121822' });   // 还原
+});
+
+ok('scene：名称卡 / 广场 / 泊位参数全在契约，局部补丁不吞同层字段', () => {
+  const s0 = M.Models.get('scene');
+  assert.strictEqual(s0.band.d, 0.28);
+  assert.strictEqual(s0.berth.road.capW, 0.72);
+  assert.strictEqual(s0.nameText.cellW, 256);
+  M.Models.register('scene', { band: { inset: 0.12 }, nameText: { size: 60 } });
+  const s1 = M.Models.get('scene');
+  assert.strictEqual(s1.band.inset, 0.12);
+  assert.strictEqual(s1.band.w, 0.88, '同层未覆盖字段保留');
+  assert.strictEqual(s1.nameText.size, 60);
+  assert.strictEqual(s1.nameText.cellW, 256, '同层未覆盖字段保留');
+  assert.strictEqual(s1.plaza.step, 0.75, '其它顶层块不受影响');
+  M.Models.register('scene', { band: { inset: 0.08 }, nameText: { size: 54 } });  // 还原
+});
+
+ok('契约默认值满足 1.55 进深预算：路 / 楼 / 门牌零重叠', () => {
+  const U = 1, CORNER = 1.55;              // 与预览页 L187 的棋盘拓扑一致
+  const t = M.Models.get('track'), s = M.Models.get('scene');
+  const W = CORNER * 2 + t.straightTiles * U, HALF = W / 2, INNER = HALF - CORNER;
+  const roadIn = INNER + t.gap, roadOut = roadIn + t.width;
+  const front = roadOut + t.houseGap;
+  const bandC = HALF - s.band.inset - s.band.d / 2;
+  const bandLo = bandC - s.band.d / 2, bandHi = bandC + s.band.d / 2;
+  assert.ok(Math.abs(t.straightTiles * U / 2 - INNER) < 1e-9, '直路半长必须止于角格内侧面');
+  assert.ok(roadIn > INNER && roadOut < front, '沥青 → 建筑顺序');
+  assert.ok(front < bandLo, '建筑前脸在门牌内侧');
+  assert.ok(bandHi < HALF, '门牌不越棋盘外沿');
+  const hotelDepth = M.Models.get('house', 'hotel').size[2];
+  assert.ok(front + hotelDepth < bandLo, '最深的旅馆也不能压住门牌');
+  assert.ok(Math.abs((bandLo - front - hotelDepth) - 0.07) < 1e-9, '当前余量 0.07 是硬预算');
+});
+
+ok('partsOf：单部件与复合部件抹平成同一形状（pos = 部件中心）', () => {
+  const single = M.Models.partsOf({ key: 'x', geo: 'box', size: [1, 2, 3], color: '#fff' });
+  assert.strictEqual(single.length, 1);
+  assert.deepStrictEqual(single[0].pos, [0, 1, 0], '单部件中心抬高到 size[1]/2，底面贴地');
+  assert.strictEqual(single[0].size[1], 2);
+
+  const hotel = M.Models.partsOf(M.Models.get('house', 'hotel'));
+  assert.strictEqual(hotel.length, 2, '旅馆 = 主体 + 红顶');
+  let prevTop = 0;
+  for (const p of hotel) {
+    assert.ok(p.pos[1] - p.size[1] / 2 >= prevTop - 1e-9, '部件不重叠、自下而上');
+    prevTop = p.pos[1] + p.size[1] / 2;
+  }
+  assert.ok(Math.abs(prevTop - M.Models.get('house', 'hotel').size[1]) < 1e-9,
+    '包围盒高度 = 部件叠高（冠层要踩在它上面）');
+
+  const tok = M.Models.partsOf(M.Models.get('token'));
+  assert.ok(tok.length >= 2, '复合至少 2 个 part');
+  for (const p of tok) {
+    assert.ok(p.geo && Array.isArray(p.size) && Array.isArray(p.pos), 'part 结构完整');
+    assert.ok(p.size.every(v => v > 0), '尺寸必须为正');
+  }
+  assert.deepStrictEqual(M.Models.partsOf(null), []);
+});
+
+ok('token：复合造型可整体替换，调用点与 partsOf 形态不变', () => {
+  assert.strictEqual(M.Models.partsOf(M.Models.get('token')).length, 3);
+  M.Models.register('token', {
+    geo: 'composite',
+    parts: [
+      { geo: 'cyl', size: [.2, .05, .2], pos: [0, .025, 0], color: '#fff' },
+      { geo: 'box', size: [.14, .3, .14], pos: [0, .2, 0], color: 'self' }
+    ]
+  });
+  const after = M.Models.partsOf(M.Models.get('token'));
+  assert.strictEqual(after.length, 2);
+  assert.strictEqual(after[1].geo, 'box');
+  assert.strictEqual(after[1].color, 'self', 'self = 吃实例色（玩家色）');
+});
+
+console.log(`\nregress-model-contract: ${n} 项全部通过`);

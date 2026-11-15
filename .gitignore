@@ -17,3 +17,6 @@ docs/shots/
 
 # 在线预览的发布源（docs/ 的拷贝，给 workbuddy sites 用，属构建产物）
 site/
+
+# tools/ 运行产物
+tmp/
