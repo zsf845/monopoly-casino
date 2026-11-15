@@ -1598,15 +1598,68 @@ function rollDice3D(a, b) {
 const LIM = { d: [4, 46], el: [0.14, 1.36] };
 
 function presetView() {
-  const { w, h } = stageSize();          // 按 3D 舞台自己的比例（不是整个窗口）
-  /* v2.7.2：az π→0。之前 az=π 相对 2D 棋盘整体转了 180°（起点跑到左上、入狱在左下）。
-     az=0 后与 2D 完全同向：起点🏁=右下、监狱🔒=左下、游乐场=左上、入狱👮=右上。 */
-  const wide = w >= h * 1.05;
-  return wide
-    ? { d: 13.4, el: 0.78, az: 0, tx: 0, ty: 0.82, tz: 0 }
-    : { d: 22.0, el: 0.92, az: 0, tx: 0, ty: 0.62, tz: 0 };
-  /* 竖屏 aspect 0.462 → 横向半角只有 0.30；12.1 单位宽的棋盘必须 d≈21 才装得下，
-     整盘可见就必然小（1 格≈28px）。要看清细节靠捏合放大，这与 level-ladder 的结论一致。 */
+  /* v2.7.3：默认视角改为「按舞台自适应铺满」。
+     之前是两档固定值（横屏 d13.4/el0.78、竖屏 d22/el0.92），实测占屏只有 38%~74%，
+     手机上下、PC 左右都有大片留白。现在按舞台长宽比数值求解 el 和 d：
+     - az 固定 0（v2.7.2：与 2D 同向，起点🏁=右下）
+     - el 在 [elMin, elMax] 里搜索：宽屏压低视角（棋盘投影变"宽扁"，吃满横向），
+       窄屏抬高视角（投影变"方"，少留黑边），取左右/上下留白里最大者最小的解
+     - d 用投影公式解析求最小值：棋盘包围盒（底座 ±6.325、高度含地标余量 1.5）
+       全部落在 margin 内，ty 迭代居中 —— 约束维填满 margin，另一维自然留白 */
+  const { w, h } = stageSize();
+  return fitStage(w / h);
+}
+
+const FIT = { margin: 0.985, elMin: 0.55, elMax: 1.25 };
+const FIT_HW = (W + 0.55) / 2;             // 底座半宽 6.325
+const FIT_PTS = (() => {                   // 棋盘包围盒 8 角（y 到 1.5 给地标/棋子留余量）
+  const p = [];
+  for (const x of [-FIT_HW, FIT_HW]) for (const z of [-FIT_HW, FIT_HW]) for (const y of [0, 1.5]) p.push([x, y, z]);
+  return p;
+})();
+
+/* 给定 el / 舞台长宽比 / 目标高度 ty：求"整盘可见"的最小 d（解析式，见上注释） */
+function fitDist(el, aspect, ty) {
+  const tanV = Math.tan(cam.fov * Math.PI / 360), tanH = tanV * aspect;
+  let d = 4;
+  for (const [x, y, z] of FIT_PTS) {
+    const base = z * Math.cos(el) + (y - ty) * Math.sin(el);
+    d = Math.max(d, base + Math.abs(x) / (FIT.margin * tanH));
+    const yc = (y - ty) * Math.cos(el) - z * Math.sin(el);
+    d = Math.max(d, base + Math.abs(yc) / (FIT.margin * tanV));
+  }
+  return d;
+}
+
+/* 投影 8 角求 NDC 包围盒（与 d/ty 对应的实测占屏比例） */
+function fitBBox(el, aspect, d, ty) {
+  const tanV = Math.tan(cam.fov * Math.PI / 360), tanH = tanV * aspect;
+  let minx = 9, maxx = -9, miny = 9, maxy = -9;
+  for (const [x, y, z] of FIT_PTS) {
+    const depth = d - z * Math.cos(el) - (y - ty) * Math.sin(el);
+    const nx = x / (depth * tanH), ny = ((y - ty) * Math.cos(el) - z * Math.sin(el)) / (depth * tanV);
+    minx = Math.min(minx, nx); maxx = Math.max(maxx, nx);
+    miny = Math.min(miny, ny); maxy = Math.max(maxy, ny);
+  }
+  return { minx, maxx, miny, maxy };
+}
+
+function fitStage(aspect) {
+  let best = null;
+  for (let el = FIT.elMin; el <= FIT.elMax + 1e-9; el += 0.01) {
+    let ty = 0.7, d = 20;
+    for (let it = 0; it < 4; it++) {          // ty 迭代居中（ndc 偏移换算回世界高度）
+      d = fitDist(el, aspect, ty);
+      const bb = fitBBox(el, aspect, d, ty);
+      ty += (bb.maxy + bb.miny) / 2 * d * Math.tan(cam.fov * Math.PI / 360) / Math.cos(el);
+    }
+    const bb = fitBBox(el, aspect, d, ty);
+    const fillX = (bb.maxx - bb.minx) / 2, fillY = (bb.maxy - bb.miny) / 2;
+    /* 留白最大者最小为优；同分偏好更低视角（更有立体感，楼不挡对面） */
+    const waste = Math.max(1 - fillX, 1 - fillY) + el * 1e-4;
+    if (!best || waste < best.waste) best = { waste, el, d: Math.min(LIM.d[1], Math.max(LIM.d[0], d)), ty };
+  }
+  return { d: best.d, el: best.el, az: 0, tx: 0, ty: best.ty, tz: 0 };
 }
 let view = presetView();
 
