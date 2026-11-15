@@ -31,6 +31,12 @@
  *      以前这些是预览页里的 const，换门牌或改泊位要改渲染层；现在 register 即可。
  *   至此「模型 + 场景外观」都只改这一张表，渲染层只负责把参数翻译成 Three.js 对象。
  *
+ * v2.3（2026-11-15）：**中央骰子与骰盘进入契约**。
+ *   新增 `dice`（两枚骰子：棱长 / 间距 / 点数贴图 / 翻滚时长）与 `diceTray`
+ *   （承载圆盘：盘身 / 托面 / 金环 / 中心钮，全部按 parts 摆），
+ *   外加 `diceLayout()` 把「摆在哪、离盘面多高」也算成规则。
+ *   以前这些是页面里的 DIE_SIZE / DIE_Y / DIE_FACE_ORDER，换骰子要动渲染层。
+ *
  * 未覆盖：真正的 GLB / GLTF 资源（partGeo / unitGeo 里没有 `src` 分支，也没有 loader）。
  *         要上美术模型时，加一个 loader 分支即可，契约结构不用动。
  *
@@ -109,6 +115,57 @@
     size: [0.20, 0.38, 0.20],          // 包围盒，仅给「需要整体高度」的调用点用
     castShadow: true,
     replaceWith: '真正的 Q 版人物（GLTF 走 src 字段）'
+  });
+
+  /* 骰子（v2.3）：两枚，摆在中央骰盘上。原来是页面里的 DIE_SIZE / DIE_Y / DIE_FACE_ORDER
+     一堆 const —— 换骰子大小、换点数墨色、换两面间距都得改渲染层；现在 register 即可。
+     geo 支持 box（六面各自贴点位图）与其它基本体（单色，走 partGeo）；
+     将来换美术骰子：给 src 加 glb，渲染层补 loader 分支，契约结构不动。 */
+  define('dice', {
+    label: '骰子（两枚，摆在中央骰盘上）',
+    geo: 'box',
+    count: 2,
+    size: [0.86, 0.86, 0.86],      // 棱长；棋盘一格 = 1.00，视觉上略小于格宽
+    gap: 1.26,                     // 两枚**中心距**：1.26 - 0.86 = 0.40 的空隙，一眼看出是两颗
+    lift: 0.02,                    // 底面离盘面的缝，避免与托面共面闪烁
+    face: {
+      px: 128,                     // 点位贴图边长（CanvasTexture，零图片请求）
+      cell: 4,                     // 3×3 点位网格落在 4 等分格上（1/4 边距，四角点不顶边）
+      pipR: 0.076,                 // 点数半径 / 贴图边长
+      ink: '#1b2236',
+      top: '#fdfbf4', bottom: '#dcd6c7'   // 骰面渐变：上亮下暗，模拟倒角受光
+    },
+    oppositeSum: 7,                // 相对两面点数之和
+    roll: { ms: 520, turns: 3 },   // 翻滚时长 / 残余自旋圈数（与 2D rollDiceAnim 同感）
+    roughness: 0.38, metalness: 0.03,
+    castShadow: true, receiveShadow: true,
+    replaceWith: 'GLB 骰子（走 src：圆角、倒角、磨砂材质）'
+  });
+
+  /* 骰盘（v2.3）：中央广场上的承载圆盘。
+     parts 的 pos 相对**盘底基准面**（y=0 就是盘底），渲染层把它整体落在广场面上。
+     deckY = 托面高度 → 骰子就踩在这个面上，改盘厚不用同步改骰子坐标。 */
+  define('diceTray', {
+    label: '骰盘（承载两枚骰子的圆盘）',
+    geo: 'cyl',
+    size: [3.24, 0.175, 3.24],     // 包围盒：外径 / 总高 / 外径
+    deckY: 0.16,                   // 托面高度（骰子落地基准）
+    yOffset: 0.006,                // 盘底离广场面（与棋子落地同一档）
+    roughness: 0.85, metalness: 0.08,
+    castShadow: true, receiveShadow: true,
+    parts: [
+      /* 盘身：外圈台阶（大件给 56 段，圆盘边缘才不露多边形） */
+      { name: 'base', geo: 'cyl', seg: 56, size: [3.24, 0.11, 3.24], pos: [0, 0.055, 0], color: '#242e40' },
+      /* 托面：深一档，形成内凹；顶面 = deckY */
+      { name: 'deck', geo: 'cyl', seg: 56, size: [2.62, 0.05, 2.62], pos: [0, 0.135, 0], color: '#141f34' },
+      /* 金环：torus 横放（rot 由 part 自带），管心压在台阶顶面 */
+      { name: 'rim', geo: 'torus', seg: 48, size: [3.12, 0.07, 3.12], pos: [0, 0.11, 0],
+        rot: [-Math.PI / 2, 0, 0], color: '#c9a55c', roughness: 0.36, metalness: 0.65 },
+      /* 中心钮：比托面高 15mm，骰子内缘仍留 0.10 不碰 */
+      { name: 'hub', geo: 'cyl', seg: 24, size: [0.20, 0.015, 0.20], pos: [0, 0.1675, 0], color: '#c9a55c',
+        roughness: 0.5, metalness: 0.4 }
+    ],
+    replaceWith: '木纹赌桌盘 / 绒布托面 / 立体边沿'
   });
 
   /* 路网（v2.2 重写）：**四条直路穿过 9 个边格，四个拐角中断**。
@@ -313,6 +370,20 @@
     return out;
   }
 
+  /* 骰子落点（v2.3）：**纯规则**，渲染层只按 x/y/z 摆，不再自己算间距与高度。
+     y 以广场面为 0：盘底 yOffset → 托面 deckY → 骰子半高 + lift。
+     两枚以盘心对称铺在 x 轴上，count 改了自动居中（3 枚也不会偏）。 */
+  function diceLayout() {
+    var d = REGISTRY.dice, t = REGISTRY.diceTray;
+    var y = t.yOffset + t.deckY + d.lift + d.size[1] / 2;
+    var n = Math.max(1, int(d.count === undefined ? 2 : d.count));
+    var out = [];
+    for (var i = 0; i < n; i++) {
+      out.push({ i: i, x: (i - (n - 1) / 2) * d.gap, y: y, z: 0 });
+    }
+    return out;
+  }
+
   // 6 个「地产」视觉态展开（houses 0~5；landmark 恒 0，地标另行叠加）
   var VISUAL_STATES = Array.from({ length: 6 }, function (_, h) {
     var s = modelsFor(h);
@@ -329,6 +400,7 @@
     VISUAL_STATES: VISUAL_STATES,
     Models: { get: get, register: register, partsOf: partsOf },
     modelsFor: modelsFor,
-    crownLayers: crownLayers
+    crownLayers: crownLayers,
+    diceLayout: diceLayout
   };
 });

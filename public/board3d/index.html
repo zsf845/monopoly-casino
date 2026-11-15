@@ -797,6 +797,7 @@ function rebuildAll() {
   buildHouses();
   buildCrown();
   buildTokens();
+  buildDiceSet();
   renderer.shadowMap.needsUpdate = true;
   applyCam(); renderer.render(scene, cam); stat();
 }
@@ -813,6 +814,7 @@ function relayout() {
   buildHouses();
   buildCrown();
   buildTokens();
+  buildDiceSet();          // 骰盘落在广场面上，广场参数一动就得重新取
   renderer.shadowMap.needsUpdate = true;
   applyCam(); renderer.render(scene, cam); stat();
 }
@@ -844,13 +846,20 @@ function gridTexture(base, line, size, step) {
   return tex;
 }
 
-/* 单个基本体；复合部件的每一项与「单部件模型」走同一个函数 */
+/* 单个基本体；复合部件的每一项与「单部件模型」走同一个函数。
+   torus 的 size 语义：[外径, 管径, 外径] —— 与 cyl 的「外径 / 高」同口径，换盘沿粗细只调一个数。
+   seg 可选：圆盘这类大件给 56 段才不露多边形，小件留 14 省三角面。 */
 function partGeo(p) {
   const w = p.size[0], h = p.size[1], d = p.size[2] == null ? p.size[0] : p.size[2];
+  const seg = p.seg || 14;
   switch (p.geo) {
-    case 'cyl':    return new T.CylinderGeometry(w / 2, w / 2, h, 14);
-    case 'cone':   return new T.ConeGeometry(w / 2, h, 14);
-    case 'sphere': return new T.SphereGeometry(w / 2, 14, 10);
+    case 'cyl':    return new T.CylinderGeometry(w / 2, w / 2, h, seg);
+    case 'cone':   return new T.ConeGeometry(w / 2, h, seg);
+    case 'sphere': return new T.SphereGeometry(w / 2, seg, Math.max(6, Math.round(seg * 0.7)));
+    case 'torus': {
+      const tube = Math.min(w, h) / 2;
+      return new T.TorusGeometry(Math.max(0.001, w / 2 - tube), tube, 8, Math.max(12, seg));
+    }
     default:       return new T.BoxGeometry(w, h, d);
   }
 }
@@ -1024,26 +1033,28 @@ rebuildRoads();
 buildTokens();
 
 /* ============================================================
-   5.9 中央骰子（2D 的骰子长在棋盘正中，3D 里就摆在广场中心）
+   5.9 中央骰盘 + 两枚骰子（造型全部来自契约 dice / diceTray）
    ------------------------------------------------------------
-   两个立方体，六面各烘一张点位贴图（CanvasTexture，零图片请求）。
-   掷出点数 → 四元数 slerp 到「该点数朝上」，前段叠加自旋做出翻滚感。
+   尺寸 / 间距 / 盘面高度 / 点数墨色 / 翻滚时长都在 model-contract.js，
+   这里只负责「按 parts 摆出来 + 掷点动画」—— 换骰子、换骰盘不动本段。
+   调试口：__MPB.setModel('dice', { size: [1, 1, 1], gap: 1.5 })
    阴影是静态烘焙（autoUpdate=false），翻滚期间手动置 needsUpdate。
    ============================================================ */
+/* 点位布局是「骰子」这类物体的通用形状，不属于可换的造型参数，留在渲染层 */
 const DIE_PIPS = {
   1: [[1, 1]], 2: [[0, 0], [2, 2]], 3: [[0, 0], [1, 1], [2, 2]],
   4: [[0, 0], [2, 0], [0, 2], [2, 2]], 5: [[0, 0], [2, 0], [1, 1], [0, 2], [2, 2]],
   6: [[0, 0], [1, 0], [2, 0], [0, 2], [1, 2], [2, 2]]
 };
-function dieFaceTexture(v) {
-  const S = 128, cv = document.createElement('canvas');
+function dieFaceTexture(v, f) {
+  const S = f.px, cv = document.createElement('canvas');
   cv.width = cv.height = S;
   const g = cv.getContext('2d');
   const grad = g.createLinearGradient(0, 0, S, S);
-  grad.addColorStop(0, '#fdfbf4'); grad.addColorStop(1, '#dcd6c7');
+  grad.addColorStop(0, f.top); grad.addColorStop(1, f.bottom);
   g.fillStyle = grad; g.fillRect(0, 0, S, S);
-  g.fillStyle = '#1b2236';
-  const cell = S / 4, r = S * 0.076;
+  g.fillStyle = f.ink;
+  const cell = S / (f.cell || 4), r = S * (f.pipR || 0.076);
   (DIE_PIPS[v] || []).forEach(([cx, cy]) => {
     g.beginPath();
     g.arc(cell * (cx + 1), cell * (cy + 1), r, 0, Math.PI * 2);
@@ -1056,18 +1067,89 @@ function dieFaceTexture(v) {
 }
 /* BoxGeometry 的材质槽顺序是 +x,-x,+y,-y,+z,-z；相对的两种点数之和为 7 */
 const DIE_FACE_ORDER = [3, 4, 1, 6, 2, 5];
-const DIE_MATS = DIE_FACE_ORDER.map((v) => new T.MeshStandardMaterial({
-  map: dieFaceTexture(v), roughness: .38, metalness: .03
-}));
-const DIE_SIZE = 0.86;
-const DIE_Y = Y0 + 1.02;
-const dieObjs = [-1, 1].map((sx) => {
-  const m = new T.Mesh(new T.BoxGeometry(DIE_SIZE, DIE_SIZE, DIE_SIZE), DIE_MATS);
-  m.castShadow = m.receiveShadow = true;
-  m.position.set(sx * 0.58, DIE_Y, 0);
-  scene.add(m);
-  return m;
-});
+
+const diceGroup = new T.Group();
+scene.add(diceGroup);
+const dieObjs = [];
+let DICE = null, TRAY = null, diceSig = '';
+
+const plazaFaceY = () => TILE_TOP + SC.plaza.yOffset;   // 广场铺装面 = 骰盘落地基准
+
+function clearDiceGroup() {
+  for (const c of [...diceGroup.children]) {
+    diceGroup.remove(c);
+    if (c.geometry) c.geometry.dispose();
+    for (const m of (Array.isArray(c.material) ? c.material : [c.material])) {
+      if (!m) continue;
+      if (m.map) m.map.dispose();
+      m.dispose();
+    }
+  }
+}
+
+/* 只回正位置（契约没变时走这里）：每回合 setState 都会调，不能反复烘 6 张点位图 */
+function layoutDice() {
+  const base = plazaFaceY();
+  M.diceLayout().forEach((slot, i) => {
+    const d = dieObjs[i];
+    if (d) d.position.set(slot.x, base + slot.y, slot.z);
+  });
+}
+
+function buildDiceSet() {
+  DICE = M.Models.get('dice');
+  TRAY = M.Models.get('diceTray');
+  const sig = JSON.stringify([DICE, TRAY, TILE_TOP, SC.plaza.yOffset]);
+  if (sig === diceSig && dieObjs.length) { layoutDice(); return; }
+
+  const keepQ = dieObjs.map((d) => d.quaternion.clone());   // 重建不重置上一掷的朝向
+  diceSig = sig;
+  clearDiceGroup();
+  dieObjs.length = 0;
+  const base = plazaFaceY();
+
+  /* ---- 骰盘：按 parts 逐个摆；rot 由 part 自带（torus 要横放） ---- */
+  for (const part of M.Models.partsOf(TRAY)) {
+    const mesh = new T.Mesh(partGeo(part), new T.MeshStandardMaterial({
+      color: part.color || '#ffffff',
+      roughness: part.roughness == null ? TRAY.roughness : part.roughness,
+      metalness: part.metalness == null ? TRAY.metalness : part.metalness
+    }));
+    mesh.position.set(part.pos[0], base + part.pos[1], part.pos[2]);
+    if (part.rot) mesh.rotation.set(part.rot[0], part.rot[1], part.rot[2]);
+    mesh.castShadow = !!TRAY.castShadow;
+    mesh.receiveShadow = !!TRAY.receiveShadow;
+    mesh.userData.part = part.name;
+    diceGroup.add(mesh);
+  }
+
+  /* ---- 骰子：box 走六面点位图，换成其它形状就退化成单色体（不炸） ---- */
+  const s = DICE.size;
+  const faceMats = (DICE.geo === 'box' && DICE.face)
+    ? DIE_FACE_ORDER.map((v) => new T.MeshStandardMaterial({
+        map: dieFaceTexture(v, DICE.face),
+        roughness: DICE.roughness, metalness: DICE.metalness
+      }))
+    : null;
+  const solidMat = faceMats ? null : new T.MeshStandardMaterial({
+    color: '#f2efe6', roughness: DICE.roughness, metalness: DICE.metalness
+  });
+
+  M.diceLayout().forEach((slot, i) => {
+    const geo = DICE.geo === 'box'
+      ? new T.BoxGeometry(s[0], s[1], s[2])
+      : partGeo({ geo: DICE.geo, size: s, seg: 24 });
+    const m = new T.Mesh(geo, faceMats || solidMat);
+    m.position.set(slot.x, base + slot.y, slot.z);
+    if (keepQ[i]) m.quaternion.copy(keepQ[i]);
+    m.castShadow = !!DICE.castShadow;
+    m.receiveShadow = !!DICE.receiveShadow;
+    diceGroup.add(m);
+    dieObjs.push(m);
+  });
+}
+buildDiceSet();
+renderer.shadowMap.needsUpdate = true;
 
 /* 「点 v 朝上」都是单轴旋转，v=1 作基准姿态 */
 const AXIS_X = new T.Vector3(1, 0, 0), AXIS_Z = new T.Vector3(0, 0, 1);
@@ -1082,20 +1164,25 @@ function dieQuat(v) {
 }
 let dieAnimId = 0;
 function rollDice3D(a, b) {
-  const vals = [Math.min(6, Math.max(1, a | 0)), Math.min(6, Math.max(1, b | 0))];
+  if (!dieObjs.length) return;
+  const n = dieObjs.length;
+  const vals = [a, b].slice(0, n).map((v) => Math.min(6, Math.max(1, v | 0)));
+  while (vals.length < n) vals.push(1 + Math.floor(Math.random() * 6));   // count > 2 时补随机点
   const id = ++dieAnimId;                    // 连续掷点时只让最后一轮负责收尾
-  const t0 = performance.now(), dur = 520;
+  const t0 = performance.now();
+  const ms = (DICE && DICE.roll && DICE.roll.ms) || 520;
+  const turns = (DICE && DICE.roll && DICE.roll.turns) || 3;
   const from = dieObjs.map((d) => d.quaternion.clone());
   const to = vals.map(dieQuat);
-  const spin = [new T.Vector3(0.7, 1, 0.4).normalize(), new T.Vector3(0.4, 1, 0.8).normalize()];
+  const spin = dieObjs.map((_, i) => new T.Vector3(0.7 - i * 0.3, 1, 0.4 + i * 0.4).normalize());
   function step() {
     if (id !== dieAnimId) return;
-    const k = Math.min(1, (performance.now() - t0) / dur);
+    const k = Math.min(1, (performance.now() - t0) / ms);
     const e = 1 - Math.pow(1 - k, 3);        // easeOutCubic：先快后慢，像骰子落定
     dieObjs.forEach((d, i) => {
       const q = from[i].clone().slerp(to[i], e);
       d.quaternion.copy(q).multiply(
-        new T.Quaternion().setFromAxisAngle(spin[i], (1 - e) * Math.PI * 3));   // 残余自旋
+        new T.Quaternion().setFromAxisAngle(spin[i], (1 - e) * Math.PI * turns));   // 残余自旋
     });
     renderer.shadowMap.needsUpdate = true;
     requestRender();

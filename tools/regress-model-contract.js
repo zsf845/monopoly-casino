@@ -192,18 +192,20 @@ ok('VISUAL_STATES 与 modelsFor 一致且 6 项', () => {
   assert.strictEqual(M.VISUAL_STATES[5].model.key, 'house.hotel');
 });
 
-ok('Models.get：token / track / scene / crown / station / 三档都可取，未知输入报错', () => {
+ok('Models.get：token / track / scene / crown / station / dice / diceTray 都可取，未知输入报错', () => {
   assert.strictEqual(M.Models.get('token').key, 'token');
   assert.strictEqual(M.Models.get('track').key, 'track');
   assert.strictEqual(M.Models.get('scene').key, 'scene');
   assert.strictEqual(M.Models.get('crown').key, 'crown');
   assert.strictEqual(M.Models.get('station').key, 'station');
+  assert.strictEqual(M.Models.get('dice').key, 'dice');
+  assert.strictEqual(M.Models.get('diceTray').key, 'diceTray');
   assert.strictEqual(M.Models.get('house', 'empty'), null);
   assert.strictEqual(M.Models.get('house', 'low').label, '低层小屋');
   assert.strictEqual(M.Models.get('house', 'hotel').geo, 'composite');
   assert.throws(() => M.Models.get('house', 'tower'), /未知 level/);
   assert.throws(() => M.Models.get('house', 'landmark'), /未知 level/);   // v1 的档位名已不存在
-  assert.throws(() => M.Models.get('dice'), /未知 kind/);
+  assert.throws(() => M.Models.get('diceX'), /未知 kind/);
 });
 
 ok('track：4 条直路拓扑，圆角环 path 已删；换路面不动拓扑', () => {
@@ -292,6 +294,74 @@ ok('token：复合造型可整体替换，调用点与 partsOf 形态不变', ()
   assert.strictEqual(after.length, 2);
   assert.strictEqual(after[1].geo, 'box');
   assert.strictEqual(after[1].color, 'self', 'self = 吃实例色（玩家色）');
+});
+
+// 5) 骰子 + 骰盘（v2.3）：造型在契约，落点是规则
+const part = (tray, name) => tray.parts.find(p => p.name === name);
+
+ok('dice / diceTray：几何自洽 —— 骰子待在托面里，不压中心钮、不越盘沿', () => {
+  const d = M.Models.get('dice'), t = M.Models.get('diceTray');
+  assert.strictEqual(d.count, 2);
+  assert.ok(d.size.every(v => v > 0), '尺寸必须为正');
+  assert.ok(Math.abs(d.size[0] - d.size[1]) < 1e-9 && Math.abs(d.size[1] - d.size[2]) < 1e-9, '骰子是立方');
+
+  const deck = part(t, 'deck'), hub = part(t, 'hub'), base = part(t, 'base');
+  assert.ok(Math.abs(deck.pos[1] + deck.size[1] / 2 - t.deckY) < 1e-9, 'deckY 必须等于托面顶面');
+  assert.ok(deck.size[0] < base.size[0], '托面比盘身小，才有内凹台阶');
+
+  const inner = d.gap / 2 - d.size[0] / 2;      // 骰子内缘到盘心的距离
+  assert.ok(inner > hub.size[0] / 2, `内缘 ${inner} 必须让开中心钮 ${hub.size[0] / 2}`);
+  const outer = d.gap / 2 + d.size[0] / 2;      // 骰子外缘
+  assert.ok(outer < deck.size[0] / 2, `外缘 ${outer} 必须落在托面 ${deck.size[0] / 2} 内`);
+
+  assert.ok(t.parts.every(p => p.pos[1] + p.size[1] / 2 <= t.size[1] + 1e-9), '部件不越包围盒高度');
+  assert.ok(t.size[0] / 2 < 4.5 - 0.5, '骰盘半径要给中央空地留出棋子泊位的余量');
+});
+
+ok('diceLayout：两枚对称落在托面上，count / 高度变化自动跟随', () => {
+  const d = M.Models.get('dice'), t = M.Models.get('diceTray');
+  const a = M.diceLayout();
+  assert.strictEqual(a.length, 2);
+  assert.ok(Math.abs(a[0].x + a[1].x) < 1e-12, '以盘心对称铺在 x 轴上');
+  assert.ok(Math.abs(a[1].x - a[0].x - d.gap) < 1e-9, '中心距 = gap');
+  const top = t.yOffset + t.deckY + d.lift;
+  a.forEach(s => assert.ok(Math.abs(s.y - (top + d.size[1] / 2)) < 1e-9, '骰心 = 托面 + lift + 半高'));
+  assert.ok(Math.abs(a[0].z) < 1e-12 && Math.abs(a[1].z) < 1e-12, '两枚同一排（z=0）');
+
+  M.Models.register('dice', { count: 3, size: [1, 1, 1] });
+  const b = M.diceLayout();
+  assert.strictEqual(b.length, 3);
+  assert.ok(Math.abs(b[0].x + b[2].x) < 1e-12, '3 枚也居中');
+  assert.ok(Math.abs(b[1].y - (top + 0.5)) < 1e-9, '半高跟着 size 走');
+  M.Models.register('dice', { count: 2, size: [0.86, 0.86, 0.86] });   // 还原
+  assert.strictEqual(M.diceLayout().length, 2);
+});
+
+ok('替换骰子 / 骰盘：只调 register，落点规则与 partsOf 形态不变', () => {
+  const d0 = M.Models.get('dice'), t0 = M.Models.get('diceTray');
+  const trayParts = M.Models.partsOf(t0).length;
+
+  /* 换骰子造型（模拟美术骰）+ 换盘厚 */
+  M.Models.register('dice', { geo: 'sphere', size: [0.9, 0.9, 0.9] });
+  M.Models.register('diceTray', { deckY: 0.22 });
+  const d1 = M.Models.get('dice'), t1 = M.Models.get('diceTray');
+  assert.strictEqual(d1.geo, 'sphere');
+  assert.strictEqual(d1.face.px, 128, '深合并保留未覆盖的点数参数');
+  assert.strictEqual(t1.parts.length, trayParts, '盘厚变化不动部件表');
+  assert.ok(Math.abs(M.diceLayout()[0].y - (t1.yOffset + 0.22 + d1.lift + 0.45)) < 1e-9, '抬盘 → 骰子跟着抬高');
+
+  /* 换部件表（木纹盘 + 单层托面）也不影响调用形态 */
+  M.Models.register('diceTray', { parts: [
+    { name: 'base', geo: 'cyl', size: [3.0, 0.2, 3.0], pos: [0, 0.1, 0], color: '#7a5230' }
+  ] });
+  const t2 = M.Models.get('diceTray');
+  assert.strictEqual(M.Models.partsOf(t2).length, 1);
+  assert.strictEqual(t2.size[0], 3.24, '未覆盖的包围盒保留');
+
+  M.Models.register('dice', { geo: d0.geo, size: d0.size, count: d0.count });
+  M.Models.register('diceTray', { deckY: t0.deckY, parts: t0.parts });   // 还原
+  assert.strictEqual(M.Models.get('dice').geo, 'box');
+  assert.strictEqual(M.Models.partsOf(M.Models.get('diceTray')).length, trayParts);
 });
 
 console.log(`\nregress-model-contract: ${n} 项全部通过`);
