@@ -7119,6 +7119,9 @@ function startFireworks(duration = FW_MS) {
    特效事件
    ========================================================= */
 socket.on('fx', async (p) => {
+  /* 3D 视图跟 2D 吃同一条 fx 流（v2.9）：骰子/走格要和其它人同步，不能等 state。
+     state 是整段结算完才发一次的，只靠它会让 3D 全程慢一拍、骰子和棋子挤在一起动。 */
+  if (board3dOn && V3) { try { V3.B3D.applyFx(p); } catch (e) { /* 渲染层出错不影响 2D */ } }
   switch (p.type) {
     case 'dice':
       await rollDiceAnim(p.values);

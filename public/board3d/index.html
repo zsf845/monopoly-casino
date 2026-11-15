@@ -321,17 +321,11 @@ abMsgs.id = 'abMsgs';
 abMsgs.style.cssText = 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center';
 actionBar.appendChild(abMsgs);
 
-let lastDiceKey = '';
+/* 骰子翻滚：判重与动画都在引擎里（B3D.syncDice），页面只负责转达 ——
+   S1 抽引擎时这里还在调旧的全局 rollDice3D，导致观战页每次 state 都抛异常、
+   状态栏跟着一起死。骰子命中 fx 流后这里只作 state 兜底。 */
 function renderDice(s) {
-  const d = Array.isArray(s && s.dice) ? s.dice : null;
-  if (!d || (!d[0] && !d[1])) {
-    if (s && s.phase === 'lobby') lastDiceKey = '';   // 回大厅才算真的清空
-    return;                                            // 回合切换引擎清零 → 桌面保留上一掷
-  }
-  const key = (d[0] | 0) + ',' + (d[1] | 0);
-  if (key === lastDiceKey) return;                     // 同一掷不重播翻滚
-  lastDiceKey = key;
-  rollDice3D(d[0], d[1]);
+  B3D.syncDice(s);
 }
 
 /* ---- 操作栏：观战只有状态提示（2D 里观战者看到的也是这一行 + 在等谁） ---- */
@@ -408,6 +402,7 @@ if (ROOM_ID) {
     const clip = lastLog.length > 40 ? lastLog.slice(0, 39) + '…' : lastLog;
     paintBar(clip || '对局进行中');
   });
+  sock.on('fx', (p) => { if (window.B3D) window.B3D.applyFx(p); });   // 骰子/走格与 2D 同拍
   sock.on('disconnect', () => paintBar('连接断开，重连中…', true));
 } else {
   renderUI(null);                                  // demo：空面板，不假装有对局

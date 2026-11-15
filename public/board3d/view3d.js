@@ -902,21 +902,16 @@ const easeInOut = (u) => (u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2)
 /* 路心锚点 → 路径点；起点用「当前渲染位置」，终点用「泊位座位」
    拐角格不铺沥青，中间经过拐角时走**路心拐点**（±4.79）而不是格心，
    这样转角是沿直角环拐过去的，不会斜着切进地块。 */
-function tokenPath(fromPos, toPos, startPt, endPt) {
-  const N = tiles.length;
-  const pts = [{ x: startPt.x, y: startPt.y, z: startPt.z }];
-  const delta = ((toPos - fromPos) % N + N) % N;
-  for (let k = 1; k < delta; k++) {
-    const idx = (fromPos + k) % N;
-    if (tiles[idx].data.t === 'corner') {
-      const a = trackAnchor(idx), b = berthPoint(idx);
-      pts.push({ x: a.x, y: b.y, z: a.z });
-    } else {
-      const a = berthPoint(idx);
-      pts.push({ x: a.x, y: a.y, z: a.z });
-    }
+function tileAnchorPt(idx) {
+  if (tiles[idx] && tiles[idx].data.t === 'corner') {
+    const a = trackAnchor(idx), b = berthPoint(idx);
+    return { x: a.x, y: b.y, z: a.z };
   }
-  pts.push({ x: endPt.x, y: endPt.y, z: endPt.z });
+  const a = berthPoint(idx);
+  return { x: a.x, y: a.y, z: a.z };
+}
+
+function withSegs(pts) {
   const seg = [];
   let L = 0;
   for (let i = 1; i < pts.length; i++) {
@@ -924,6 +919,15 @@ function tokenPath(fromPos, toPos, startPt, endPt) {
     seg.push(d); L += d;
   }
   return { pts, seg, L };
+}
+
+function tokenPath(fromPos, toPos, startPt, endPt) {
+  const N = tiles.length;
+  const pts = [{ x: startPt.x, y: startPt.y, z: startPt.z }];
+  const delta = ((toPos - fromPos) % N + N) % N;
+  for (let k = 1; k < delta; k++) pts.push(tileAnchorPt((fromPos + k) % N));
+  pts.push({ x: endPt.x, y: endPt.y, z: endPt.z });
+  return withSegs(pts);
 }
 
 /* 沿路径按弧长平滑取点（只给「同格重排」这类近距归位用，不叠跳跃） */
@@ -959,7 +963,7 @@ function evalMotion(m) {
     const u = t / m.dur;
     return u >= 1 ? Object.assign({}, m.end) : tokenSlide(m, easeInOut(u));
   }
-  const u = t / TOK.cfg.hopStep;                   // 已经走到第几格（浮点）
+  const u = t / (m.step || TOK.cfg.hopStep);       // 已经走到第几格（浮点）
   const i = Math.floor(u);
   if (i >= m.seg.length) return Object.assign({}, m.end);
   const f = Math.min(1, (u - i) / TOK.cfg.hopAir); // 格内空中进度
@@ -1038,6 +1042,69 @@ function tokenKick() {
   TOK.raf = requestAnimationFrame(tokenLoop);
 }
 
+/* ---------- 5.4c 服务端 fx 流驱动（v2.9） ----------
+   3D 原来只吃 state 快照，可 state 是「整段结算完」才发一次 ——
+   服务端 doRoll 的顺序是 fx dice → 睡 DICE_MS(900ms) → fx move →
+   睡 n×HOP_MS(165ms)+260 → 最后才 sendState。于是点「掷骰子」后棋盘要静默
+   一两秒才整体开播，骰子和棋子还挤在同一帧动 —— 就是「点掷骰子卡一下，
+   等骰子动起来棋子已经在走了」。
+   现在 3D 跟 2D 吃同一条 fx 流：dice 立刻转、move 立刻逐格跳，节奏与线上
+   服务端的 DICE_MS / HOP_MS 对齐；state 只做权威纠偏（座位 / 传送 / 兜底）。
+   收不到 fx 的场合（中途打开 3D、半路进房、断线补帧）仍走 state 差量那条路。 */
+function applyFx(p) {
+  if (!p || !p.type) return;
+  if (p.type === 'dice') {
+    const v = Array.isArray(p.values) ? p.values : [];
+    if (v.length < 2) return;
+    /* fx dice 只在服务端真掷骰时才发 → 每条都要翻，不能按点数判重
+       （连续两掷同点数会被旧判重吞掉，骰子一动不动）。记下 key 只是为了
+       让随后的 state 快照别再重播一次。 */
+    lastDiceKey = (v[0] | 0) + ',' + (v[1] | 0);
+    rollDice3D(v[0], v[1]);
+    return;
+  }
+  if (p.type !== 'move') return;
+  const pid = p.playerId;
+  let k = -1;
+  for (let i = 0; i < TOK.seats.length; i++) if (TOK.seats[i] && TOK.seats[i].pid === pid) { k = i; break; }
+  if (k < 0) return;                                 // 这枚棋子还没渲染出来，交给 state
+  const path = Array.isArray(p.path) ? p.path.filter((n) => n != null) : [];
+  const prev = TOK.move.get(pid);
+  const cur = prev ? Object.assign({}, prev.end) : (TOK.cur.get(pid) || TOK.seats[k]);
+
+  if (p.teleport || !path.length) {                  // 传送（入狱 / 回起点）：直接落位
+    /* 落在目标格的泊位锚点上（不铺路径）。这里拿的是「格」的锚点而不是精确座位，
+       随后那次 state 会用 settle 微调几十厘米 —— 比横穿全盘滑 170ms 正确得多 */
+    const at = path.length ? tileAnchorPt(path[path.length - 1]) : { x: TOK.seats[k].x, y: TOK.seats[k].y, z: TOK.seats[k].z };
+    TOK.move.delete(pid);
+    TOK.cur.set(pid, at);
+    writeSeat(k, at);
+    if (path.length) TOK.prevPos.set(pid, path[path.length - 1]);
+    for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
+    renderer.shadowMap.needsUpdate = true;
+    requestRender();
+    return;
+  }
+
+  const n = path.length;
+  /* 一格一步、与服务端同拍：整段要在「服务端等待窗」(n×165+260) 内走完，
+     否则下一次 fx / state 会追尾。短距离仍用 206ms 的慢速手感，长距离自动压回 165~190ms */
+  const step = Math.min(TOK.cfg.hopStep, (n * 165 + 200) / n);
+  const pts = [{ x: cur.x, y: cur.y, z: cur.z }];
+  for (const idx of path) pts.push(tileAnchorPt(idx));
+  const geo = withSegs(pts);
+  const to = path[n - 1];
+  const t0 = prev ? Math.max(TOK.clock, prev.t0 + prev.dur) : TOK.clock;
+  TOK.move.set(pid, {
+    ...geo, end: Object.assign({}, pts[pts.length - 1]), idx: k, from: null, to,
+    mode: 'hop', step, t0, dur: geo.seg.length * step
+  });
+  TOK.prevPos.set(pid, to);                          // 下一个 state 的 pos 就是它，别再铺一遍
+  writeSeat(k, cur);
+  for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
+  tokenKick();
+}
+
 function buildTokens() {
   for (const m of tokenMeshes) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }
   tokenMeshes.length = 0;
@@ -1113,8 +1180,16 @@ function buildTokens() {
     const cur = TOK.cur.get(pid);
     const active = TOK.move.get(pid);
 
-    if (active && prevPos === s.pl.pos) {         // 还在走，且目标没变 → 接着走
+    if (active && (active.to === s.pl.pos || prevPos === s.pl.pos)) {
+      /* 还在走，且目标没变 → 接着走。v2.9：fx 驱动的走格在 state 到达时
+         pos 已经等于终点，必须按 active.to 认，不能拿 prevPos 重铺一遍路径
+         （否则会从当前位置重新起跳一次，看起来就是「走一半又顿一下」）。
+         顺带把终点座位校正到新的落座点（同格多人时泊位会错开）。 */
       active.idx = k;
+      if (active.to === s.pl.pos) {
+        active.end = end;
+        if (active.pts.length) active.pts[active.pts.length - 1] = { x: end.x, y: end.y, z: end.z };
+      }
       writeSeat(k, TOK.cur.get(pid) || end);
       return;
     }
@@ -1469,6 +1544,7 @@ function dieQuat(v) {
   return q;
 }
 let dieAnimId = 0;
+let dieShadowTick = 0;
 function rollDice3D(a, b) {
   if (!dieObjs.length) return;
   const n = dieObjs.length;
@@ -1490,7 +1566,9 @@ function rollDice3D(a, b) {
       d.quaternion.copy(q).multiply(
         new T.Quaternion().setFromAxisAngle(spin[i], (1 - e) * Math.PI * turns));   // 残余自旋
     });
-    renderer.shadowMap.needsUpdate = true;
+    /* 隔帧烘阴影（与走格同理）：翻滚期间每帧重烘 2048² 阴影是这段动画最大的一笔
+       GPU 开销，30Hz 的影子肉眼看不出迟滞。开头这一帧必须烘，否则起手是旧影子 */
+    if ((++dieShadowTick & 1) === 0 || k === 0 || k >= 1) renderer.shadowMap.needsUpdate = true;
     requestRender();
     if (k < 1) requestAnimationFrame(step);
     else dieObjs.forEach((d, i) => d.quaternion.copy(to[i]));
@@ -1986,7 +2064,7 @@ function syncDice(s) {
 }
 
 const B3D = {
-  mount, unmount, resize, syncDice,
+  mount, unmount, resize, syncDice, applyFx,
   setState: (s) => { ST = normalizeState(s); rebuildAll(); },
   state: () => JSON.parse(JSON.stringify(ST)),
   canvas: () => canvas,
