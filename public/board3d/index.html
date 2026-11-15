@@ -1061,7 +1061,7 @@ const tokenMeshes = [];
      · setState 每秒一次，重建时若该玩家还在走，接着走，不能跳回终点
      · headless 没有 rAF，用 __MPB.animTick(ms) 手动推进（与浏览器同一套时钟） */
 const TOK = {
-  clock: 0, raf: 0, last: 0,
+  clock: 0, raf: 0, last: 0, shadowTick: 0,
   move: new Map(),        // pid -> {pts, seg, L, t0, dur, end, idx}
   cur: new Map(),         // pid -> 当前渲染位置（跨 rebuild 保持连续）
   prevPos: new Map(),     // pid -> 上一快照的 pos
@@ -1180,7 +1180,9 @@ function tokenTick() {
     } else running = true;
   });
   for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
-  renderer.shadowMap.needsUpdate = true;
+  /* 隔帧烘阴影（v2.8.2）：走格期间每帧重烘 2048² 阴影是动画期最大的一笔 GPU 开销，
+     影子 30Hz 更新肉眼看不出迟滞，直接省一半。 */
+  if ((++TOK.shadowTick & 1) === 0) renderer.shadowMap.needsUpdate = true;
   draw();
   if (!running && TOK.watch) { clearTimeout(TOK.watch); TOK.watch = 0; }
   return running;
@@ -1766,6 +1768,7 @@ let raf = 0;
 function draw() {
   applyCam();
   renderer.render(scene, cam);
+  if (window.__FPS_MARK) window.__FPS_MARK();     // ?fps=1 时统计真正画出的帧
 }
 function requestRender() {
   if (!raf) raf = requestAnimationFrame(() => { raf = 0; draw(); });
@@ -1885,10 +1888,83 @@ function resize() {
 
 addEventListener('resize', () => { view = presetView(); resize(); });
 
+/* ---------- 自适应画质（v2.8.2） ----------
+   同页不同机器帧率差很多：独显台式机 60fps，集显 / 4K 大窗口可能 20~30fps。
+   本页**没有锁帧**（按需渲染：只有状态变化、拖动、动画时才画帧），掉帧来自像素量
+   —— 绘制缓冲 = 舞台 CSS 尺寸 × pixelRatio，像素数是平方级增长。
+   首屏后先跑 70 帧真渲染量实际帧间隔（被 vsync 卡住时丢帧会直接体现在间隔上）：
+     · 中位 > 34ms（<30fps）→ 降档 2：DPR 1 + 1024 阴影 + PCF
+     · 中位 > 21ms（<48fps）→ 降档 1：DPR ≤1.5
+     · 否则不动
+   手动指定：?q=high 保持原样 / ?q=low 直接降到档 2。
+   调试口：__MPB.quality() 看当前档位与实测帧间隔。 */
+const QUALITY = { level: 0, base: Math.min(devicePixelRatio, 2), ratio: Math.min(devicePixelRatio, 2), gap: 0 };
+
+function setQuality(level) {
+  QUALITY.level = level;
+  QUALITY.ratio = level >= 2 ? 1 : (level === 1 ? Math.min(1.5, QUALITY.base) : QUALITY.base);
+  renderer.setPixelRatio(QUALITY.ratio);
+  if (level >= 2) {
+    dir.shadow.mapSize.set(1024, 1024);
+    if (dir.shadow.map) { dir.shadow.map.dispose(); dir.shadow.map = null; }
+    renderer.shadowMap.type = T.PCFShadowMap;
+    scene.traverse((o) => {
+      if (!o.material) return;
+      (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => { m.needsUpdate = true; });
+    });
+  }
+  resize();
+  renderer.shadowMap.needsUpdate = true;
+  draw();
+}
+
+function autoQuality() {
+  if (/[?&]q=high/.test(location.search)) return;
+  if (/[?&]q=low/.test(location.search)) { setQuality(2); return; }
+  if (typeof requestAnimationFrame !== 'function') return;
+  const gaps = []; let last = 0, n = 0;
+  const step = () => {
+    n++;
+    const now = performance.now();
+    if (last) gaps.push(now - last);
+    last = now;
+    renderer.shadowMap.needsUpdate = true;
+    applyCam(); renderer.render(scene, cam);
+    if (n < 70) { requestAnimationFrame(step); return; }
+    gaps.sort((a, b) => a - b);
+    QUALITY.gap = +(gaps[gaps.length >> 1] || 16.7).toFixed(1);
+    if (QUALITY.gap > 34) setQuality(2);
+    else if (QUALITY.gap > 21) setQuality(1);
+  };
+  requestAnimationFrame(step);
+}
+
+/* ?fps=1：右下角实时帧率徽标。只统计**真正画了的帧** —— 静止时显示 0/静止是正常的，
+   因为这个页面按需渲染，没有动画就不画帧（这正是省电的原因，不是卡）。 */
+const FPS = { on: /[?&]fps=1/.test(location.search), t: [] };
+if (FPS.on) {
+  window.__FPS_MARK = () => {
+    const now = performance.now();
+    FPS.t.push(now);
+    while (FPS.t.length && now - FPS.t[0] > 1000) FPS.t.shift();
+  };
+  const badge = document.createElement('div');
+  badge.style.cssText = 'position:fixed;right:10px;bottom:10px;z-index:99;padding:4px 8px;border-radius:6px;' +
+    'background:rgba(8,12,20,.85);color:#9fe8b0;font:600 12px/1.4 ui-monospace,Menlo,monospace;pointer-events:none';
+  document.body.appendChild(badge);
+  setInterval(() => {
+    const n = FPS.t.length;
+    badge.textContent = n < 2
+      ? `静止 · DPR ${QUALITY.ratio} · Q${QUALITY.level} · ${QUALITY.gap}ms`
+      : `${n} fps · DPR ${QUALITY.ratio} · Q${QUALITY.level} · ${QUALITY.gap}ms`;
+  }, 400);
+}
+
 /* 首帧：烘阴影 → 渲染 → 报成本 */
 renderer.shadowMap.needsUpdate = true;
 resize();
 stat();
+autoQuality();          // 首屏后自测 70 帧，掉帧就自动降档
 
 /* 测试口（headless 用，rAF 在无 BeginFrame 时不跑） */
 function poke() {
@@ -1899,6 +1975,7 @@ function poke() {
 window.__MPB = {
   scene, renderer, cam, models: M,
   view: () => view, resetView, requestRender,
+  quality: () => Object.assign({}, QUALITY), setQuality,
   renderNow: () => { applyCam(); renderer.render(scene, cam); stat(); },
 
   /* ---- 走格动画（S3）验收口：headless 没有 rAF，手动推时钟 ----
