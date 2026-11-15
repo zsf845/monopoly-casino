@@ -5,79 +5,170 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
 <title>3D 棋盘 · 真实对局观战（/board3d/?room=房号）</title>
 <style>
-  :root{ --bg:#070b12; --fg:#e6edf7; --dim:#8fa3bd; }
+  /* ⚠️ UI 变量与组件样式从 public/style.css 原样搬来（同一套 class、同一套色值）。
+     3D 页只负责把 canvas 摆进 #stage，其余一律复用 2D 的外观，日后改 2D 样式直接同步。 */
+  :root{
+    --bg:#070b12; --fg:#e6edf7; --dim:#8fa3bd;
+    --panel:rgba(255,255,255,.045); --panel-2:rgba(255,255,255,.075);
+    --line:rgba(255,255,255,.09); --line-strong:rgba(255,255,255,.18);
+    --text:#eaeffb; --muted:#8fa0c0; --gold:#f5c451; --gold-2:#e0a028;
+    --good:#34d399; --bad:#fb7185; --radius:16px;
+    --font:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  }
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-  html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--fg);
-    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
-  #cv{display:block;width:100%;height:100%;touch-action:none}
-  #hud{position:fixed;left:10px;top:10px;padding:7px 10px;border-radius:9px;
+  html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--fg);font-family:var(--font)}
+
+  /* ---------- 三栏骨架：顶栏 / 玩家面板 + 3D 舞台 + 操作栏 ---------- */
+  #app{position:fixed;inset:0;display:flex;flex-direction:column;color:var(--text)}
+  #topbar2d{flex:0 0 auto;height:52px;padding:0 14px;display:flex;align-items:center;
+    justify-content:space-between;gap:10px;border-bottom:1px solid var(--line);
+    background:rgba(9,14,26,.82);backdrop-filter:blur(14px)}
+  .tb-left,.tb-right{display:flex;align-items:center;gap:10px;min-width:0}
+  .tb-logo{font-weight:800;letter-spacing:1.5px;font-size:14px;white-space:nowrap}
+  .tb-chip{font-size:11.5px;padding:5px 11px;border-radius:20px;background:rgba(255,255,255,.06);
+    border:1px solid var(--line);color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+  #tbLog{font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;
+    text-overflow:ellipsis;max-width:38vw}
+  .mini-btn{padding:6px 11px;border-radius:9px;border:1px solid var(--line);background:var(--panel-2);
+    color:#cfe0f5;font-size:12px;cursor:pointer;white-space:nowrap}
+  .mini-btn:active{background:rgba(40,70,110,.9)}
+
+  #layout{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:268px minmax(0,1fr);
+    gap:12px;padding:12px}
+  #playersPanel{min-height:0;display:flex;flex-direction:column;
+    background:linear-gradient(180deg,rgba(20,29,49,.72),rgba(12,18,33,.72));
+    border:1px solid var(--line);border-radius:var(--radius);backdrop-filter:blur(12px);overflow:hidden}
+  .panel-title{flex:0 0 auto;padding:12px 14px;font-size:12px;letter-spacing:1.4px;
+    color:var(--muted);border-bottom:1px solid var(--line)}
+  #playersList{flex:1 1 auto;overflow:auto;padding:10px;display:flex;flex-direction:column;gap:9px}
+  #boardCol{display:flex;flex-direction:column;min-width:0;min-height:0;gap:10px}
+  #stage{position:relative;flex:1 1 auto;min-height:0;border-radius:18px;overflow:hidden;
+    background:#070b12;border:1px solid rgba(255,255,255,.07)}
+  #cv{position:absolute;inset:0;display:block;width:100%;height:100%;touch-action:none}
+  #hud{position:absolute;left:10px;top:10px;padding:7px 10px;border-radius:9px;
     background:rgba(8,13,20,.72);border:1px solid rgba(120,160,220,.18);
     font:11px/1.55 ui-monospace,Menlo,Consolas,monospace;color:var(--dim);pointer-events:none;
     backdrop-filter:blur(8px);white-space:pre}
   #hud b{color:#cfe0f5;font-weight:600}
-  #tip{position:fixed;left:50%;transform:translateX(-50%);bottom:14px;padding:6px 13px;border-radius:999px;
-    background:rgba(8,13,20,.7);border:1px solid rgba(120,160,220,.16);
-    font-size:11.5px;color:var(--dim);pointer-events:none;white-space:nowrap;backdrop-filter:blur(8px)}
-  #bar{position:fixed;right:10px;top:10px;display:flex;flex-direction:column;gap:6px}
-  #bar button{padding:6px 11px;border-radius:8px;border:1px solid rgba(120,160,220,.22);
-    background:rgba(14,22,34,.86);color:#cfe0f5;font-size:12px;cursor:pointer}
-  #bar button:active{background:rgba(40,70,110,.9)}
+  /* ---------- 玩家资产卡：照搬 style.css .pcard 全套 ---------- */
+  .pcard{position:relative;padding:10px 11px;border-radius:13px;background:rgba(255,255,255,.045);
+    border:1px solid var(--line);transition:transform .2s,box-shadow .25s,border-color .25s}
+  .pcard.active{border-color:rgba(245,196,81,.6);
+    box-shadow:0 0 0 1px rgba(245,196,81,.25),0 8px 26px rgba(245,196,81,.16)}
+  .pcard.active::before{content:'';position:absolute;left:0;top:12%;bottom:12%;width:3px;
+    border-radius:3px;background:var(--gold)}
+  .pcard.bankrupt{opacity:.42;filter:grayscale(.75)}
+  .pcard.offline{opacity:.62}
+  .pc-head{display:flex;align-items:center;gap:9px}
+  .pc-av{width:34px;height:34px;border-radius:11px;display:grid;place-items:center;font-size:18px;
+    background:rgba(0,0,0,.32);border:1.5px solid transparent;flex:0 0 auto}
+  .pc-av-wrap{position:relative;flex:0 0 auto}
+  .pc-seat{position:absolute;right:-5px;bottom:-5px;min-width:15px;height:15px;padding:0 3px;
+    border-radius:8px;background:var(--gold);color:#3b2a05;font-size:10px;font-style:normal;
+    font-weight:800;line-height:15px;text-align:center;font-variant-numeric:tabular-nums;
+    box-shadow:0 0 0 1.5px #141c2c;pointer-events:none}
+  .pc-name{flex:1;min-width:0}
+  .pc-name b{display:block;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .pc-name span{font-size:10.5px;color:var(--muted)}
+  .pc-money{font-size:14px;font-weight:800;color:var(--gold);font-variant-numeric:tabular-nums}
+  .pc-bar{height:3px;border-radius:3px;background:rgba(255,255,255,.09);margin:8px 0 7px;overflow:hidden}
+  .pc-bar i{display:block;height:100%;border-radius:3px;transition:width .6s cubic-bezier(.2,.8,.3,1)}
+  .pc-props{display:flex;flex-wrap:wrap;gap:4px}
+  .pc-props.empty{font-size:10.5px;color:var(--muted)}
+  .prop-chip{width:100%;max-width:100%;display:flex;align-items:center;gap:5px;font-size:10.5px;
+    padding:3px 6px;border-radius:6px;background:rgba(0,0,0,.3);border-left:3px solid var(--pc,#666);
+    color:#cbd6ec;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .prop-chip.mort{opacity:.5;text-decoration:line-through}
+  .pc-marks{font-style:normal;margin-right:1px}
+  .pc-tags{display:flex;gap:5px;margin-top:6px;flex-wrap:wrap}
+  .tag{font-size:10px;padding:2px 7px;border-radius:20px;background:rgba(255,255,255,.08);color:var(--muted)}
+  .tag.jail{background:rgba(251,113,133,.18);color:#ffbcc7}
+  .tag.bot{background:rgba(139,92,246,.24);color:#ded0ff}
+  .tag.managed{background:rgba(245,196,81,.22);color:#ffe6ab}
+  .tag.loan{background:rgba(251,113,133,.18);color:#ffbcc7}
 
-  /* ---- 观战信息层：玩家面板 / 状态提示 / 骰子（只读 state，全部不吃指针） ---- */
-  #pxPanel{position:fixed;left:0;right:0;bottom:46px;display:flex;justify-content:center;
-    align-items:flex-end;gap:6px;padding:0 8px;flex-wrap:wrap-reverse;pointer-events:none}
-  .px{min-width:78px;padding:4px 8px 5px;border-radius:9px;background:rgba(8,13,20,.74);
-    border:1px solid rgba(120,160,220,.16);text-align:center;color:#8fa3bd;
-    font-size:10px;line-height:1.35;backdrop-filter:blur(8px);
-    transition:border-color .25s,background .25s}
-  .px.on{border-color:rgba(240,200,90,.62);background:rgba(32,27,10,.82)}
-  .px.dead{opacity:.4}
-  .px .l1{display:flex;align-items:center;justify-content:center;gap:4px;color:#dfe9f7;font-size:10.5px}
-  .px .l1 i{width:7px;height:7px;border-radius:50%;flex:0 0 auto}
-  .px .l1 b{font-weight:600;max-width:56px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .px .rk{color:#6f819a;font-size:9px;font-weight:600}
-  .px .tag{font-size:9px;color:#93a8c2}
-  .px .m{color:#eef4fc;font-size:12.5px;font-weight:600;letter-spacing:.2px;margin-top:1px}
-  .px .n{color:#7c8ea6;font-size:9px}
-  #pendBar{position:fixed;left:50%;top:46px;transform:translateX(-50%);
-    max-width:min(560px,calc(100vw - 200px));padding:5px 13px;border-radius:999px;
-    background:rgba(8,13,20,.82);border:1px solid rgba(120,160,220,.24);color:#cfdcee;
-    font-size:11.5px;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
-    pointer-events:none;backdrop-filter:blur(8px)}
-  #pendBar[hidden]{display:none}
-  #pendBar.k-buy,#pendBar.k-build{border-color:rgba(120,175,255,.55);color:#dbe9ff}
-  #pendBar.k-debt,#pendBar.k-jail{border-color:rgba(240,140,90,.6);color:#ffdcc8}
-  #pendBar.k-auction{border-color:rgba(240,200,90,.62);color:#ffeec2}
-  #pendBar.k-casino{border-color:rgba(190,150,255,.6);color:#e8dbff}
-  #diceBox{position:fixed;left:10px;top:44px;display:flex;align-items:center;gap:2px;
-    padding:2px 8px 3px;border-radius:9px;background:rgba(8,13,20,.74);
-    border:1px solid rgba(120,160,220,.18);color:#e6edf7;font-size:19px;line-height:1;
-    pointer-events:none;backdrop-filter:blur(8px)}
-  #diceBox[hidden]{display:none}
-  #diceBox .sum{font-size:10px;color:#8fa3bd;margin-left:3px;letter-spacing:.3px}
-  #diceBox.pop{animation:diePop .4s ease-out}
-  @keyframes diePop{0%{transform:scale(1)}32%{transform:scale(1.2)}100%{transform:scale(1)}}
+  /* ---------- 操作栏（观战：状态提示 + 骰子） ---------- */
+  #actionBar{flex:0 0 auto;min-height:62px;display:flex;align-items:center;justify-content:center;
+    gap:10px;flex-wrap:wrap;padding:9px 14px;border-radius:14px;
+    background:linear-gradient(180deg,rgba(20,29,49,.8),rgba(12,18,33,.85));
+    border:1px solid var(--line);backdrop-filter:blur(12px)}
+  .ab-msg{font-size:13.5px;color:var(--muted);display:flex;align-items:center;gap:8px}
+  .ab-msg b{color:var(--text)}
+  .ab-msg .muted{color:var(--dim)}
+  .ab-msg.ab-watch{color:#cbd6ea}
+  .pulse-dot{width:7px;height:7px;border-radius:50%;background:var(--gold);animation:blink 1.1s infinite}
+  @keyframes blink{0%,100%{opacity:1}50%{opacity:.25}}
+
+  /* 骰子不在这里 —— 它是 3D 场景里的两个立方体（见 5.9），摆在棋盘中央 */
 
   /* 地块名称现已印在地块色带上（见 5.1b 名称图集），不再有 DOM 悬浮标签 */
-  @media (max-width:760px){
+
+  /* ---------- 移动端：玩家条横滑到顶部，3D 舞台尽量留高（照搬 2D 窄屏规则） ---------- */
+  @media (max-width:900px){
+    #topbar2d{height:auto;min-height:40px;padding:5px 10px}
+    .tb-logo{display:none}
+    .tb-left{gap:7px}
+    .tb-chip{font-size:10.5px;padding:4px 9px}
+    #tbLog{display:none}
+    .mini-btn{padding:5px 9px;font-size:11.5px}
+    #layout{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);
+      gap:7px;padding:7px 7px calc(7px + env(safe-area-inset-bottom,0px))}
+    #playersPanel .panel-title{display:none}
+    #playersList{flex-direction:row;overflow-x:auto;overflow-y:hidden;padding:7px;gap:7px;
+      scroll-snap-type:x proximity;-webkit-overflow-scrolling:touch}
+    .pcard{flex:0 0 auto;width:130px;min-height:84px;padding:7px 8px;scroll-snap-align:start}
+    .pc-props.empty{font-size:9.5px;line-height:1.7}
+    .pc-head{gap:7px;flex-wrap:wrap}
+    .pc-av{width:26px;height:26px;font-size:15px;border-radius:8px}
+    .pc-seat{min-width:14px;height:14px;padding:0 2px;font-size:10px;line-height:14px;right:-4px;bottom:-4px}
+    .pc-name b{font-size:11.5px}
+    .pc-name span{display:none}
+    .pc-money{flex:0 0 100%;text-align:right;font-size:12px;margin-top:2px}
+    .pc-bar{display:none}
+    .pc-tags{display:none}
+    .pc-props{gap:3px;max-height:21px;overflow:hidden}
+    .prop-chip{width:9px;height:9px;padding:0;gap:0;border:none;border-radius:2px;flex:0 0 auto;
+      background:var(--pc,#64748b);font-size:0}
+    .prop-chip.mort{opacity:.28;text-decoration:none}
+    .prop-chip.has-house{box-shadow:0 0 0 1.5px #4ade80}
+    .prop-chip.has-hotel{box-shadow:0 0 0 1.5px #f87171}
     #hud{font-size:10px;padding:5px 8px;left:8px;top:8px}
-    #tip{font-size:10.5px;padding:5px 10px;bottom:10px}
-    #pxPanel{bottom:42px;gap:5px}
-    .px{min-width:66px;padding:3px 6px 4px;font-size:9.5px}
-    .px .l1{font-size:9.5px}
-    .px .l1 b{max-width:44px}
-    .px .m{font-size:11.5px}
-    .px .n{font-size:8.5px}
-    #pendBar{top:42px;font-size:10.5px;padding:4px 10px;max-width:calc(100vw - 180px)}
-    #diceBox{top:42px;font-size:17px}
+    #actionBar{min-height:52px;padding:7px 9px;gap:8px;border-radius:13px}
+    .ab-msg{font-size:12.5px}
   }
 </style>
 </head>
 <body>
-<canvas id="cv"></canvas>
-<div id="hud">加载中…</div>
-<div id="bar"><button id="btnReset">复位视角</button></div>
-<div id="tip">拖拽旋转 · 滚轮/捏合缩放 · 右键/双指平移 · 双击复位</div>
+<div id="app">
+  <header id="topbar2d">
+    <div class="tb-left">
+      <span class="tb-logo">🎲 地产大亨</span>
+      <span class="tb-chip" id="tbRoom">房间 ----</span>
+      <span class="tb-chip" id="tbRound">第 1 轮</span>
+    </div>
+    <div class="tb-right">
+      <span id="tbLog"></span>
+      <button id="btnReset" class="mini-btn">复位视角</button>
+    </div>
+  </header>
+
+  <div id="layout">
+    <!-- 玩家资产：结构与 class 完全照搬 2D 的 #playersPanel / .pcard -->
+    <aside id="playersPanel">
+      <div class="panel-title">玩家资产</div>
+      <div id="playersList"></div>
+    </aside>
+
+    <main id="boardCol">
+      <div id="stage">
+        <canvas id="cv"></canvas>
+        <div id="hud">加载中…</div>
+      </div>
+      <!-- 操作栏：骰子 + 状态提示（照搬 2D 的 #actionBar 外观） -->
+      <div id="actionBar"></div>
+    </main>
+  </div>
+</div>
 
 <!-- 模型契约：普通 script，挂到 globalThis.MP3DModels -->
 <script src="./model-contract.js"></script>
@@ -933,12 +1024,95 @@ rebuildRoads();
 buildTokens();
 
 /* ============================================================
+   5.9 中央骰子（2D 的骰子长在棋盘正中，3D 里就摆在广场中心）
+   ------------------------------------------------------------
+   两个立方体，六面各烘一张点位贴图（CanvasTexture，零图片请求）。
+   掷出点数 → 四元数 slerp 到「该点数朝上」，前段叠加自旋做出翻滚感。
+   阴影是静态烘焙（autoUpdate=false），翻滚期间手动置 needsUpdate。
+   ============================================================ */
+const DIE_PIPS = {
+  1: [[1, 1]], 2: [[0, 0], [2, 2]], 3: [[0, 0], [1, 1], [2, 2]],
+  4: [[0, 0], [2, 0], [0, 2], [2, 2]], 5: [[0, 0], [2, 0], [1, 1], [0, 2], [2, 2]],
+  6: [[0, 0], [1, 0], [2, 0], [0, 2], [1, 2], [2, 2]]
+};
+function dieFaceTexture(v) {
+  const S = 128, cv = document.createElement('canvas');
+  cv.width = cv.height = S;
+  const g = cv.getContext('2d');
+  const grad = g.createLinearGradient(0, 0, S, S);
+  grad.addColorStop(0, '#fdfbf4'); grad.addColorStop(1, '#dcd6c7');
+  g.fillStyle = grad; g.fillRect(0, 0, S, S);
+  g.fillStyle = '#1b2236';
+  const cell = S / 4, r = S * 0.076;
+  (DIE_PIPS[v] || []).forEach(([cx, cy]) => {
+    g.beginPath();
+    g.arc(cell * (cx + 1), cell * (cy + 1), r, 0, Math.PI * 2);
+    g.fill();
+  });
+  const tex = new T.CanvasTexture(cv);
+  tex.colorSpace = T.SRGBColorSpace;      // 与现有图集同口径，避免过曝
+  tex.anisotropy = 4;
+  return tex;
+}
+/* BoxGeometry 的材质槽顺序是 +x,-x,+y,-y,+z,-z；相对的两种点数之和为 7 */
+const DIE_FACE_ORDER = [3, 4, 1, 6, 2, 5];
+const DIE_MATS = DIE_FACE_ORDER.map((v) => new T.MeshStandardMaterial({
+  map: dieFaceTexture(v), roughness: .38, metalness: .03
+}));
+const DIE_SIZE = 0.86;
+const DIE_Y = Y0 + 1.02;
+const dieObjs = [-1, 1].map((sx) => {
+  const m = new T.Mesh(new T.BoxGeometry(DIE_SIZE, DIE_SIZE, DIE_SIZE), DIE_MATS);
+  m.castShadow = m.receiveShadow = true;
+  m.position.set(sx * 0.58, DIE_Y, 0);
+  scene.add(m);
+  return m;
+});
+
+/* 「点 v 朝上」都是单轴旋转，v=1 作基准姿态 */
+const AXIS_X = new T.Vector3(1, 0, 0), AXIS_Z = new T.Vector3(0, 0, 1);
+function dieQuat(v) {
+  const q = new T.Quaternion();
+  if (v === 6) q.setFromAxisAngle(AXIS_X, Math.PI);
+  else if (v === 2) q.setFromAxisAngle(AXIS_X, -Math.PI / 2);
+  else if (v === 5) q.setFromAxisAngle(AXIS_X, Math.PI / 2);
+  else if (v === 3) q.setFromAxisAngle(AXIS_Z, Math.PI / 2);
+  else if (v === 4) q.setFromAxisAngle(AXIS_Z, -Math.PI / 2);
+  return q;
+}
+let dieAnimId = 0;
+function rollDice3D(a, b) {
+  const vals = [Math.min(6, Math.max(1, a | 0)), Math.min(6, Math.max(1, b | 0))];
+  const id = ++dieAnimId;                    // 连续掷点时只让最后一轮负责收尾
+  const t0 = performance.now(), dur = 520;
+  const from = dieObjs.map((d) => d.quaternion.clone());
+  const to = vals.map(dieQuat);
+  const spin = [new T.Vector3(0.7, 1, 0.4).normalize(), new T.Vector3(0.4, 1, 0.8).normalize()];
+  function step() {
+    if (id !== dieAnimId) return;
+    const k = Math.min(1, (performance.now() - t0) / dur);
+    const e = 1 - Math.pow(1 - k, 3);        // easeOutCubic：先快后慢，像骰子落定
+    dieObjs.forEach((d, i) => {
+      const q = from[i].clone().slerp(to[i], e);
+      d.quaternion.copy(q).multiply(
+        new T.Quaternion().setFromAxisAngle(spin[i], (1 - e) * Math.PI * 3));   // 残余自旋
+    });
+    renderer.shadowMap.needsUpdate = true;
+    requestRender();
+    if (k < 1) requestAnimationFrame(step);
+    else dieObjs.forEach((d, i) => d.quaternion.copy(to[i]));
+  }
+  requestAnimationFrame(step);
+}
+
+/* ============================================================
    6. 自由镜头（球坐标，与 S1 同一套）
    ============================================================ */
 const LIM = { d: [4, 46], el: [0.14, 1.36] };
 
 function presetView() {
-  const wide = innerWidth >= innerHeight * 1.05;
+  const { w, h } = stageSize();          // 按 3D 舞台自己的比例（不是整个窗口）
+  const wide = w >= h * 1.05;
   return wide
     ? { d: 13.4, el: 0.78, az: Math.PI, tx: 0, ty: 0.82, tz: 0 }
     : { d: 22.0, el: 0.92, az: Math.PI, tx: 0, ty: 0.62, tz: 0 };
@@ -1065,9 +1239,17 @@ function stat() {
     `扩能/扩容单元 ${stations} 个 · 棋子 ${ST.players.length} 枚`;
 }
 
+/* canvas 现在只占 #stage（玩家面板 / 操作栏不在里面），尺寸一律按它自己的盒子算 ——
+   用 innerWidth/innerHeight 会把棋盘按整个窗口铺，右边多算一栏、下边多算一条，画面偏掉。 */
+function stageSize() {
+  const w = canvas.clientWidth || innerWidth, h = canvas.clientHeight || innerHeight;
+  return { w: Math.max(1, w | 0), h: Math.max(1, h | 0) };
+}
+
 function resize() {
-  renderer.setSize(innerWidth, innerHeight, false);
-  cam.aspect = innerWidth / innerHeight;
+  const { w, h } = stageSize();
+  renderer.setSize(w, h, false);
+  cam.aspect = w / h;
   cam.updateProjectionMatrix();
   draw();
 }
@@ -1202,155 +1384,180 @@ window.__MPB = {
 };
 
 /* ============================================================
-   10.1 真实后端观战接线（本页专属；docs/ 预览版没有这一段）
-   用法：/board3d/?room=房号 —— 服务端 serialize() 快照经
-   normalizeState() 抹平后走 __MPB.setState()，渲染层零改动。
-   无 room 参数 = demo 预览，行为与 docs 版完全一致。
+   10.1 顶栏（照搬 2D #topbar 的 tb-logo / tb-chip）
+   房间号、回合数、最近一条战报都摆在顶栏里 —— 不再自己造悬浮条。
+   观战模式下只保留这三样，2D 那排按钮（战报/道具/银行/GM…）一个都不要。
    ============================================================ */
-const roomBar = document.createElement('div');
-roomBar.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:9;' +
-  'background:rgba(8,13,20,.78);border:1px solid rgba(120,160,220,.18);color:#dfe9f7;' +
-  'font:12px/1.5 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;' +
-  'padding:6px 14px;border-radius:9px;white-space:nowrap;pointer-events:none';
-document.body.appendChild(roomBar);
+const tbRoom = document.getElementById('tbRoom');
+const tbRound = document.getElementById('tbRound');
+const tbLog = document.getElementById('tbLog');
 function paintBar(txt, warn) {
-  roomBar.textContent = txt;
-  roomBar.style.borderColor = warn ? 'rgba(220,120,90,.55)' : 'rgba(120,160,220,.18)';
+  tbLog.textContent = txt || '';
+  tbLog.style.color = warn ? '#ffb4a8' : '';
 }
 
 /* ============================================================
-   10.2 观战信息层：玩家面板 / 当前状态提示 / 骰子
-   全部只读服务端快照（不 emit 任何指令），且 pointer-events:none
-   —— 观战者看得到「谁有多少钱、现在在等谁、掷了几点」，
-   但不可能误触改变对局。
+   10.2 观战信息层：玩家资产卡 / 操作栏状态提示 / 骰子
+   ------------------------------------------------------------
+   三块 UI **全部照搬 2D**：class 名、DOM 结构、文案口径、色值都取自
+   public/style.css 与 public/app.js 的 renderPlayers / renderActionBar。
+   本页只做「把服务端快照填进去」，不 emit 任何指令 —— 观战改不动对局。
    ============================================================ */
-const DIE = ['⚀', '⚁', '⚂', '⚃', '⚄', '⚅'];
 const HTML_ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
 const esc = (v) => String(v == null ? '' : v).replace(/[&<>"]/g, (c) => HTML_ESC[c]);
-/* 金额：< 10 万用千分位，超过用「万」——手机上一行放得下 */
-function money(n) {
-  if (n == null || !isFinite(n)) return '—';
-  const a = Math.abs(n);
-  if (a >= 100000) return (n / 10000).toFixed(a >= 1000000 ? 0 : 1).replace(/\.0$/, '') + '万';
-  return Math.round(n).toLocaleString('en-US');
-}
+const fmt = (n) => '¥' + Number(n || 0).toLocaleString('zh-CN');   // 与 2D 完全同一口径
 const tileName = (i) => (tiles[i] && tiles[i].data && tiles[i].data.n) || `第 ${i} 格`;
 
-const pxPanel = document.createElement('div');
-pxPanel.id = 'pxPanel';
-const pendBar = document.createElement('div');
-pendBar.id = 'pendBar'; pendBar.hidden = true;
-const diceBox = document.createElement('div');
-diceBox.id = 'diceBox'; diceBox.hidden = true;
-document.body.appendChild(pxPanel);
-document.body.appendChild(pendBar);
-document.body.appendChild(diceBox);
+const playersList = document.getElementById('playersList');
+const actionBar = document.getElementById('actionBar');
+
+/* 3D 的 BOARD 字段名与 2D 不同（n/g/k/t），这里补出 2D 口径的 short/type/color */
+function tileMeta(i) {
+  const d = BOARD[i] || {};
+  const type = d.g ? 'property' : (d.k || d.t || 'other');
+  return {
+    short: d.n || ('第 ' + i + ' 格'),
+    type,
+    color: d.g ? (GROUPS[d.g] || '#64748b') : (type === 'railroad' ? '#94a3b8' : '#64748b')
+  };
+}
+
+/* ---- 玩家资产卡：逐行照抄 2D renderPlayers() ---- */
+function renderPlayers(s) {
+  const list = (s && s.players) || [];
+  if (!list.length) { playersList.innerHTML = ''; return; }
+  const max = Math.max(1, ...list.map((p) => p.money || 0));
+  playersList.innerHTML = list.map((p, idx) => {
+    const cur = idx === s.turnIndex && s.phase === 'playing';
+    const cls = 'pcard' + (cur ? ' active' : '') + (p.bankrupt ? ' bankrupt' : '') +
+      (p.connected === false ? ' offline' : '');
+    const chips = (s.board || []).map((c, i) => ({ c, i }))
+      .filter((x) => x.c.owner === p.id)
+      .map(({ c, i }) => {
+        const t = tileMeta(i);
+        let badge = '', hcls = '';
+        if (t.type === 'property') {
+          if (c.houses === 5) { badge = ' 🏨'; hcls = ' has-hotel'; }
+          else if (c.houses > 0) { badge = ' ' + '🏠'.repeat(c.houses); hcls = ' has-house'; }
+        } else if (c.houses > 0) {
+          // 🚄 铁路扩能 / ⚡ 公用扩容：图标 + 等级，与 2D 同口径
+          badge = ' ' + (t.type === 'railroad' ? '🚄' : '⚡') + c.houses;
+          hcls = ' has-house';
+        }
+        return `<div class="prop-chip${c.mortgaged ? ' mort' : ''}${hcls}"` +
+          ` style="--pc:${t.color}" title="${esc(t.short)}">${esc(t.short)}${badge}</div>`;
+      }).join('');
+    const marks = [
+      p.isBot ? '🤖' : (p.auto && !p.bankrupt ? '🛡' : ''),
+      p.jail ? '🔒' : '',
+      p.loan ? '🏦' : '',
+      (p.connected === false && !p.left) ? '💤' : ''
+    ].filter(Boolean).join('');
+    const pc = esc(p.color || '#64748b');
+    return `<div class="${cls}">
+      <div class="pc-head">
+        <div class="pc-av-wrap">
+          <div class="pc-av" style="box-shadow:0 0 0 2px ${pc}">${esc(p.emoji || '🎩')}</div>
+          <i class="pc-seat" title="座次（第 ${idx + 1} 个行动）">${idx + 1}</i>
+        </div>
+        <div class="pc-name">
+          <b><i class="pc-marks">${marks}</i>${esc(p.name || '玩家')}</b>
+          <span>总资产 ${fmt(p.netWorth)}</span>
+        </div>
+        <div class="pc-money">${p.bankrupt ? '出局' : fmt(p.money)}</div>
+      </div>
+      <div class="pc-bar"><i style="width:${p.bankrupt ? 0 : Math.max(4, ((p.money || 0) / max) * 100)}%;` +
+        `background:linear-gradient(90deg,${pc},${pc}aa)"></i></div>
+      ${chips ? `<div class="pc-props">${chips}</div>` : '<div class="pc-props empty">暂无地产</div>'}
+      <div class="pc-tags">
+        ${cur ? '<span class="tag" style="background:rgba(245,196,81,.2);color:#f5c451">行动中</span>' : ''}
+        ${p.isBot ? '<span class="tag bot">🤖 人机</span>' : ''}
+        ${p.jail ? `<span class="tag jail">监狱 ${p.jailTurns || 0}/3</span>` : ''}
+        ${p.loan ? `<span class="tag loan" title="银行贷款，还清前不能再借">🏦 欠 ${fmt(p.loan.amount)}</span>` : ''}
+        ${p.shark ? `<span class="tag shark" title="高利贷，2 个回合内必须还清">🦈 欠 ${fmt(p.shark.amount)}</span>` : ''}
+        ${p.isHost ? '<span class="tag">房主</span>' : ''}
+        ${(!p.isBot && p.auto && !p.bankrupt) ? '<span class="tag managed">🛡 托管中</span>' : ''}
+        ${(!p.isBot && p.connected === false && !p.left) ? '<span class="tag jail">💤 掉线</span>' : ''}
+      </div>
+    </div>`;
+  }).join('');
+}
+
+/* ---- 骰子：2D 的骰子长在棋盘中心，3D 里就交给场景中的真骰子（见 5.9） ---- */
+const abMsgs = document.createElement('div');
+abMsgs.id = 'abMsgs';
+abMsgs.style.cssText = 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center';
+actionBar.appendChild(abMsgs);
 
 let lastDiceKey = '';
+function renderDice(s) {
+  const d = Array.isArray(s && s.dice) ? s.dice : null;
+  if (!d || (!d[0] && !d[1])) {
+    if (s && s.phase === 'lobby') lastDiceKey = '';   // 回大厅才算真的清空
+    return;                                            // 回合切换引擎清零 → 桌面保留上一掷
+  }
+  const key = (d[0] | 0) + ',' + (d[1] | 0);
+  if (key === lastDiceKey) return;                     // 同一掷不重播翻滚
+  lastDiceKey = key;
+  rollDice3D(d[0], d[1]);
+}
 
-/** 用服务端原快照刷一遍信息层；传 null / 空盘则全部隐藏 */
-function paintInfo(s) {
-  if (!s || !s.players || !s.players.length) {
-    pxPanel.innerHTML = '';
-    pendBar.hidden = true;
-    diceBox.hidden = true;
+/* ---- 操作栏：观战只有状态提示（2D 里观战者看到的也是这一行 + 在等谁） ---- */
+function renderActionBar(s) {
+  const msg = (html, cls = '') => `<div class="ab-msg ${cls}">${html}</div>`;
+  const list = (s && s.players) || [];
+  if (!list.length) { abMsgs.innerHTML = msg('<span class="pulse-dot"></span> 等待玩家入场…'); return; }
+  if (s.phase === 'ended') {
+    const alive = list.filter((p) => !p.bankrupt && !p.left);
+    abMsgs.innerHTML = msg(`🏆 本局结束${alive[0] ? '，赢家：<b>' + esc(alive[0].name) + '</b>' : ''}`);
     return;
   }
-  const list = s.players;
-  const curId = (list[s.turnIndex] || {}).id || null;
+  if (s.phase === 'lobby') {
+    abMsgs.innerHTML = msg(`<span class="pulse-dot"></span> 等待开局 · <b>${list.length}</b> 人已入座`);
+    return;
+  }
+  if (s.busy) { abMsgs.innerHTML = msg('<span class="pulse-dot"></span> 结算中…'); return; }
 
-  /* ---- 玩家面板（按总资产排名，当前回合高亮） ---- */
-  const ranked = list.slice().sort((a, b) => (b.netWorth || 0) - (a.netWorth || 0));
-  const rankOf = new Map(ranked.map((p, i) => [p.id, i + 1]));
-  pxPanel.innerHTML = list.map((p) => {
-    const dead = !!(p.bankrupt || p.left);
-    const cls = 'px' + (dead ? ' dead' : (p.id === curId ? ' on' : ''));
-    const tag = dead ? '破产' : (p.jail ? '🔒' : (p.isBot ? '🤖' : (p.auto ? '托管' : '')));
-    return `<div class="${cls}">` +
-      `<div class="l1"><span class="rk">${rankOf.get(p.id)}</span>` +
-      `<i style="background:${esc(p.color || '#8899aa')}"></i>` +
-      `<b>${esc(p.name || '玩家')}</b>` +
-      (tag ? `<span class="tag">${tag}</span>` : '') + `</div>` +
-      `<div class="m">¥${money(p.money)}</div>` +
-      `<div class="n">资产 ${money(p.netWorth)}</div>` +
-      `</div>`;
-  }).join('');
-
-  /* ---- 当前状态提示（对局节流点：拍卖 > pending > 待掷骰） ---- */
-  const byId = new Map(list.map((p) => [p.id, p]));
-  const nm = (id) => (byId.get(id) || {}).name || '有人';
-  let hint = null;
-  const a = s.auction;
-  const q = s.pending;
+  const cur = list[s.turnIndex] || {};
+  const who = `${esc(cur.emoji || '')} <b>${esc(cur.name || '')}</b>`;
+  let extra = '';
+  const q = s.pending, a = s.auction;
   if (a) {
     const title = a.kind === 'deed' ? `「${tileName(a.tile)}」`
       : a.kind === 'ticket' ? '「车票 🎫」' : '「地标凭证 🏛」';
-    hint = { k: 'auction', t: a.leaderId
-      ? `🔨 拍卖 ${title} · ${nm(a.leaderId)} 出价 ¥${money(a.price)}`
-      : `🔨 拍卖 ${title} · 起拍 ¥${money(a.start)}（等第一口价）` };
+    extra = a.leaderId
+      ? `🔨 拍卖 ${title} · 出价 ${fmt(a.price)}`
+      : `🔨 拍卖 ${title} · 起拍 ${fmt(a.start)}`;
   } else if (q) {
-    switch (q.type) {
-      case 'buy':
-        hint = { k: 'buy', t: `💰 ${nm(q.playerId)} 正在决定：买「${q.name || tileName(q.tile)}」¥${money(q.price)}` }; break;
-      case 'build':
-        hint = { k: 'build', t: `🏗 ${nm(q.playerId)} 正在加盖 ¥${money(q.cost)}（${q.used}/${q.max}）` }; break;
-      case 'debt':
-        hint = { k: 'debt', t: `⚠️ ${nm(q.playerId)} 正在筹钱：需付 ¥${money(q.owe)}` }; break;
-      case 'jail':
-        hint = { k: 'jail', t: `🔒 ${nm(q.playerId)} 在监狱` }; break;
-      case 'pick':
-        hint = { k: 'casino', t: `🎡 ${nm(q.ownerId)} 正在挑游乐项目（21 点 / 德州）` }; break;
-      case 'gamble':
-        hint = { k: 'casino', t: `🂡 21 点 · 第 ${(q.round || 0) + 1}/${q.maxRounds || 3} 把` +
-          (q.stake ? ` · 注额 ¥${money(q.stake)}` : '') }; break;
-      case 'poker':
-        hint = { k: 'casino', t: `🃏 德州 · ${q.street || 'preflop'}` +
-          (q.pot ? ` · 底池 ¥${money(q.pot)}` : '') }; break;
-      default:
-        hint = { k: 'buy', t: `⏳ ${nm(q.playerId)} 正在操作` };
-    }
-  } else if (s.phase === 'playing') {
-    const cur = list[s.turnIndex];
-    if (cur) hint = { k: 'wait', t: `⏳ 轮到 ${cur.name}${s.canRollAgain ? ' · 可再掷一次' : ' · 待掷骰'}` };
-  } else if (s.phase === 'lobby') {
-    hint = { k: 'wait', t: `⏳ 等待开局 · ${list.length} 人已入座` };
-  } else if (s.phase === 'ended') {
-    hint = { k: 'wait', t: '🏁 对局已结束' };
+    if (q.type === 'buy') extra = `💰 正在决定：买「${esc(q.name || tileName(q.tile))}」${fmt(q.price)}`;
+    else if (q.type === 'build') extra = `🏗 正在加盖 ${fmt(q.cost)}（${q.used || 0}/${q.max || 0}）`;
+    else if (q.type === 'debt') extra = '💸 现金不足，正在抵押 / 卖地凑钱';
+    else if (q.type === 'jail') extra = '🔒 在监狱';
+    else if (q.type === 'pick') extra = '🎡 正在挑游乐项目（21 点 / 德州）';
+    else if (q.type === 'gamble') extra = `🂡 21 点 · 第 ${(q.round || 0) + 1}/${q.maxRounds || 3} 把`;
+    else if (q.type === 'poker') extra = `🃏 德州 · ${q.street || 'preflop'}`;
+  } else if (s.canRollAgain) {
+    extra = '可再掷一次';
   }
-  if (hint) {
-    pendBar.textContent = hint.t;
-    pendBar.className = 'k-' + hint.k;
-    pendBar.hidden = false;
-  } else {
-    pendBar.hidden = true;
-  }
+  abMsgs.innerHTML = msg(`👀 观战中 · 等待 ${who} 行动`, 'ab-watch') +
+    (extra ? msg(`<span class="muted">· ${extra}</span>`) : '');
+}
 
-  /* ---- 骰子（点数变化时弹一下；换回合引擎把 dice 清零，这里保留上一掷） ---- */
-  const d = Array.isArray(s.dice) ? s.dice : null;
-  if (d && (d[0] || d[1])) {
-    const key = d[0] + ',' + d[1];
-    const face = (v) => DIE[Math.max(0, Math.min(5, (v | 0) - 1))];
-    diceBox.innerHTML = face(d[0]) + face(d[1]) + `<span class="sum">= ${(d[0] | 0) + (d[1] | 0)}</span>`;
-    diceBox.hidden = false;
-    if (lastDiceKey !== key) {
-      diceBox.classList.remove('pop');
-      void diceBox.offsetWidth;                 // 强制回流，动画才能重播
-      diceBox.classList.add('pop');
-      lastDiceKey = key;
-    }
-  } else if (lastDiceKey && s.phase !== 'lobby') {
-    diceBox.hidden = false;                     // 回合刚切、还没掷：继续显示上一掷
-  } else {
-    diceBox.hidden = true;
-    if (s.phase === 'lobby') lastDiceKey = '';   // 回大厅才算真的清空
-  }
+/** 一份快照刷三块 UI（传 null 则清空） */
+function renderUI(s) {
+  renderPlayers(s);
+  renderActionBar(s);
+  renderDice(s);
+  tbRoom.textContent = '房间 ' + ((s && s.id) || '----');
+  tbRound.textContent = '第 ' + ((s && s.round) || 1) + ' 轮';
 }
 
 const ROOM_ID = new URLSearchParams(location.search).get('room');
-window.__B3 = { socket: null, lastRaw: null, lastStateAt: 0, paintInfo };   // 测试钩子
+/* 测试钩子：paintInfo 是旧名，保留为 renderUI 的别名，老脚本还能用 */
+window.__B3 = { socket: null, lastRaw: null, lastStateAt: 0, renderUI, paintInfo: renderUI };
 
 if (ROOM_ID) {
-  hud.style.display = 'none';                      // 观战模式藏掉调试统计，让出左上角
+  hud.style.display = 'none';                      // 观战模式藏掉调试统计，让出舞台左上角
   __MPB.setState({ board: [], players: [] });      // 观战模式先清盘，等首帧快照
   paintBar(`连接中 · 房间 ${ROOM_ID} …`, true);
   const sock = io({ reconnectionDelay: 600, reconnectionDelayMax: 4000 });
@@ -1364,16 +1571,14 @@ if (ROOM_ID) {
     __MPB.setState(s);
     window.__B3.lastRaw = s;                        // 验证用：收到的服务端原快照
     window.__B3.lastStateAt = Date.now();
-    paintInfo(s);
-    const cur = s.players && s.players[s.turnIndex];
+    renderUI(s);
     const lastLog = (s.logs && s.logs.length) ? String(s.logs[s.logs.length - 1].text) : '';
-    const clip = lastLog.length > 26 ? lastLog.slice(0, 25) + '…' : lastLog;
-    paintBar(`房间 ${s.id} · 第 ${s.round} 回合` +
-             (cur && cur.name ? ` · 轮到 ${cur.name}` : '') +
-             (clip ? ` · ${clip}` : ''));
+    const clip = lastLog.length > 40 ? lastLog.slice(0, 39) + '…' : lastLog;
+    paintBar(clip || '对局进行中');
   });
   sock.on('disconnect', () => paintBar('连接断开，重连中…', true));
 } else {
+  renderUI(null);                                  // demo：空面板，不假装有对局
   paintBar('演示数据 · 加 ?room=房号 接入真实对局');
 }
 
