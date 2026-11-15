@@ -222,7 +222,9 @@ const canvas = (() => {
   if (had) return had;
   const c = document.createElement('canvas');
   c.id = 'cv';
-  c.style.cssText = 'display:block;width:100%;height:100%';
+  /* touch-action:none 由引擎自己带上（不依赖宿主页 CSS）：触屏上拖动默认会被
+     浏览器当成滚动接管，pointerdown 后立刻 pointercancel → 拖拽失效（手机上"转不动"） */
+  c.style.cssText = 'display:block;width:100%;height:100%;touch-action:none';
   return c;
 })();
 let renderer;
@@ -2030,6 +2032,7 @@ function mount(el) {
   canvas.style.display = 'block';
   canvas.style.width = '100%';
   canvas.style.height = '100%';
+  canvas.style.touchAction = 'none';          // 宿主页可能没有这条（见 canvas 创建处的注释）
   if (!mountRO && typeof ResizeObserver === 'function') {
     mountRO = new ResizeObserver(() => { if (mountEl) resize(); });
     mountRO.observe(el);

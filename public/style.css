@@ -428,9 +428,12 @@ input { font-family: inherit; }
 #boardCol { display: flex; flex-direction: column; min-width: 0; min-height: 0; gap: 10px; }
 #boardWrap { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; align-items: center; justify-content: center; position: relative; }
 
-/* 3D 棋盘视图：与 #board 二选一，铺满 #boardWrap（canvas 由 view3d.js 自建并 100% 撑满） */
-.board3d-view { position: absolute; inset: 0; border-radius: 18px; overflow: hidden; background: #070b12; }
-.board3d-view canvas { display: block; width: 100%; height: 100%; }
+/* 3D 棋盘视图：与 #board 二选一，铺满 #boardWrap（canvas 由 view3d.js 自建并 100% 撑满）
+   ⚠ touch-action:none 不能少 —— 触屏上拖动默认被浏览器当成滚动/缩放接管，
+   pointerdown 之后立刻发 pointercancel，view3d 的拖拽就会 drag=null（手机上"转不动"）。
+   独立观战页的 #cv 一直带着这条，2D 对局页的 canvas 是引擎自建的，页面 CSS 得补上。 */
+.board3d-view { position: absolute; inset: 0; border-radius: 18px; overflow: hidden; background: #070b12; touch-action: none; }
+.board3d-view canvas { display: block; width: 100%; height: 100%; touch-action: none; -webkit-user-select: none; user-select: none; }
 
 #board {
   position: relative;
