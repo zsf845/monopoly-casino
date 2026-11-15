@@ -548,6 +548,58 @@ $('#btnSound').onclick = () => {
 $('#btnSound').textContent = soundOn ? '🔊' : '🔇';
 
 $('#btnHelp').onclick = showRules;
+/* =========================================================
+   3D 棋盘视图（S1：只读渲染）—— 顶栏 🌐 与 2D 棋盘二选一。
+   渲染层是 board3d/view3d.js（与独立观战页共用同一份代码）；
+   这里只做：懒加载、挂载、把服务端快照喂给它。所有操作
+   仍然走 2D 动作栏 / 弹窗，3D 不 emit 任何指令。
+   ========================================================= */
+let V3 = null;              // view3d 模块（懒加载后缓存）
+let v3Loading = null;       // 并发加载去重
+let board3dOn = false;      // 当前是否 3D 视图
+
+function loadScriptOnce(src) {
+  return new Promise((res, rej) => {
+    const hit = [...document.querySelectorAll('script')].some((x) => x.src.endsWith(src));
+    if (hit) return res();
+    const el = document.createElement('script');
+    el.src = src; el.onload = res; el.onerror = () => rej(new Error('加载失败 ' + src));
+    document.head.appendChild(el);
+  });
+}
+
+async function ensure3D() {
+  if (V3) return V3;
+  if (!v3Loading) {
+    v3Loading = (async () => {
+      await loadScriptOnce('/board3d/model-contract.js');     // 引擎依赖契约（globalThis.MP3DModels）
+      V3 = await import('/board3d/view3d.js');
+      V3.B3D.mount(document.getElementById('board3dView'));
+      return V3;
+    })().catch((e) => { v3Loading = null; throw e; });
+  }
+  return v3Loading;
+}
+
+async function setBoard3D(on) {
+  const btn = $('#btnBoard3D');
+  btn.classList.toggle('active', on);
+  document.getElementById('board').classList.toggle('hidden', on);
+  document.getElementById('board3dView').classList.toggle('hidden', !on);
+  board3dOn = on;
+  if (!on) return;
+  try {
+    const mod = await ensure3D();
+    if (S && S.phase && S.phase !== 'lobby') { mod.B3D.setState(S); mod.B3D.syncDice(S); }
+    mod.B3D.resize();
+  } catch (e) {
+    toast('3D 视图加载失败：' + (e.message || e), 'warn');
+    setBoard3D(false);
+  }
+}
+
+$('#btnBoard3D').onclick = () => setBoard3D(!board3dOn);
+
 $('#btnItems').onclick = () => openItems();
 $('#btnMarket').onclick = () => openMarket();
 $('#btnBank').onclick = () => openBank();
@@ -6709,6 +6761,7 @@ socket.on('state', (state) => {
   noteServerClock(state, arrivedAt);   // ⏱ 先校时，再让后面所有倒计时用 srvNow()
   const prevPhase = S && S.phase;
   S = state;
+  if (board3dOn && V3) { V3.B3D.setState(state); V3.B3D.syncDice(state); }   // 3D 视图开着就同步喂
   if (state.id) rememberRoom(state.id);      // 任何一次状态同步都顺手把房间号存档
 
   // 自愈：服务端把我标成掉线，可这条连接明明还活着（这条状态推送就是证据）——

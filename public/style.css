@@ -426,7 +426,11 @@ input { font-family: inherit; }
 
 /* ------- 棋盘 ------- */
 #boardCol { display: flex; flex-direction: column; min-width: 0; min-height: 0; gap: 10px; }
-#boardWrap { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; align-items: center; justify-content: center; }
+#boardWrap { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; align-items: center; justify-content: center; position: relative; }
+
+/* 3D 棋盘视图：与 #board 二选一，铺满 #boardWrap（canvas 由 view3d.js 自建并 100% 撑满） */
+.board3d-view { position: absolute; inset: 0; border-radius: 18px; overflow: hidden; background: #070b12; }
+.board3d-view canvas { display: block; width: 100%; height: 100%; }
 
 #board {
   position: relative;
