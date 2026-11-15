@@ -271,7 +271,11 @@
       rowsAfter: 5,               // 同格 >5 枚转 2 排
       stepFactor: 1.35,           // 列距 = 棋子包围盒宽 × 该系数
       road:   { capW: 0.72, rowGap: 0.24 },   // 边格：受 0.54 路面进深限制
-      corner: { capW: 0.92, rowGap: 0.30 }    // 角格：1.55² 格心更宽敞
+      /* 角格：v2.8 起格心立拐角小景，棋子改站「内偏带」——
+         standOff  = 离开格心、朝棋盘中心方向偏多少（小景占地半宽 0.38 + 棋子半径 0.15 → ≥0.53）
+         standStep = 同排相邻两枚的间距（棋子 0.30 × 1.13）
+         standPerRow = 每排几枚，超了换另一条内边（L 形），两排共 8 个座位 */
+      corner: { capW: 0.92, rowGap: 0.30, standOff: 0.58, standStep: 0.34, standPerRow: 4 }
     }
   });
 
@@ -304,10 +308,106 @@
     maxLevel: LANDMARK_MAX
   });
 
+  /* 拐角小景（v2.8）：四个角格各一座专属模型，占格心、棋子站到靠棋盘中心的一侧。
+     角格是 1.55² 的空面（不铺沥青），原来是纯空地 —— 起点 / 监狱 / 游乐场 / 入狱
+     四个「剧情点」在盘面上没有任何视觉锚点。现在每个角一座小景：
+       起点 🏁 金色拱门 + 起跑线   监狱 🔒 铁栏牢房
+       游乐场 🎡 摩天轮            入狱 👮 岗亭 + 红蓝警灯
+     规则（不涉及升级，没有 tier / level 维度）：
+       · 占地 ≤ 0.76²，居中落在角格格心；高度 ≤ 0.98（不挡对角的门牌）
+       · 棋子站「内偏带」：离格心 0.58（见 scene.berth.corner.standOff），
+         第一排沿内 x 边、超过 4 枚换第二排沿内 z 边（L 形），全在 1.55² 格内
+       · part 只能用 box / cyl / cone / sphere / torus（partGeo 不认 rot，靠形状本身摆）
+       · 渲染层按 geo 合批：4 座小景共 5 种形状 → 只涨 5 个 drawcall
+     换造型只改这里的 parts，站位规则在 scene.berth.corner，渲染层不用动。 */
+  define('corner.go', {
+    label: '拐角小景 · 起点（金色拱门 + 起跑线）',
+    geo: 'composite',
+    size: [0.76, 0.72, 0.76],
+    parts: [
+      { name: 'base',   geo: 'box', size: [0.74, 0.06, 0.74], pos: [0, 0.03, 0],       color: '#2b3a52' },
+      { name: 'postL',  geo: 'box', size: [0.10, 0.44, 0.10], pos: [-0.28, 0.28, 0],   color: '#e0a028' },
+      { name: 'postR',  geo: 'box', size: [0.10, 0.44, 0.10], pos: [0.28, 0.28, 0],    color: '#e0a028' },
+      { name: 'lintel', geo: 'box', size: [0.68, 0.09, 0.12], pos: [0, 0.55, 0],       color: '#f5c451' },
+      { name: 'lineW',  geo: 'box', size: [0.54, 0.012, 0.07], pos: [0, 0.068, 0.22],  color: '#f7f7f7' },
+      { name: 'lineK',  geo: 'box', size: [0.54, 0.012, 0.07], pos: [0, 0.070, 0.10],  color: '#14171f' }
+    ],
+    castShadow: true, receiveShadow: true,
+    replaceWith: '拱门换成带旗杆的出发门 / GLB'
+  });
+
+  define('corner.jail', {
+    label: '拐角小景 · 监狱（栅栏围院 + 囚室 + 瞭望灯）',
+    geo: 'composite',
+    /* v2.8.1：原"四柱 + 整块顶板"在 45° 俯视下是一块悬空黑案板，完全认不出监狱。
+       改成栅栏围院：12 根钢柱 + 4 根顶横梁围出院子（南边留 0.4 当作门），
+       院内一座囚室小盒 + 瞭望灯柱 —— 俯视能看到围栏框、囚室和光点。 */
+    size: [0.76, 0.62, 0.76],
+    parts: [
+      { name: 'base',   geo: 'box', size: [0.74, 0.04, 0.74], pos: [0, 0.02, 0],        color: '#2b3444' },
+      /* 围栏柱：4 角 + 每边 2 根中柱（南边两根外移留门） */
+      { name: 'pNW',  geo: 'box', size: [0.05, 0.30, 0.05], pos: [-0.33, 0.19, -0.33], color: '#9fb0c0' },
+      { name: 'pNE',  geo: 'box', size: [0.05, 0.30, 0.05], pos: [0.33, 0.19, -0.33],  color: '#9fb0c0' },
+      { name: 'pSW',  geo: 'box', size: [0.05, 0.30, 0.05], pos: [-0.33, 0.19, 0.33],  color: '#9fb0c0' },
+      { name: 'pSE',  geo: 'box', size: [0.05, 0.30, 0.05], pos: [0.33, 0.19, 0.33],   color: '#9fb0c0' },
+      { name: 'pN1',  geo: 'box', size: [0.05, 0.30, 0.05], pos: [-0.22, 0.19, -0.33], color: '#8b9cb0' },
+      { name: 'pN2',  geo: 'box', size: [0.05, 0.30, 0.05], pos: [0.22, 0.19, -0.33],  color: '#8b9cb0' },
+      { name: 'pW1',  geo: 'box', size: [0.05, 0.30, 0.05], pos: [-0.33, 0.19, -0.22], color: '#8b9cb0' },
+      { name: 'pW2',  geo: 'box', size: [0.05, 0.30, 0.05], pos: [-0.33, 0.19, 0.22],  color: '#8b9cb0' },
+      { name: 'pE1',  geo: 'box', size: [0.05, 0.30, 0.05], pos: [0.33, 0.19, -0.22],  color: '#8b9cb0' },
+      { name: 'pE2',  geo: 'box', size: [0.05, 0.30, 0.05], pos: [0.33, 0.19, 0.22],   color: '#8b9cb0' },
+      { name: 'pS1',  geo: 'box', size: [0.05, 0.30, 0.05], pos: [-0.26, 0.19, 0.33],  color: '#8b9cb0' },
+      { name: 'pS2',  geo: 'box', size: [0.05, 0.30, 0.05], pos: [0.26, 0.19, 0.33],   color: '#8b9cb0' },
+      /* 顶横梁圈（俯视勾出围栏轮廓） */
+      { name: 'railN', geo: 'box', size: [0.72, 0.03, 0.04], pos: [0, 0.36, -0.33],    color: '#7c8ea2' },
+      { name: 'railS', geo: 'box', size: [0.72, 0.03, 0.04], pos: [0, 0.36, 0.33],     color: '#7c8ea2' },
+      { name: 'railW', geo: 'box', size: [0.04, 0.03, 0.62], pos: [-0.33, 0.36, -0.02], color: '#7c8ea2' },
+      { name: 'railE', geo: 'box', size: [0.04, 0.03, 0.62], pos: [0.33, 0.36, -0.02],  color: '#7c8ea2' },
+      /* 院内囚室 + 瞭望灯柱 */
+      { name: 'cell',  geo: 'box', size: [0.30, 0.26, 0.30], pos: [0.12, 0.16, -0.10],  color: '#55647a' },
+      { name: 'cellRoof', geo: 'box', size: [0.34, 0.04, 0.34], pos: [0.12, 0.31, -0.10], color: '#3c485c' },
+      { name: 'watch', geo: 'cyl',    seg: 10, size: [0.05, 0.50, 0.05], pos: [-0.22, 0.27, 0.20], color: '#8b9cb0' },
+      { name: 'lamp',  geo: 'sphere', seg: 10, size: [0.09, 0.09, 0.09], pos: [-0.22, 0.55, 0.20], color: '#f5c451' }
+    ],
+    castShadow: true, receiveShadow: true,
+    replaceWith: '换成带铁窗的牢房盒 / GLB'
+  });
+
+  define('corner.fun', {
+    label: '拐角小景 · 游乐场（摩天轮）',
+    geo: 'composite',
+    size: [0.76, 0.98, 0.76],
+    parts: [
+      { name: 'base',  geo: 'cyl',    seg: 24, size: [0.74, 0.06, 0.74], pos: [0, 0.03, 0],      color: '#332a4a' },
+      { name: 'legL',  geo: 'box',    size: [0.08, 0.50, 0.08], pos: [-0.20, 0.28, 0],          color: '#6b5a8a' },
+      { name: 'legR',  geo: 'box',    size: [0.08, 0.50, 0.08], pos: [0.20, 0.28, 0],           color: '#6b5a8a' },
+      { name: 'hub',   geo: 'sphere', seg: 12, size: [0.13, 0.13, 0.13], pos: [0, 0.60, 0],     color: '#f5c451' },
+      { name: 'ring',  geo: 'torus',  seg: 28, size: [0.62, 0.07, 0.62], pos: [0, 0.60, 0],     color: '#e879f9' },
+      { name: 'spokeV',geo: 'box',    size: [0.03, 0.56, 0.03], pos: [0, 0.60, 0],             color: '#d9a6f5' },
+      { name: 'spokeH',geo: 'box',    size: [0.56, 0.03, 0.03], pos: [0, 0.60, 0],             color: '#d9a6f5' }
+    ],
+    castShadow: true, receiveShadow: true,
+    replaceWith: '换成观光轮 / 旋转木马 / GLB'
+  });
+
+  define('corner.toJail', {
+    label: '拐角小景 · 入狱（岗亭 + 红蓝警灯）',
+    geo: 'composite',
+    size: [0.76, 0.86, 0.76],
+    parts: [
+      { name: 'base',   geo: 'box',    size: [0.74, 0.05, 0.74], pos: [0, 0.025, 0],        color: '#2b3444' },
+      { name: 'booth',  geo: 'box',    size: [0.44, 0.50, 0.44], pos: [0, 0.30, 0],         color: '#3f5470' },
+      { name: 'roof',   geo: 'cone',   seg: 16, size: [0.64, 0.20, 0.64], pos: [0, 0.65, 0], color: '#5a6b80' },
+      { name: 'lightR', geo: 'sphere', seg: 10, size: [0.13, 0.13, 0.13], pos: [-0.11, 0.80, 0], color: '#e24b4a' },
+      { name: 'lightB', geo: 'sphere', seg: 10, size: [0.13, 0.13, 0.13], pos: [0.11, 0.80, 0],  color: '#4a7fe2' }
+    ],
+    castShadow: true, receiveShadow: true,
+    replaceWith: '换成警车 / 路障牌 / GLB'
+  });
+
   // 唯一替换入口。换造型只改这里，调用点与 modelsFor 规则都不动。
   /* 一层深合并：{ring:{size:…}} 这种局部补丁不会把 ring 的 geo/topRatio 吃掉
-     （浅合并曾导致换 cap 时丢掉 grow → 顶珠高度变 NaN）。数组（parts）仍整体替换。 */
-  function isPlain(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+     （浅合并曾导致换 cap 时丢掉 grow → 顶珠高度变 NaN）。数组（parts）仍整体替换。 */  function isPlain(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
   function mergeDeep(base, patch) {
     var out = Object.assign({}, base);
     for (var k in patch) {

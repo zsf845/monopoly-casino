@@ -793,9 +793,72 @@ function buildCrown() {
    归属数据仍在 state 里（cellOf(t.i).owner），HUD 的「xx/28 格有主」照旧统计，
    等归属的视觉方案定了一起补 —— 候选：门前地垫 / 院墙小旗 / 地契卡立牌。 */
 
+/* ---------- 4.9 拐角小景（v2.8）：起点 / 监狱 / 游乐场 / 入狱各一座 ----------
+   四座模型在契约里是四个独立 key（corner.go / corner.jail / corner.fun / corner.toJail），
+   占地都 ≤0.76²、居中落在 1.55² 的角格格心；棋子被泊位规则挪到「内偏带」。
+   合批：按 geo 分组、unit 几何 + 实例缩放（box / cyl / cone / sphere 都能非等比拉），
+   所以 4 座小景 24 个部件只涨 **5 个 drawcall**（box/cyl/cone/sphere 各 1 + 圆环 1）。
+   ⚠ 圆环（torus）管径与半径比例固定，实例缩放会一起放大 → 单独按真实尺寸建，count=1。 */
+const CORNER_MODEL = { 0: 'corner.go', 10: 'corner.jail', 20: 'corner.fun', 30: 'corner.toJail' };
+const cornerMeshes = [];
+
+function cornerUnitGeo(geo, seg) {
+  switch (geo) {
+    case 'cyl':    return new T.CylinderGeometry(0.5, 0.5, 1, seg);
+    case 'cone':   return new T.ConeGeometry(0.5, 1, seg);
+    case 'sphere': return new T.SphereGeometry(0.5, seg, Math.max(6, Math.round(seg * 0.7)));
+    default:       return new T.BoxGeometry(1, 1, 1);
+  }
+}
+
+function buildCorners() {
+  for (const m of cornerMeshes) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }
+  cornerMeshes.length = 0;
+
+  const yBase = TILE_TOP + SC.berth.yOffset;
+  const buckets = new Map();                 // geo -> [{part, x, y, z, scale}]
+  for (const idx in CORNER_MODEL) {
+    const t = tiles[+idx];
+    const desc = M.Models.get(CORNER_MODEL[idx]);
+    for (const part of M.Models.partsOf(desc)) {
+      const geo = part.geo === 'torus' ? 'torus' : (part.geo || 'box');
+      if (!buckets.has(geo)) buckets.set(geo, []);
+      buckets.get(geo).push({
+        part,
+        x: t.cx + part.pos[0], y: yBase + part.pos[1], z: t.cz + part.pos[2]
+      });
+    }
+  }
+
+  for (const [geo, list] of buckets) {
+    const seg = Math.max(10, ...list.map(o => o.part.seg || 12));
+    /* ⚠ 必须用 cornerUnitGeo：页面自带的 unitGeo(geo, topRatio, seg) 第二参是顶面比例，
+       直接把段数传进去会得到 radius=seg/2 的巨大喇叭面片（曾因此出现覆盖半屏的白色楔形）。 */
+    const g = geo === 'torus' ? partGeo(list[0].part) : cornerUnitGeo(geo, seg);
+    const mesh = new T.InstancedMesh(g,
+      new T.MeshStandardMaterial({ color: 0xffffff, roughness: .55, metalness: .18 }),
+      list.length);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    list.forEach((o, k) => {
+      const s = o.part.size;
+      if (geo === 'torus') mtx.identity();
+      else mtx.makeScale(s[0], s[1], s[2] == null ? s[0] : s[2]);
+      mtx.setPosition(o.x, o.y, o.z);
+      mesh.setMatrixAt(k, mtx);
+      mesh.setColorAt(k, col.set(o.part.color || '#ffffff'));
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    scene.add(mesh);
+    cornerMeshes.push(mesh);
+  }
+}
+
 function rebuildAll() {
   buildHouses();
   buildCrown();
+  buildCorners();
   buildTokens();
   buildDiceSet();
   renderer.shadowMap.needsUpdate = true;
@@ -804,6 +867,7 @@ function rebuildAll() {
 
 buildHouses();
 buildCrown();
+buildCorners();
 
 /* 调参用：路宽 / 色带位置一动，整盘都要重排（色带、名称、建筑、冠层、泊位、棋子） */
 function relayout() {
@@ -813,6 +877,7 @@ function relayout() {
   rebuildRoads();
   buildHouses();
   buildCrown();
+  buildCorners();          // 拐角小景跟着地块顶面走
   buildTokens();
   buildDiceSet();          // 骰盘落在广场面上，广场参数一动就得重新取
   renderer.shadowMap.needsUpdate = true;
@@ -959,9 +1024,21 @@ function berthPoint(i) {
   const c = ROAD_C();
   const s = outSign(t);
   if (t.data.t === 'corner') {
-    /* 角格：格心落地。多子时沿 z 排两排（square 格，横竖都够 1.55） */
-    return { x: t.cx, z: t.cz, y: TILE_TOP + SC.berth.yOffset,
-             tx: 1, tz: 0, nx: 0, nz: 1, on: 'tile' };
+    /* v2.8 角格：格心立拐角小景（0.76²），棋子站「内偏带」——
+       先沿内 x 边排 standPerRow 枚，满了换内 z 边（L 形），最多 8 个座位，
+       全部落在 1.55² 格内（standOff 0.58 + 棋子半径 0.15 < 0.775）。 */
+    const C = SC.berth.corner;
+    const sx = Math.sign(t.cx) || 1, sz = Math.sign(t.cz) || 1;
+    const slots = [];
+    for (let row = 0; row < 2; row++) {
+      for (let c = 0; c < C.standPerRow; c++) {
+        const along = (c - (C.standPerRow - 1) / 2) * C.standStep;
+        slots.push(row === 0
+          ? { dx: -sx * C.standOff, dz: along }
+          : { dx: along, dz: -sz * C.standOff });
+      }
+    }
+    return { x: t.cx, z: t.cz, y: TILE_TOP + SC.berth.yOffset, slots, on: 'tile' };
   }
   const y = TILE_TOP + SC.berth.yOffset;   // 站路面（路面贴在地块顶面 + ROAD.yOffset）
   const horiz = (t.side === 'N' || t.side === 'S');
@@ -1167,6 +1244,16 @@ function buildTokens() {
   for (const [pos, list] of byPos) {
     const a = BERTH.on ? berthPoint(pos)
       : Object.assign(trackAnchor(pos), { y: TILE_TOP + SC.berth.yOffset, nx: 0, nz: 0, on: 'road' });
+
+    /* v2.8 拐角：格心被小景占了，座位由契约的「内偏带」直接给出（L 形两排 8 位） */
+    if (a.slots) {
+      list.forEach((pl, j) => {
+        const s = a.slots[Math.min(j, a.slots.length - 1)];
+        seats.push({ x: a.x + s.dx, z: a.z + s.dz, y: a.y, pl });
+      });
+      continue;
+    }
+
     const rows = list.length > SC.berth.rowsAfter ? 2 : 1;
     const cols = Math.ceil(list.length / rows);
     const seatSpec = a.on === 'tile' ? SC.berth.corner : SC.berth.road;
@@ -1913,6 +2000,12 @@ window.__MPB = {
   }),
   /* 泊位：__MPB.berths() / __MPB.berthAudit() / __MPB.setBerth(false) 对照旧锚点 */
   berths: () => tiles.map((t) => ({ i: t.i, name: t.data.n, ...berthPoint(t.i) })),
+  /* 拐角小景自查：__MPB.corners() → 四座小景的 key / 中心 / 部件数 / 朝向 */
+  corners: () => Object.entries(CORNER_MODEL).map(([i, key]) => {
+    const t = tiles[+i], ps = M.Models.partsOf(M.Models.get(key));
+    return { i: +i, name: t.data.n, key, cx: +t.cx.toFixed(3), cz: +t.cz.toFixed(3),
+             parts: ps.length, top: +Math.max(...ps.map(p => p.pos[1] + p.size[1] / 2)).toFixed(3) };
+  }),
   setBerth: (on) => { BERTH.on = !!on; buildTokens(); poke(); },
   berthAudit: () => {
     const near = (P) => {

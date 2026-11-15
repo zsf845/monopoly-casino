@@ -27,7 +27,7 @@ const httpGet = (p) => new Promise((res, rej) => {
   const t = await send('Target.createTarget', { url: 'about:blank' });
   const a = await send('Target.attachToTarget', { targetId: t.result.targetId, flatten: true });
   const sid = a.result.sessionId;
-  await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }, sid);
+  await send('Emulation.setDeviceMetricsOverride', { width: +(process.env.CDP_W || 1440), height: +(process.env.CDP_H || 900), deviceScaleFactor: +(process.env.CDP_DPR || 1), mobile: process.env.CDP_MOBILE === '1' }, sid);
   await send('Page.enable', {}, sid);
   await send('Page.navigate', { url: process.env.URL }, sid);
   await wait(2600);
