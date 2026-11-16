@@ -1780,6 +1780,7 @@ hlMesh.renderOrder = 9;
 hlMesh.visible = false;
 scene.add(hlMesh);
 let hlIdx = -1;
+let hlTimer = 0;
 
 function highlight(i) {
   if (i === hlIdx) return;
@@ -1812,6 +1813,24 @@ const TAP_SLOP = 9, TAP_MS = 450;
 let tap = null;
 let pinchAt = 0;
 
+/* 触屏没有「悬停」这个概念：手指不按在屏幕上就不会有 pointermove，所以悬停预览只在
+   有鼠标（hover + 精细指针）的设备上开。手机上若也走这条路，会变成「手指滑到哪就
+   高亮到哪」—— 双指操作触发 pointercancel 后 drag 被清空，后续 pointermove 会一路
+   把经过的格子挨个点亮，看起来像「一下选中了好多地块」。 */
+const HOVER_OK = matchMedia('(hover: hover) and (pointer: fine)').matches;
+
+/* 双指问题不是「本元素收到几个 pointerdown」能判断的：第二根手指很可能落在 canvas 外的
+   UI 上（底部动作栏、顶栏），el 收不到它，pinch 也就不成立，于是先落的那根手指被当成
+   一次正常点击 → 弹出地块详情；被手势打断时 drag 会被清空，后续 pointermove 又走悬停分支，
+   手指滑到哪格就点亮哪格，看起来像「一下高亮了好多地块」。
+   解法：只在 window 上看「有没有非主指针落下」（不用计数器 —— 漏一次 pointerup 就永久失衡），
+   记下时刻，抬起时按时间窗作废。 */
+let multiAt = 0;                       // 最近一次出现第二根手指的时刻
+let cancelAt = 0;                      // 最近一次被手势打断的时刻（打断后 500ms 内不做悬停）
+addEventListener('pointerdown', e => {
+  if (!e.isPrimary) { multiAt = performance.now(); tap = null; }   // 多指手势：本次一律不算点击
+}, true);
+
 el.addEventListener('pointerdown', e => {
   el.setPointerCapture(e.pointerId);
   drag = { mode: (e.button === 2 || e.ctrlKey) ? 'pan' : 'rot', x: e.clientX, y: e.clientY };
@@ -1819,7 +1838,9 @@ el.addEventListener('pointerdown', e => {
 });
 el.addEventListener('pointermove', e => {
   if (!drag) {
-    if (onTileClick) highlight(pickTile(e.clientX, e.clientY));   // 悬停预览
+    if (!HOVER_OK || !onTileClick) return;                        // 触屏 / 观战页：不做悬停
+    if (performance.now() - cancelAt < 500) return;               // 刚被手势打断，别再点亮
+    highlight(pickTile(e.clientX, e.clientY));                    // 悬停预览
     return;
   }
   const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
@@ -1835,16 +1856,26 @@ addEventListener('pointerup', e => {
   const t = tap;
   tap = null; drag = null;
   if (!t || t.id !== e.pointerId || e.button !== 0) return;              // 右键是平移，不算点击
+  if (performance.now() - multiAt < 400) return;                        // 刚有多指落下 → 手势，不是点击
   if (t.moved > TAP_SLOP || performance.now() - t.t > TAP_MS) return;   // 这是拖动，不是点击
   if (performance.now() - pinchAt < 350) return;                        // 刚捏合完，别误触
   if (typeof onTileClick !== 'function') return;                        // 观战页没注入 → 保持只读
   const i = pickTile(e.clientX, e.clientY);
   if (i < 0) return;
-  highlight(i);
+  /* 触屏上高亮没有「移开就消失」的时机（没有悬停），弹窗一关金框会一直留着，
+     所以让它亮 1.5s 自己收掉；桌面靠悬停接管，不用定时器。 */
+  if (HOVER_OK) highlight(i);
+  else {
+    highlight(i);
+    clearTimeout(hlTimer);
+    hlTimer = setTimeout(() => { if (hlIdx === i) highlight(-1); }, 1500);
+  }
   onTileClick(i, tiles[i].data);
 });
-addEventListener('pointercancel', () => { tap = null; drag = null; });
-el.addEventListener('pointerleave', () => { if (!drag) highlight(-1); });
+addEventListener('pointercancel', () => { tap = null; drag = null; cancelAt = performance.now(); });
+/* 只有真鼠标才有「移开」这回事；触屏抬手也会触发 pointerleave，那会把刚点亮
+   的点击高亮立刻清掉，等于手机上完全看不到反馈。 */
+el.addEventListener('pointerleave', () => { if (HOVER_OK && !drag) highlight(-1); });
 el.addEventListener('contextmenu', e => e.preventDefault());
 
 el.addEventListener('wheel', e => {
@@ -2228,6 +2259,7 @@ const B3D = {
   pickTile,
   highlight,
   tiles, scene, cam,                   // 调试 / 自动验收要按格反查 mesh
+  pointerDebug: () => ({ tap: !!tap, drag: !!drag, hover: HOVER_OK }),
   get onTileClick() { return onTileClick; },
   set onTileClick(fn) { onTileClick = typeof fn === 'function' ? fn : null; if (!onTileClick) highlight(-1); }
 };
