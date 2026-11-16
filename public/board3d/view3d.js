@@ -731,6 +731,7 @@ function rebuildAll() {
   buildCorners();
   buildTokens();
   buildDiceSet();
+  buildPick();           // 楼/角景的占地柱跟着 state 重建（不加盖也得刷，不然会点到上一帧的楼）
   renderer.shadowMap.needsUpdate = true;
   applyCam(); renderer.render(scene, cam); stat();
 }
@@ -752,6 +753,7 @@ function relayout() {
   buildCorners();          // 拐角小景跟着地块顶面走
   buildTokens();
   buildDiceSet();          // 骰盘落在广场面上，广场参数一动就得重新取
+  buildPick();             // 地块 / 楼体尺寸跟着重排，拾取盒必须一起重建
   renderer.shadowMap.needsUpdate = true;
   applyCam(); renderer.render(scene, cam); stat();
 }
@@ -1729,27 +1731,95 @@ const el = canvas;
 const HFOV = () => Math.tan(cam.fov * Math.PI / 360);
 let drag = null;
 
-/* ---------- 拾取（v2.9.1）：点地块 → 宿主回调 openTileInfo ----------
-   不建拾取几何、不用 Raycaster 打网格：tiles 全是**轴对齐**矩形（tileRect 只给 cx/cz/w/d，
-   没有任何旋转），所以把屏幕点反投影到「地块顶面」这个水平面上，再查落在哪个矩形里即可。
-   40 次比较比射线求交便宜，也不依赖 InstancedMesh 的实例顺序；棋子站在格心也不影响
-   —— 命中判的是平面，点到棋子的格子照样选中那块地。 */
-const PICK_PLANE = new T.Plane(new T.Vector3(0, 1, 0), -TILE_TOP);
+/* ---------- 拾取（v2.10）：点地块 → 宿主回调 openTileInfo ----------
+   v2.9.1 是「屏幕点反投影到 TILE_TOP 水平面，再查 40 个矩形」。算式干净，但只在
+   **近乎垂直俯视**时对得上：点在楼体上的像素沿着视线继续走，落回地面的位置会往后偏
+   一个 ≈ 高度 / tan(视线与地面的夹角)。楼高 0.5~1.2、格宽只有 1~1.55，于是：
+     · 点四座角景（摩天轮 0.98 / 岗亭 0.86 / 拱门 0.72，且都占格心）→ 落点飘出棋盘 → 完全没反应；
+     · 点楼顶 → 落到后面那一格，选中错的地；
+     · 视角一压低（el 0.3~0.6），整盘有一半点不准。
+   四个拐角是「离画面中心最远（透视下视线最斜）+ 地物最高」的一批，最先坏 —— 用户报的正是它。
+
+   现在改成真几何拾取：每格两个盒子
+     · 地面板：整格厚度（Y0~TILE_TOP）的薄板 —— 点空地 / 路面 / 地块侧面，等价于旧行为；
+     · 地物柱：楼 / 角景的**真实占地与高度**（和 buildHouses / buildCorners 同一批公式）
+       —— 点楼本体、点角景也照样选中脚下这一格。
+   全部合成 1 个 InstancedMesh，**不进 scene**：0 drawcall、不参与渲染与阴影，
+   只喂给 Raycaster；取最近的命中 = 视觉上最靠前的物体，遮挡关系天然正确。
+   ⚠ 地物柱必须按真实占地铺，不能铺满整格：铺满会让楼旁空地「抢」走后面那格的点击。 */
+const PICK_CAP = tiles.length * 2;
 const PICK_RC = new T.Raycaster();
 const PICK_NDC = new T.Vector2();
-const PICK_HIT = new T.Vector3();
+const pickMesh = new T.InstancedMesh(new T.BoxGeometry(1, 1, 1), new T.MeshBasicMaterial(), PICK_CAP);
+pickMesh.count = 0;
+const pickMap = new Int16Array(PICK_CAP);      // 实例序号 → 地块 index
+let pickN = 0;
+
+function pushPickBox(x, z, w, h, d, yBot, tileIdx) {
+  if (pickN >= PICK_CAP) return;
+  mtx.compose(vp.set(x, yBot + h / 2, z), qt.identity(), vs.set(w, h, d));
+  pickMesh.setMatrixAt(pickN, mtx);
+  pickMap[pickN++] = tileIdx;
+}
+
+/* 该格「立在地块上的东西」的占地柱：中心、宽（沿边）/进深（径向）、高度（相对 TILE_TOP）。
+   尺寸一律从契约读，和各 build* 用同一套位移公式，改造型只改契约、这里不用动。 */
+function occupiedBox(t) {
+  const ck = CORNER_MODEL[t.i];
+  if (ck) {
+    const m = M.Models.get(ck);
+    return { x: t.cx, z: t.cz, w: m.size[0], d: m.size[2], h: m.size[1] };
+  }
+  const cell = cellOf(t.i);
+  const st = M.modelsFor(cell.houses, cell.landmark, tileKind(t));
+  if (!st.count && !st.crown) return null;                      // 空地：只留地面板
+  const desc = st.tier === 'empty' ? null
+    : (st.tier === 'station' ? M.Models.get('station') : M.Models.get('house', st.tier));
+  const dep = desc ? desc.size[2] : 0.34;
+  const horiz = (t.side === 'N' || t.side === 'S');
+  const half = (horiz ? t.w : t.d) / 2 - 0.12;                  // 与 buildHouses 同口径
+  const spread = st.count <= 1 ? 0 : half * (st.count >= 3 ? 0.85 : 0.55);
+  const sh = houseShift(t, dep);
+  let h = desc ? desc.size[1] : 0;
+  if (st.crown) {
+    /* 冠层踩在建筑顶面上，层高 = 建筑高 + L.y + 半层 */
+    for (const L of M.crownLayers(st.crown, { base: st.crownBase })) {
+      h = Math.max(h, (desc ? desc.size[1] : 0) + L.y + L.size[1] / 2);
+    }
+  }
+  const rad = desc ? desc.size[2] : dep;
+  const along = (desc ? desc.size[0] : dep) + spread * 2;       // 多栋取最外那栋的外沿
+  return {
+    x: t.cx + sh.dx, z: t.cz + sh.dz,
+    w: horiz ? along : rad, d: horiz ? rad : along,
+    h: Math.max(h, 0.06)
+  };
+}
+
+function buildPick() {
+  pickN = 0;
+  for (const t of tiles) {
+    pushPickBox(t.cx, t.cz, t.w - 0.02, TH, t.d - 0.02, Y0, t.i);   // 地块本体
+    const b = occupiedBox(t);
+    if (b) pushPickBox(b.x, b.z, b.w, b.h, b.d, TILE_TOP - 0.02, t.i);
+  }
+  pickMesh.count = pickN;
+  pickMesh.instanceMatrix.needsUpdate = true;
+  pickMesh.boundingSphere = null;         // 实例矩阵变了，射线用的包围球缓存必须作废
+  pickMesh.computeBoundingSphere();
+  pickMesh.updateMatrixWorld(true);       // 不在 scene 里，没人替它刷世界矩阵
+}
 
 function pickTile(clientX, clientY) {
   const r = el.getBoundingClientRect();
-  if (!r.width || !r.height) return -1;
+  if (!r.width || !r.height || !pickMesh.count) return -1;
   PICK_NDC.set(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1);
   PICK_RC.setFromCamera(PICK_NDC, cam);
-  if (!PICK_RC.ray.intersectPlane(PICK_PLANE, PICK_HIT)) return -1;   // 视线朝上 → 打不到地面
-  for (const t of tiles) {
-    if (Math.abs(PICK_HIT.x - t.cx) <= t.w / 2 && Math.abs(PICK_HIT.z - t.cz) <= t.d / 2) return t.i;
-  }
-  return -1;
+  const hits = PICK_RC.intersectObject(pickMesh, false);
+  return hits.length ? pickMap[hits[0].instanceId] : -1;    // 由近到远，第一个 = 视觉最前
 }
+
+buildPick();
 
 /* 悬停 / 轻点高亮：一个金框（1 个 mesh、1 drawcall）。
    depthTest:false + renderOrder 高 → 楼把格面挡住时框照样看得见，读作「选中了这一格」。 */
@@ -2259,6 +2329,17 @@ const B3D = {
   pickTile,
   highlight,
   tiles, scene, cam,                   // 调试 / 自动验收要按格反查 mesh
+  pickInfo: () => {
+    const m = new T.Matrix4(), p = new T.Vector3(), q = new T.Quaternion(), s = new T.Vector3();
+    const boxes = [];
+    for (let k = 0; k < pickN; k++) {
+      pickMesh.getMatrixAt(k, m);
+      m.decompose(p, q, s);
+      boxes.push({ tile: pickMap[k], x: +p.x.toFixed(3), y: +p.y.toFixed(3), z: +p.z.toFixed(3),
+                   w: +s.x.toFixed(3), h: +s.y.toFixed(3), d: +s.z.toFixed(3) });
+    }
+    return { n: pickN, boxes };
+  },
   pointerDebug: () => ({ tap: !!tap, drag: !!drag, hover: HOVER_OK }),
   get onTileClick() { return onTileClick; },
   set onTileClick(fn) { onTileClick = typeof fn === 'function' ? fn : null; if (!onTileClick) highlight(-1); }
