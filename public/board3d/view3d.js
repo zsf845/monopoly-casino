@@ -735,10 +735,20 @@ function buildSeals() {
   const hit = tiles.filter(t => cellOf(t.i).mortgaged);
   const e = new T.Euler(-Math.PI / 2, 0, 0), q = new T.Quaternion().setFromEuler(e);
   const one = new T.Vector3(1, 1, 1), p = new T.Vector3();
+  /* v2.11.1：封条只铺「建筑区」那半格，不碰内侧道路带。
+     旧版铺满整格（径向 4.525~6.035）会整片压在沥青 4.52~5.06 上，且封条 y 与
+     路面同为 TILE_TOP+0.004 → 斜视角下 z-fighting，金斜纹和车道线互相穿插「穿透」。
+     现在径向只从 FRONT(5.12)+缝 铺到地块外沿，道路带空出来，两者不再重叠。 */
+  const inner = FRONT() + 0.02;   // 5.14：道路外沿(5.06)+houseGap 之后
   hit.forEach((t, k) => {
-    /* 铺满格面、内缩 0.02 留一道黑缝：相邻两格的封条不会连成一整片 */
-    p.set(t.cx, TILE_TOP + 0.004, t.cz);
-    mtx.compose(p, q, one.set(t.w - 0.04, t.d - 0.04, 1));
+    const ns = t.side === 'N' || t.side === 'S';
+    const along = (ns ? t.w : t.d) - 0.04;                                  // 沿边方向，留黑缝
+    const outer = (ns ? Math.abs(t.cz) : Math.abs(t.cx)) + (ns ? t.d : t.w) / 2 - 0.04;
+    const radial = Math.max(0.1, outer - inner);
+    const rc = (outer + inner) / 2;
+    const sgn = outSign(t);
+    p.set(ns ? t.cx : sgn * rc, TILE_TOP + 0.004, ns ? sgn * rc : t.cz);
+    mtx.compose(p, q, one.set(ns ? along : radial, ns ? radial : along, 1));
     sealMesh.setMatrixAt(k, mtx);
   });
   sealMesh.count = hit.length;
