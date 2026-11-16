@@ -262,7 +262,7 @@ dir.shadow.mapSize.set(2048, 2048);
   sc.updateProjectionMatrix();
 }
 dir.shadow.bias = -0.0006;
-dir.shadow.normalBias = 0.02;
+dir.shadow.normalBias = 0.03;   // v2.11.2：0.02→0.03，给低配 1024² 大面积平面（中央广场）留出深度余量，抑制重烘时的自阴影抖动
 scene.add(dir);
 
 const rim = new T.DirectionalLight(0x6f8cff, 0.5);
@@ -735,11 +735,13 @@ function buildSeals() {
   const hit = tiles.filter(t => cellOf(t.i).mortgaged);
   const e = new T.Euler(-Math.PI / 2, 0, 0), q = new T.Quaternion().setFromEuler(e);
   const one = new T.Vector3(1, 1, 1), p = new T.Vector3();
-  /* v2.11.1：封条只铺「建筑区」那半格，不碰内侧道路带。
+  /* v2.11.2：封条只铺「建筑区」那半格，不碰内侧道路带。
      旧版铺满整格（径向 4.525~6.035）会整片压在沥青 4.52~5.06 上，且封条 y 与
-     路面同为 TILE_TOP+0.004 → 斜视角下 z-fighting，金斜纹和车道线互相穿插「穿透」。
-     现在径向只从 FRONT(5.12)+缝 铺到地块外沿，道路带空出来，两者不再重叠。 */
-  const inner = FRONT() + 0.02;   // 5.14：道路外沿(5.06)+houseGap 之后
+     路面同为 TILE_TOP+0.004 → 斜视角下 z-fighting「穿透」。
+     v2.11.1 从 FRONT+0.02(5.14) 起铺，与道路外沿 5.06 之间留了 0.08 的缝，肉眼可见；
+     v2.11.2 内沿收到 ROAD_OUT()+0.005(5.065)：缝仅 5mm（1280px 下 <1px，看不见），
+     又与沥青留了 5mm 净空不共面，既不穿透也无缝。 */
+  const inner = ROAD_OUT() + 0.005;   // 5.065：紧贴道路外沿（5.06），缝 5mm ≈ 不可见
   hit.forEach((t, k) => {
     const ns = t.side === 'N' || t.side === 'S';
     const along = (ns ? t.w : t.d) - 0.04;                                  // 沿边方向，留黑缝
@@ -1154,9 +1156,10 @@ function tokenTick() {
     } else running = true;
   });
   for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
-  /* 隔帧烘阴影（v2.8.2）：走格期间每帧重烘 2048² 阴影是动画期最大的一笔 GPU 开销，
-     影子 30Hz 更新肉眼看不出迟滞，直接省一半。 */
-  if ((++TOK.shadowTick & 1) === 0) renderer.shadowMap.needsUpdate = true;
+  /* v2.11.2：走格期间每帧烘阴影。旧的隔帧方案（v2.8.2 省 GPU）让影子只有 30Hz，
+     而棋子每帧都在动 —— 影子相对模型滞后半拍、逐帧跳变，表现为内圈道路上的
+     「频闪」（用户 2026-11-17 实测）。走格只持续几百 ms，每帧重烘的成本可接受。 */
+  renderer.shadowMap.needsUpdate = true;
   draw();
   if (!running && TOK.watch) { clearTimeout(TOK.watch); TOK.watch = 0; }
   return running;
@@ -1719,9 +1722,9 @@ function rollDice3D(a, b) {
       d.quaternion.copy(q).multiply(
         new T.Quaternion().setFromAxisAngle(spin[i], (1 - e) * Math.PI * turns));   // 残余自旋
     });
-    /* 隔帧烘阴影（与走格同理）：翻滚期间每帧重烘 2048² 阴影是这段动画最大的一笔
-       GPU 开销，30Hz 的影子肉眼看不出迟滞。开头这一帧必须烘，否则起手是旧影子 */
-    if ((++dieShadowTick & 1) === 0 || k === 0 || k >= 1) renderer.shadowMap.needsUpdate = true;
+    /* v2.11.2：翻滚期间每帧烘阴影，与走格同理 —— 骰子每帧翻转，影子若只 30Hz
+       更新会在中央广场（内圈）上抖，正是「内圈道路频闪」最明显的一处。 */
+    renderer.shadowMap.needsUpdate = true;
     requestRender();
     if (k < 1) requestAnimationFrame(step);
     else dieObjs.forEach((d, i) => d.quaternion.copy(to[i]));
