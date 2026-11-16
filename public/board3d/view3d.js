@@ -64,12 +64,12 @@ const EMPTY_CELL = { owner: null, houses: 0, landmark: 0, mortgaged: false };
 
 const DEMO_SEED = {
   players: [
-    { id: 'p1', name: '小林', color: '#e24b4a', pos: 1 },
-    { id: 'p2', name: '阿岚', color: '#378add', pos: 9 },
-    { id: 'p3', name: '老周', color: '#1d9e75', pos: 24 },
-    { id: 'p4', name: 'Yuki', color: '#ef9f27', pos: 5 },
-    { id: 'p5', name: '大熊', color: '#a855f7', pos: 26 },
-    { id: 'p6', name: '喵',   color: '#e879f9', pos: 5 }    // 与 Yuki 同格：验同格多子错开
+    { id: 'p1', name: '小林', emoji: '🦊', color: '#e24b4a', pos: 1 },
+    { id: 'p2', name: '阿岚', emoji: '🐨', color: '#378add', pos: 9 },
+    { id: 'p3', name: '老周', emoji: '🐰', color: '#1d9e75', pos: 24 },
+    { id: 'p4', name: 'Yuki', emoji: '🦁', color: '#ef9f27', pos: 5 },
+    { id: 'p5', name: '大熊', emoji: '🐯', color: '#a855f7', pos: 26 },
+    { id: 'p6', name: '喵',   emoji: '🐼', color: '#e879f9', pos: 5 }    // 与 Yuki 同格：验同格多子错开
   ],
   /* 只写有主的格子：o=owner h=houses l=landmark m=mortgaged */
   cells: {
@@ -119,6 +119,8 @@ function normalizeState(s) {
   });
   const players = ((s && s.players) || []).map(p => ({
     id: p.id, name: p.name, color: p.color,
+    /* emoji 给归属头像牌的 CanvasTexture 用；state 里本来就带，之前漏拷了 */
+    emoji: typeof p.emoji === 'string' ? p.emoji : '',
     pos: Math.max(0, Math.min(39, Math.trunc(Number(p.pos) || 0)))
   }));
   return { board, players };
@@ -611,10 +613,91 @@ function buildCrown() {
   crownMesh.cur = crownMesh.list[0] || null;   // 兼容旧句柄
 }
 
-/* 归属标记：**暂时留空**（用户要求先删掉内嵌描边，做法后面再定）。
-   buildOwners() 与 FRAME 参数整块移除；rebuildAll 不再调用它。
-   归属数据仍在 state 里（cellOf(t.i).owner），HUD 的「xx/28 格有主」照旧统计，
-   等归属的视觉方案定了一起补 —— 候选：门前地垫 / 院墙小旗 / 地契卡立牌。 */
+/* ---------- 4.8 归属头像牌（v2.11）----------
+   每块有主地块的「名称卡下沿」挂一张斜牌：玩家色圆底 + 玩家 emoji，不写字。
+   归属从此在 3D 上一眼可读（此前只有 HUD 的数字）。
+
+   几何要点（改之前务必读完，都是实测踩过的）：
+   · 牌顶边贴名称卡外沿（半径 BAND_C()+BAND_D/2 = 5.97），y = TILE_TOP+BAND_H = 0.66；
+     PlaneGeometry 先 translate(0,-SZ/2,0) 把局部原点挪到**顶边**，再 rotation.x = -65°。
+   · 倾角必须 ≥62°：底边 y = 0.66 - SZ·cosθ，底座顶面 y=Y0=0.44；
+     45° 时底边 0.335 钻进底座被切掉下半，65° 时 0.466 完整露出。
+   · 朝向按边固定朝棋盘外（S:0 N:π E:π/2 W:-π/2），不做 billboard ——
+     远侧是背面是「统一朝外」的必然代价，换来的是走近哪条边就从哪边正对可读。
+
+   合批：一个玩家一张 canvas 纹理 + 一个 InstancedMesh，drawcall ≈ 有牌玩家数（≤6）。
+   emoji 来自 state.players[].emoji（normalizeState 已保留）。 */
+const OWNER_SZ = 0.46;
+const OWNER_TILT = -(65 * Math.PI / 180);
+const OWNER_GEO = new T.PlaneGeometry(OWNER_SZ, OWNER_SZ).translate(0, -OWNER_SZ / 2, 0);
+const ownerMeshes = [];
+
+function ownerTexture(p) {
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = 256;
+  const x = cv.getContext('2d');
+  /* roundRect 在旧版移动 Safari 没有；退化成直角矩形，不影响识别 */
+  const rr = (a, b, w, h, r) => { x.beginPath(); if (x.roundRect) x.roundRect(a, b, w, h, r); else x.rect(a, b, w, h); };
+  const ink = p.color || '#8fa3bd';
+  x.fillStyle = 'rgba(8,12,20,0.88)'; rr(2, 2, 252, 252, 26); x.fill();
+  x.lineWidth = 14; x.strokeStyle = ink; rr(2, 2, 252, 252, 26); x.stroke();
+  x.fillStyle = ink; x.beginPath(); x.arc(128, 128, 86, 0, Math.PI * 2); x.fill();
+  x.fillStyle = '#fff'; x.font = '118px sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.fillText(p.emoji || '👤', 128, 134);
+  const tex = new T.CanvasTexture(cv);
+  tex.colorSpace = T.SRGBColorSpace;
+  tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  return tex;
+}
+
+function buildOwners() {
+  for (const m of ownerMeshes) {
+    layer.remove(m);
+    if (m.material.map) m.material.map.dispose();
+    m.material.dispose();
+    m.dispose();
+  }
+  ownerMeshes.length = 0;
+
+  /* 只给有主的格子挂：角格（起点/监狱/游乐场/入狱）本来就没有 owner，天然排除。 */
+  const byPlayer = new Map();
+  for (const t of tiles) {
+    const owner = cellOf(t.i).owner;
+    if (owner == null) continue;
+    if (!byPlayer.has(owner)) byPlayer.set(owner, []);
+    byPlayer.get(owner).push(t);
+  }
+  const YAXIS = new T.Vector3(0, 1, 0), XAXIS = new T.Vector3(1, 0, 0);
+  const q = new T.Quaternion(), qYaw = new T.Quaternion();
+  const qTilt = new T.Quaternion().setFromAxisAngle(XAXIS, OWNER_TILT);
+  const one = new T.Vector3(1, 1, 1), p = new T.Vector3();
+  const yawOf = s => s === 'S' ? 0 : s === 'N' ? Math.PI : s === 'E' ? Math.PI / 2 : -Math.PI / 2;
+
+  for (const [id, list] of byPlayer) {
+    const player = ST.players.find(pp => pp.id === id) || { color: '#8fa3bd', emoji: '' };
+    /* forceSinglePass：DoubleSide + transparent 默认前后各画一遍（3 批变 6 drawcall）；
+       牌是单层平面，一遍就够，省一半。 */
+    const mat = new T.MeshBasicMaterial({ map: ownerTexture(player), transparent: true,
+      side: T.DoubleSide, forceSinglePass: true });
+    const mesh = new T.InstancedMesh(OWNER_GEO, mat, list.length);
+    mesh.name = 'OWN_' + id;
+    mesh.frustumCulled = false;          // 实例矩阵手动填，默认包围球不可靠（会整批误剔除）
+    list.forEach((t, k) => {
+      const br = bandRect(t);
+      const out = (t.side === 'S' || t.side === 'E') ? 1 : -1;
+      p.set(br.horiz ? t.cx : br.cx + out * BAND_D / 2,
+            TILE_TOP + BAND_H,
+            br.horiz ? br.cz + out * BAND_D / 2 : t.cz);
+      qYaw.setFromAxisAngle(YAXIS, yawOf(t.side));
+      q.copy(qYaw).multiply(qTilt);      // 先按边转向，再绕局部 X 倾斜 65°
+      mtx.compose(p, q, one);
+      mesh.setMatrixAt(k, mtx);
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    layer.add(mesh);
+    ownerMeshes.push(mesh);
+  }
+}
 
 /* ---------- 4.85 抵押查封条（v2.9.1）----------
    抵押是 3D 里唯一「完全看不出来」的状态：抵押后 rent 归零、不能再收租，
@@ -728,6 +811,7 @@ function rebuildAll() {
   buildHouses();
   buildCrown();
   buildSeals();          // 抵押查封条跟着 state 走（state 每秒一次，这里只重写实例矩阵）
+  buildOwners();         // 归属头像牌跟着 state 走（归属/emoji 变了要重建纹理）
   buildCorners();
   buildTokens();
   buildDiceSet();
@@ -739,6 +823,7 @@ function rebuildAll() {
 buildHouses();
 buildCrown();
 buildSeals();
+buildOwners();
 buildCorners();
 
 /* 调参用：路宽 / 色带位置一动，整盘都要重排（色带、名称、建筑、冠层、泊位、棋子） */
@@ -750,6 +835,7 @@ function relayout() {
   buildHouses();
   buildCrown();
   buildSeals();
+  buildOwners();           // 名称卡位置变了，头像牌要跟着重排
   buildCorners();          // 拐角小景跟着地块顶面走
   buildTokens();
   buildDiceSet();          // 骰盘落在广场面上，广场参数一动就得重新取
@@ -2339,6 +2425,20 @@ const B3D = {
                    w: +s.x.toFixed(3), h: +s.y.toFixed(3), d: +s.z.toFixed(3) });
     }
     return { n: pickN, boxes };
+  },
+  /* 归属头像牌验收：合批数 / 每批牌数 / 玩家色 / 几何（位置+朝向） */
+  ownerInfo: () => {
+    const m = new T.Matrix4(), p = new T.Vector3(), q = new T.Quaternion(), s = new T.Vector3();
+    const groups = ownerMeshes.map(mesh => {
+      const cards = [];
+      for (let k = 0; k < mesh.count; k++) {
+        mesh.getMatrixAt(k, m); m.decompose(p, q, s);
+        cards.push({ x: +p.x.toFixed(2), y: +p.y.toFixed(2), z: +p.z.toFixed(2) });
+      }
+      return { name: mesh.name, count: mesh.count, cards };
+    });
+    return { batches: ownerMeshes.length, total: ownerMeshes.reduce((a, m) => a + m.count, 0),
+             tiltDeg: Math.round(-OWNER_TILT * 180 / Math.PI), groups };
   },
   pointerDebug: () => ({ tap: !!tap, drag: !!drag, hover: HOVER_OK }),
   get onTileClick() { return onTileClick; },
