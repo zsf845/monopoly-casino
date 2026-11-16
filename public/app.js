@@ -575,6 +575,10 @@ async function ensure3D() {
       await loadScriptOnce('/board3d/model-contract.js');     // 引擎依赖契约（globalThis.MP3DModels）
       V3 = await import('/board3d/view3d.js');
       V3.B3D.mount(document.getElementById('board3dView'));
+      /* 3D 里点地块 → 直接走 2D 的 clickTile：买地 / 盖房 / 抵押 / 游乐场进桌
+         全套逻辑都在这一个函数里（含 CASINO_TILE 的牌桌特例），一行都不用重写。
+         引擎只负责「点到了第几格」，指令仍然全部由 2D 侧 emit —— 3D 保持只读。 */
+      V3.B3D.onTileClick = (i) => clickTile(i);
       return V3;
     })().catch((e) => { v3Loading = null; throw e; });
   }

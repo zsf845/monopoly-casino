@@ -558,7 +558,11 @@ function buildHouses() {
                            s.t.cz + (horiz ? 0 : s.off) + sh.dz),
           qt.identity(), vs.set(1, 1, 1));
         mesh.setMatrixAt(k, mtx);
-        mesh.setColorAt(k, col.set(part.color === 'self' ? '#ffffff' : part.color));
+        /* 抵押格的建筑一起压暗：只铺地面封条、楼还是锃亮的，会读成「地上有灰」而不是
+           「这块被查封了」。乘系数而不是换色，楼的高光/阴影层次还在。 */
+        col.set(part.color === 'self' ? '#ffffff' : part.color);
+        if (cellOf(s.t.i).mortgaged) col.multiplyScalar(0.62);
+        mesh.setColorAt(k, col);
       });
       mesh.instanceColor.needsUpdate = true;
       layer.add(mesh);
@@ -611,6 +615,52 @@ function buildCrown() {
    buildOwners() 与 FRAME 参数整块移除；rebuildAll 不再调用它。
    归属数据仍在 state 里（cellOf(t.i).owner），HUD 的「xx/28 格有主」照旧统计，
    等归属的视觉方案定了一起补 —— 候选：门前地垫 / 院墙小旗 / 地契卡立牌。 */
+
+/* ---------- 4.85 抵押查封条（v2.9.1）----------
+   抵押是 3D 里唯一「完全看不出来」的状态：抵押后 rent 归零、不能再收租，
+   但棋盘上原样不动，只有 HUD 数个数。做法：地块顶面铺一层灰底 + 45° 深斜纹，
+   读作「贴上封条」。整盘一个 InstancedMesh（1 drawcall），只有抵押格才占实例。
+   高度压在 TILE_TOP + 0.004：楼体从 TILE_TOP 起立，会自然遮住压在楼下的一片，
+   所以看到的是「脚下是查封的灰地 + 楼还在」，不需要额外给楼上色。 */
+const SEAL_MAT = (() => {
+  const S = 64, cv = document.createElement('canvas');
+  cv.width = cv.height = S;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#232936';                       // 底色：比地块更暗，不抢眼
+  g.fillRect(0, 0, S, S);
+  g.strokeStyle = '#b3891f';                     // 斜纹：暗金「警戒带」，读作查封而不是空地
+  g.lineWidth = 5;
+  g.lineCap = 'butt';
+  for (let k = -S; k < S * 2; k += 30) {         // 45°：一条线从左上往右下铺满
+    g.beginPath(); g.moveTo(k, 0); g.lineTo(k + S, S); g.stroke();
+  }
+  const tex = new T.CanvasTexture(cv);
+  tex.colorSpace = T.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = T.RepeatWrapping;
+  tex.repeat.set(2, 2);                          // 一格重复 2×2：0.94² 的格上纹距约 0.24
+  tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  /* MeshBasicMaterial：查封是「贴上去的封条」，不该被光照调亮 —— 用 Standard 时
+     环境光 + 平行光会把它推到接近白色，整盘看起来像「这几格没加载出来」。 */
+  return new T.MeshBasicMaterial({ map: tex });
+})();
+const sealMesh = new T.InstancedMesh(new T.PlaneGeometry(1, 1), SEAL_MAT, 40);
+sealMesh.receiveShadow = true;
+sealMesh.count = 0;
+layer.add(sealMesh);
+
+function buildSeals() {
+  const hit = tiles.filter(t => cellOf(t.i).mortgaged);
+  const e = new T.Euler(-Math.PI / 2, 0, 0), q = new T.Quaternion().setFromEuler(e);
+  const one = new T.Vector3(1, 1, 1), p = new T.Vector3();
+  hit.forEach((t, k) => {
+    /* 铺满格面、内缩 0.02 留一道黑缝：相邻两格的封条不会连成一整片 */
+    p.set(t.cx, TILE_TOP + 0.004, t.cz);
+    mtx.compose(p, q, one.set(t.w - 0.04, t.d - 0.04, 1));
+    sealMesh.setMatrixAt(k, mtx);
+  });
+  sealMesh.count = hit.length;
+  sealMesh.instanceMatrix.needsUpdate = true;
+}
 
 /* ---------- 4.9 拐角小景（v2.8）：起点 / 监狱 / 游乐场 / 入狱各一座 ----------
    四座模型在契约里是四个独立 key（corner.go / corner.jail / corner.fun / corner.toJail），
@@ -677,6 +727,7 @@ function buildCorners() {
 function rebuildAll() {
   buildHouses();
   buildCrown();
+  buildSeals();          // 抵押查封条跟着 state 走（state 每秒一次，这里只重写实例矩阵）
   buildCorners();
   buildTokens();
   buildDiceSet();
@@ -686,6 +737,7 @@ function rebuildAll() {
 
 buildHouses();
 buildCrown();
+buildSeals();
 buildCorners();
 
 /* 调参用：路宽 / 色带位置一动，整盘都要重排（色带、名称、建筑、冠层、泊位、棋子） */
@@ -696,6 +748,7 @@ function relayout() {
   rebuildRoads();
   buildHouses();
   buildCrown();
+  buildSeals();
   buildCorners();          // 拐角小景跟着地块顶面走
   buildTokens();
   buildDiceSet();          // 骰盘落在广场面上，广场参数一动就得重新取
@@ -1676,6 +1729,75 @@ const el = canvas;
 const HFOV = () => Math.tan(cam.fov * Math.PI / 360);
 let drag = null;
 
+/* ---------- 拾取（v2.9.1）：点地块 → 宿主回调 openTileInfo ----------
+   不建拾取几何、不用 Raycaster 打网格：tiles 全是**轴对齐**矩形（tileRect 只给 cx/cz/w/d，
+   没有任何旋转），所以把屏幕点反投影到「地块顶面」这个水平面上，再查落在哪个矩形里即可。
+   40 次比较比射线求交便宜，也不依赖 InstancedMesh 的实例顺序；棋子站在格心也不影响
+   —— 命中判的是平面，点到棋子的格子照样选中那块地。 */
+const PICK_PLANE = new T.Plane(new T.Vector3(0, 1, 0), -TILE_TOP);
+const PICK_RC = new T.Raycaster();
+const PICK_NDC = new T.Vector2();
+const PICK_HIT = new T.Vector3();
+
+function pickTile(clientX, clientY) {
+  const r = el.getBoundingClientRect();
+  if (!r.width || !r.height) return -1;
+  PICK_NDC.set(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1);
+  PICK_RC.setFromCamera(PICK_NDC, cam);
+  if (!PICK_RC.ray.intersectPlane(PICK_PLANE, PICK_HIT)) return -1;   // 视线朝上 → 打不到地面
+  for (const t of tiles) {
+    if (Math.abs(PICK_HIT.x - t.cx) <= t.w / 2 && Math.abs(PICK_HIT.z - t.cz) <= t.d / 2) return t.i;
+  }
+  return -1;
+}
+
+/* 悬停 / 轻点高亮：一个金框（1 个 mesh、1 drawcall）。
+   depthTest:false + renderOrder 高 → 楼把格面挡住时框照样看得见，读作「选中了这一格」。 */
+const HL_MAT = (() => {
+  const S = 128, cv = document.createElement('canvas');
+  cv.width = cv.height = S;
+  const g = cv.getContext('2d');
+  const p = 7, r = 22, L = p, R = S - p, w = R - L;
+  g.strokeStyle = '#ffd479';
+  g.lineWidth = 9;
+  g.lineJoin = 'round';
+  g.beginPath();
+  g.moveTo(L + r, p); g.lineTo(R - r, p); g.quadraticCurveTo(R, p, R, p + r);
+  g.lineTo(R, R - r); g.quadraticCurveTo(R, R, R - r, R);
+  g.lineTo(L + r, R); g.quadraticCurveTo(L, R, L, R - r);
+  g.lineTo(L, p + r); g.quadraticCurveTo(L, p, L + r, p);
+  g.closePath(); g.stroke();
+  g.strokeStyle = 'rgba(255, 212, 121, .28)';   // 内侧再压一圈淡光，浅色格上也立得住
+  g.lineWidth = 20;
+  g.stroke();
+  const tex = new T.CanvasTexture(cv);
+  tex.colorSpace = T.SRGBColorSpace;
+  return new T.MeshBasicMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false, opacity: .95 });
+})();
+const hlMesh = new T.Mesh(new T.PlaneGeometry(1, 1), HL_MAT);
+hlMesh.rotation.x = -Math.PI / 2;
+hlMesh.renderOrder = 9;
+hlMesh.visible = false;
+scene.add(hlMesh);
+let hlIdx = -1;
+
+function highlight(i) {
+  if (i === hlIdx) return;
+  hlIdx = i;
+  if (i < 0) { hlMesh.visible = false; }
+  else {
+    const t = tiles[i];
+    hlMesh.position.set(t.cx, TILE_TOP + 0.02, t.cz);
+    hlMesh.scale.set(t.w, t.d, 1);
+    hlMesh.visible = true;
+  }
+  requestRender();
+}
+
+/* 宿主（2D 对局页）注入：点中地块时回调 fn(index, tileData)。
+   对局页注入的正是 2D 那个 clickTile —— 买地/盖房/抵押/游乐场进桌的全套逻辑一行都不用重写。 */
+let onTileClick = null;
+
 function panBy(dx, dy) {
   const k = view.d * 2 * HFOV() / innerHeight;
   const sa = Math.sin(view.az), ca = Math.cos(view.az);
@@ -1683,22 +1805,46 @@ function panBy(dx, dy) {
   view.tz += ( sa * dx - ca * dy) * k;
 }
 
+/* 「拖动转视角」与「点一下看详情」共用同一条指针：手指/鼠标都会先 pointerdown 再 pointerup，
+   所以只能靠位移门槛区分 —— 移动 > 9px 或按住 > 450ms 就算拖动，不弹窗。
+   双指捏合会另外把 tap 作废（否则松开时会把刚缩放到的那一格当成点击）。 */
+const TAP_SLOP = 9, TAP_MS = 450;
+let tap = null;
+let pinchAt = 0;
+
 el.addEventListener('pointerdown', e => {
   el.setPointerCapture(e.pointerId);
   drag = { mode: (e.button === 2 || e.ctrlKey) ? 'pan' : 'rot', x: e.clientX, y: e.clientY };
+  tap = e.isPrimary ? { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), moved: 0 } : null;
 });
 el.addEventListener('pointermove', e => {
-  if (!drag) return;
+  if (!drag) {
+    if (onTileClick) highlight(pickTile(e.clientX, e.clientY));   // 悬停预览
+    return;
+  }
   const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
   drag.x = e.clientX; drag.y = e.clientY;
+  if (tap) tap.moved += Math.abs(dx) + Math.abs(dy);
   if (drag.mode === 'rot') {
     view.az -= dx * 0.005;
     view.el = Math.min(LIM.el[1], Math.max(LIM.el[0], view.el - dy * 0.005));
   } else panBy(dx, dy);
   requestRender();
 });
-addEventListener('pointerup',     () => { drag = null; });
-addEventListener('pointercancel', () => { drag = null; });
+addEventListener('pointerup', e => {
+  const t = tap;
+  tap = null; drag = null;
+  if (!t || t.id !== e.pointerId || e.button !== 0) return;              // 右键是平移，不算点击
+  if (t.moved > TAP_SLOP || performance.now() - t.t > TAP_MS) return;   // 这是拖动，不是点击
+  if (performance.now() - pinchAt < 350) return;                        // 刚捏合完，别误触
+  if (typeof onTileClick !== 'function') return;                        // 观战页没注入 → 保持只读
+  const i = pickTile(e.clientX, e.clientY);
+  if (i < 0) return;
+  highlight(i);
+  onTileClick(i, tiles[i].data);
+});
+addEventListener('pointercancel', () => { tap = null; drag = null; });
+el.addEventListener('pointerleave', () => { if (!drag) highlight(-1); });
 el.addEventListener('contextmenu', e => e.preventDefault());
 
 el.addEventListener('wheel', e => {
@@ -1714,6 +1860,7 @@ el.addEventListener('touchstart', e => {
     pinch = { d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
               mx: (a.clientX + b.clientX) / 2, my: (a.clientY + b.clientY) / 2 };
     drag = null;
+    tap = null;                 // 双指 = 缩放，不是点地块
   }
 }, { passive: true });
 el.addEventListener('touchmove', e => {
@@ -1727,7 +1874,7 @@ el.addEventListener('touchmove', e => {
   pinch = { d, mx, my };
   requestRender();
 }, { passive: false });
-addEventListener('touchend', () => { pinch = null; });
+addEventListener('touchend', () => { pinch = null; pinchAt = performance.now(); });
 el.addEventListener('dblclick', e => { e.preventDefault(); resetView(); });
 /* 复位按钮是 3D 调试页的 DOM；2D 对局页里没有，缺省跳过 */
 {
@@ -2076,7 +2223,13 @@ const B3D = {
   setView: (v) => { Object.assign(view, v || {}); resize(); },
   rollDice: (a, b) => rollDice3D(a, b),
   renderNow: () => { applyCam(); renderer.render(scene, cam); stat(); },
-  mounted: () => !!mountEl
+  mounted: () => !!mountEl,
+  /* 拾取：宿主注入 onTileClick 后，悬停高亮 + 轻点回调才生效（观战页不注入 = 纯只读） */
+  pickTile,
+  highlight,
+  tiles, scene, cam,                   // 调试 / 自动验收要按格反查 mesh
+  get onTileClick() { return onTileClick; },
+  set onTileClick(fn) { onTileClick = typeof fn === 'function' ? fn : null; if (!onTileClick) highlight(-1); }
 };
 
 window.B3D = B3D;
