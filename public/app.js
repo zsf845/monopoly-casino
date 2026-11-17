@@ -590,6 +590,7 @@ async function ensure3D() {
       await loadScriptOnce('/board3d/model-contract.js');     // 引擎依赖契约（globalThis.MP3DModels）
       V3 = await import('/board3d/view3d.js');
       V3.B3D.mount(document.getElementById('board3dView'));
+      V3.B3D.setMe(myId);        // 镜头只服务本地玩家：别人回合不切视角
       /* 3D 里点地块 → 直接走 2D 的 clickTile：买地 / 盖房 / 抵押 / 游乐场进桌
          全套逻辑都在这一个函数里（含 CASINO_TILE 的牌桌特例），一行都不用重写。
          引擎只负责「点到了第几格」，指令仍然全部由 2D 侧 emit —— 3D 保持只读。 */
@@ -613,6 +614,7 @@ async function setBoard3D(on) {
   }
   try {
     const mod = await ensure3D();
+    mod.B3D.setMe(myId);                 // myId 可能比模块晚到，每次进场都补一次
     mod.B3D.setFollow(camFollow);        // 先开跟随再喂 state，进场那一下就会看向当前玩家
     if (S && S.phase && S.phase !== 'lobby') { mod.B3D.setState(S); mod.B3D.syncDice(S); }
     mod.B3D.resize();
@@ -2403,7 +2405,7 @@ function openEndTurnConfirm() {
       </div>
     </div>`, { cls: 'confirm' });
 }
-function doEndTurnNow() { closeModal(); socket.emit('turn:end'); }
+function doEndTurnNow() { closeModal(); if (board3dOn && V3) V3.B3D.camEndTurn(); socket.emit('turn:end'); }
 window.openEndTurnConfirm = openEndTurnConfirm;
 window.doEndTurnNow = doEndTurnNow;
 
@@ -2457,6 +2459,7 @@ function renderActionBar() {
     if (onGambleTable()) end.title = '⚠️ 会连游乐场牌桌一起收掉（再点会先问你一次）';
     end.onclick = () => {
       if (onGambleTable()) return openEndTurnConfirm();
+      if (board3dOn && V3) V3.B3D.camEndTurn();   // 点了就收镜，不等服务端广播绕一圈
       socket.emit('turn:end');
     };
     bar.appendChild(end);
@@ -6783,6 +6786,7 @@ socket.on('meta', ({ board, groups }) => {
 
 socket.on('joined', ({ roomId: rid, playerId, token }) => {
   myId = playerId;
+  if (V3) V3.B3D.setMe(playerId);
   myToken = token;
   joinedOnce = true;
   joinedSocketId = socket.id;

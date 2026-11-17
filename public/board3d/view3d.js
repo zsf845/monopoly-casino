@@ -988,7 +988,13 @@ function syncTurn() {
   turnRing.material.color.set(p.color || '#f5c451');
   placeTurnRing();
   requestRender();
-  if (changed) { turnIntro(); camHold(next, 1500); camKick(); }   // 换手时镜头横移过去看一眼
+  if (changed) {
+    turnIntro();
+    /* 换手不再横移过去看（v2.14 那样每回合切一次，一局十几次）。
+       自己那一拍由 camFocus 在投骰后推到棋子；这里统一收回默认全景：
+       ① 轮到自己 → 第 1 拍，看全盘投骰；② 交回合出去 → 第 3 拍，收镜。 */
+    camHome(true);
+  }
 }
 
 /* ---------- 4.9 拐角小景（v2.8）：起点 / 监狱 / 游乐场 / 入狱各一座 ----------
@@ -1410,7 +1416,9 @@ function tokenTick() {
   draw();
   if (!running) {
     if (TOK.watch) { clearTimeout(TOK.watch); TOK.watch = 0; }
-    if (donePid) camHold(donePid, 900);       // 落格后停一拍再回全景
+    /* 落格后不再一律回全景（旧版停 900ms 就回，白多一次切换）：镜头停在棋子上，
+       等玩家操作完点「结束回合」。只有掷出双数、还要再掷一次时才收回全景。 */
+    if (donePid && CAM.focusPid === donePid && CAM.extraRoll) camExtraHome(donePid);
     camKick();
   }
   return running;
@@ -1464,11 +1472,20 @@ function applyFx(p) {
   if (p.type === 'dice') {
     const v = Array.isArray(p.values) ? p.values : [];
     if (v.length < 2) return;
+    /* 第 2 拍：投完骰子把镜头推到自己棋子上。别人掷骰不动镜头 —— 这是
+       「视角切换太频繁」的另一半来源。 */
+    if (p.playerId && p.playerId === CAM.me) camFocus(p.playerId);
     /* fx dice 只在服务端真掷骰时才发 → 每条都要翻，不能按点数判重
        （连续两掷同点数会被旧判重吞掉，骰子一动不动）。记下 key 只是为了
        让随后的 state 快照别再重播一次。 */
     lastDiceKey = (v[0] | 0) + ',' + (v[1] | 0);
     rollDice3D(v[0], v[1]);
+    return;
+  }
+  if (p.type === 'extraRoll') {
+    /* 双骰，还能再掷一次。带 pending（买地 / 加盖）时这条 fx 要等玩家处理完
+       才发 —— 正好就是「移动并且操作或者响应后」这个时机：回默认，等再投骰。 */
+    if (p.playerId && p.playerId === CAM.me) camExtraRoll(p.playerId);
     return;
   }
   if (p.type !== 'move') return;
@@ -1492,7 +1509,7 @@ function applyFx(p) {
     placeTurnRing();                   // 传送后光环也要跟着挪
     renderer.shadowMap.needsUpdate = true;
     requestRender();
-    camHold(pid, 700);                 // 传送是瞬移，镜头直接切过去看一会儿再回全景
+    if (pid === CAM.me) camFocus(pid);   // 传送（入狱 / 回起点）是瞬移：自己就聚焦过去，别人不动镜头
     camKick();
     return;
   }
@@ -2352,11 +2369,26 @@ function resetView() {
   view = presetView();
   CAM.backHome = false;
   CAM.holdUntil = 0;
+  /* 双击复位 = 「我自己要看」：放弃本回合的自动聚焦，别在 6s 后又把镜头拽回棋子 */
+  CAM.focusPid = null;
+  CAM.extraRoll = false;
+  camManual();
   requestRender();
 }
 
 /* ============================================================
-   7.2 镜头叙事（v2.14）：换手横移 / 走格跟随 / 落格停一拍
+   7.2 镜头叙事（v2.14，v2.15 收敛为「自己回合三拍」）
+
+   只服务本地玩家，别人回合镜头一律留在默认全景 —— 换手就横移、落格就停拍
+   再回全景，一局下来视角切十几次，比没有镜头还累。
+
+   自己一回合固定三拍：
+     1. 轮到自己 → 回默认全景（要投骰子，得看见全盘）
+     2. 投完骰子 → 聚焦到本体棋子，走格全程跟随
+     3. 点「结束回合」/ 交回合 → 回默认全景
+   落格后不自动回全景（旧版 900ms 就回，白多一次切换），停在棋子上等玩家
+   操作；只有掷出双数（还能再掷一次）时，走完 + 操作/响应后才回默认，好让
+   玩家再投骰。
 
    为什么不用 tween 队列：「目标位姿 + 指数阻尼」更省事也更像人拿相机。
    走格时目标每帧都在动，阻尼天然产生约 100ms 滞后 —— 观感是「跟着跑」，
@@ -2376,8 +2408,11 @@ function resetView() {
    ============================================================ */
 const CAM = {
   follow: false,        // 宿主开关（顶栏 🎥），默认关；进入 3D 时由宿主打开
+  me: null,             // 本地玩家 id（宿主 setMe 注入）；null = 不知道是谁，全程不动镜头
+  focusPid: null,       // 正在聚焦的玩家：投骰后设成自己，交回合清掉
+  extraRoll: false,     // 本轮掷出双数、还能再掷一次 → 落格后回默认等下一次投骰
   pausedUntil: 0,       // 手动操作后的静默窗口
-  holdPid: null,        // 保持窗口里盯着的玩家
+  holdPid: null,        // 保持窗口里盯着的玩家（双骰落格后停一拍用）
   holdUntil: 0,
   backHome: false,      // follow 关掉后平滑回一次全景
   base: null,           // presetView 缓存：它要读 canvas 盒子，每帧算会 layout 抖动
@@ -2396,17 +2431,20 @@ function camTokenAt(pid) {
   return TOK.cur.get(pid) || TOK.seats.find((s) => s && s.pid === pid) || null;
 }
 
-/* 构图：把注视点从棋子本身往棋盘中心拉回 16%。
-   贴着边线的棋子如果正对镜头，画面会有一半是盘外空地（手机竖屏下实测空掉下半屏）；
-   往中心拉一点，棋子落在三分线上、棋盘填满画框，看起来才是「在看这局棋」，
-   而不是「在盯着棋盘外面」。 */
-const CAM_PULL = 0.84;
+/* 构图：把注视点从棋子本身往棋盘中心拉回。
+   贴着边线的棋子如果正对镜头，画面会有一半是盘外空地（手机竖屏下实测空掉下半屏）。
+   v2.14 只拉 16%（0.84）不够：棋子走到左上/右下这种角上时，视野仍然一半朝盘外，
+   看着像「聚焦到空地上的一颗棋子」。现在拉到 45%（0.55），构图以盘内容为主，
+   棋子落在三分线附近，既看得出「盯着谁」又不会满屏空地。 */
+const CAM_PULL = 0.55;
 
 function camPoseToken(pid, zoom, elAdd) {
   const at = camTokenAt(pid);
   if (!at) return null;
   const b = camBase();
-  return { tx: at.x * CAM_PULL, ty: 0.5, tz: at.z * CAM_PULL,
+  /* ty 不再写死 0.5：全景的注视高度是 autofit 按画布算的（桌面 -0.77、手机 -0.26…），
+     自己拍一个常数会让棋盘整体沉到画面下半部、上面空出一大片。 */
+  return { tx: at.x * CAM_PULL, ty: b.ty, tz: at.z * CAM_PULL,
            d: camClamp(b.d * zoom, 5.5, 15),
            el: camClamp(b.el + elAdd, LIM.el[0], 1.2), az: b.az };
 }
@@ -2415,9 +2453,13 @@ function camPoseToken(pid, zoom, elAdd) {
 function camWant(now) {
   if (!CAM.follow) return CAM.backHome ? camBase() : null;
   if (now < CAM.pausedUntil) return null;
+  /* 只跟自己的走格。别人走格时镜头留在默认全景 —— 否则每换一个人都要被拽一次，
+     这正是「视角切换太频繁」的来源。 */
   const mover = TOK.move.keys().next();
-  if (!mover.done) return camPoseToken(mover.value, 0.52, 0.05);
-  if (CAM.holdPid && now < CAM.holdUntil) return camPoseToken(CAM.holdPid, 0.64, 0.04);
+  if (!mover.done && mover.value === CAM.focusPid) return camPoseToken(mover.value, 0.58, 0.05);
+  if (CAM.holdPid && now < CAM.holdUntil) return camPoseToken(CAM.holdPid, 0.6, 0.03);
+  /* 落格后不自动回全景：停在棋子上，等玩家操作完点「结束回合」再回 */
+  if (CAM.focusPid) return camPoseToken(CAM.focusPid, 0.70, 0.04);
   return camBase();
 }
 
@@ -2458,6 +2500,8 @@ function camTick() {
   camMoveToward(want, 1e6);                  // 贴齐，避免永远差一点点导致反复起循环
   draw();
   CAM.last = 0;
+  /* 保持窗口过了就把锚点清掉，别让 camInfo / 下一轮误读成「还在盯着谁」 */
+  if (CAM.holdPid && CAM.holdUntil <= now) { CAM.holdPid = null; CAM.holdUntil = 0; }
   if (!CAM.follow) CAM.backHome = false;
   /* 位姿到位就停帧；保持窗口结束时再唤醒一次去回全景 */
   if (CAM.holdPid && CAM.holdUntil > now) {
@@ -2480,6 +2524,46 @@ function camHold(pid, ms) {
   CAM.holdUntil = performance.now() + ms;
 }
 
+/* ---- 三拍的具体动作 ---- */
+/* 第 2 拍：投完骰子 → 推到本体棋子，走格全程跟 */
+function camFocus(pid) {
+  if (!CAM.follow || !pid) return;
+  if (performance.now() < CAM.pausedUntil) return;   // 玩家刚手动调过，别抢方向盘
+  CAM.focusPid = pid;
+  CAM.extraRoll = false;
+  CAM.holdPid = null;
+  CAM.holdUntil = 0;
+  camKick();
+}
+
+/* 第 1 / 3 拍：回默认全景。keep=true 立刻推进（换手到自己），否则只在需要时挪 */
+function camHome(keep) {
+  CAM.focusPid = null;
+  CAM.extraRoll = false;
+  CAM.holdPid = null;
+  CAM.holdUntil = 0;
+  if (!CAM.follow) return;                  // 开关关着就别起帧
+  CAM.backHome = true;
+  if (keep) camKick();
+}
+
+/* 双骰：走完 + 操作/响应后回默认，停一拍给玩家看清落点，再回去投第二次骰 */
+function camExtraHome(pid) {
+  CAM.focusPid = null;
+  CAM.extraRoll = false;
+  if (pid) camHold(pid, 900);
+  camKick();
+}
+
+/* 收到「还能再掷一次」：还在走格就等落格那一步，已经落格（操作完）现在就收镜 */
+function camExtraRoll(pid) {
+  if (!CAM.follow) return;
+  if (CAM.me && pid !== CAM.me) return;
+  CAM.extraRoll = true;
+  if (!TOK.move.size) camExtraHome(pid);
+  else camKick();
+}
+
 function camManual() {
   CAM.pausedUntil = performance.now() + 6000;
   CAM.holdUntil = 0;
@@ -2491,14 +2575,32 @@ function setFollow(on) {
   if (v === CAM.follow) return;
   CAM.follow = v;
   if (!v) {
+    CAM.focusPid = null;
+    CAM.extraRoll = false;
     CAM.holdUntil = 0;
     CAM.backHome = true;                     // 关掉时平滑回全景，别把镜头丢在半路
   } else {
     CAM.backHome = false;
     CAM.pausedUntil = 0;
-    if (turnPid) camHold(turnPid, 1400);
+    /* 打开时不要在棋盘上乱飞：自己回合就直接回全景等投骰，正在聚焦则保留 */
+    if (!CAM.focusPid) camHome(true);
   }
   camKick();
+}
+
+/* 宿主注入「我是谁」。拿不到就全程不动镜头（观战 / 大厅）。 */
+function setMe(id) {
+  const v = id || null;
+  if (v === CAM.me) return;
+  CAM.me = v;
+  if (!v) { CAM.focusPid = null; CAM.extraRoll = false; }
+  camKick();
+}
+
+/* 宿主点「结束回合」时立刻回默认，不等服务端广播绕一圈 */
+function camEndTurn() {
+  if (!CAM.follow) return;
+  if (CAM.focusPid || CAM.holdPid) camHome(true);
 }
 
 /* ============================================================
@@ -2840,7 +2942,7 @@ const B3D = {
   resetView,
   setView: (v) => { Object.assign(view, v || {}); resize(); },
   /* ---- 镜头叙事（v2.14）---- */
-  setFollow,
+  setFollow, setMe, camEndTurn,
   /* 冻住镜头：关掉跟随 / 回位，掐掉待跑的帧 —— 截图和调试时用，
      否则一帧 8% 的阻尼回位会让「刚设好的机位」在截图前跑掉。 */
   camFreeze: () => {
@@ -2854,6 +2956,7 @@ const B3D = {
     const b = camBase();
     return {
       follow: CAM.follow,
+      me: CAM.me, focusPid: CAM.focusPid, extraRoll: CAM.extraRoll,
       pausedLeft: Math.max(0, Math.round(CAM.pausedUntil - performance.now())),
       holdPid: CAM.holdPid, holdLeft: Math.max(0, Math.round(CAM.holdUntil - performance.now())),
       running: !!CAM.raf,
