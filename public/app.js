@@ -557,6 +557,21 @@ $('#btnHelp').onclick = showRules;
 let V3 = null;              // view3d 模块（懒加载后缓存）
 let v3Loading = null;       // 并发加载去重
 let board3dOn = false;      // 当前是否 3D 视图
+/* 镜头跟随（v2.14）：只活在本次会话里，不写 localStorage ——
+   用户明确要求状态机制一律显式 opt-in，别记忆上次的开关。 */
+let camFollow = true;
+{
+  const cb = $('#btnCam');
+  if (cb) {
+    cb.classList.toggle('active', camFollow);
+    cb.onclick = () => {
+      camFollow = !camFollow;
+      cb.classList.toggle('active', camFollow);
+      cb.title = camFollow ? '镜头跟随：开（自动看向行动玩家）' : '镜头跟随：关（固定全景）';
+      if (V3) V3.B3D.setFollow(camFollow);
+    };
+  }
+}
 
 function loadScriptOnce(src) {
   return new Promise((res, rej) => {
@@ -590,10 +605,15 @@ async function setBoard3D(on) {
   btn.classList.toggle('active', on);
   document.getElementById('board').classList.toggle('hidden', on);
   document.getElementById('board3dView').classList.toggle('hidden', !on);
+  $('#btnCam').classList.toggle('hidden', !on);
   board3dOn = on;
-  if (!on) return;
+  if (!on) {
+    if (V3) V3.B3D.setFollow(false);
+    return;
+  }
   try {
     const mod = await ensure3D();
+    mod.B3D.setFollow(camFollow);        // 先开跟随再喂 state，进场那一下就会看向当前玩家
     if (S && S.phase && S.phase !== 'lobby') { mod.B3D.setState(S); mod.B3D.syncDice(S); }
     mod.B3D.resize();
   } catch (e) {

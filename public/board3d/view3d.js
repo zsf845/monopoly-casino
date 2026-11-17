@@ -988,7 +988,7 @@ function syncTurn() {
   turnRing.material.color.set(p.color || '#f5c451');
   placeTurnRing();
   requestRender();
-  if (changed) turnIntro();            // 只在换手时动一次
+  if (changed) { turnIntro(); camHold(next, 1500); camKick(); }   // 换手时镜头横移过去看一眼
 }
 
 /* ---------- 4.9 拐角小景（v2.8）：起点 / 监狱 / 游乐场 / 入狱各一座 ----------
@@ -1389,7 +1389,7 @@ function writeSeat(k, pos) {
 /* 推进一帧，返回是否还有人在走 */
 function tokenTick() {
   if (!TOK.parts.length) { TOK.move.clear(); return false; }
-  let running = false;
+  let running = false, donePid = null;
   TOK.move.forEach((m, pid) => {
     const pos = evalMotion(m);
     writeSeat(m.idx, pos);
@@ -1398,6 +1398,7 @@ function tokenTick() {
       TOK.move.delete(pid);
       TOK.cur.set(pid, Object.assign({}, m.end));
       writeSeat(m.idx, m.end);
+      donePid = pid;
     } else running = true;
   });
   for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
@@ -1407,7 +1408,11 @@ function tokenTick() {
      「频闪」（用户 2026-11-17 实测）。走格只持续几百 ms，每帧重烘的成本可接受。 */
   renderer.shadowMap.needsUpdate = true;
   draw();
-  if (!running && TOK.watch) { clearTimeout(TOK.watch); TOK.watch = 0; }
+  if (!running) {
+    if (TOK.watch) { clearTimeout(TOK.watch); TOK.watch = 0; }
+    if (donePid) camHold(donePid, 900);       // 落格后停一拍再回全景
+    camKick();
+  }
   return running;
 }
 
@@ -1430,6 +1435,7 @@ function tokenFinish() {
   for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
   renderer.shadowMap.needsUpdate = true;
   draw();
+  camKick();                                  // 兜底落位后镜头也可能还在半路
 }
 
 function tokenKick() {
@@ -1486,6 +1492,8 @@ function applyFx(p) {
     placeTurnRing();                   // 传送后光环也要跟着挪
     renderer.shadowMap.needsUpdate = true;
     requestRender();
+    camHold(pid, 700);                 // 传送是瞬移，镜头直接切过去看一会儿再回全景
+    camKick();
     return;
   }
 
@@ -2071,6 +2079,7 @@ function applyCam() {
 
 let raf = 0;
 function draw() {
+  camStep();          // 镜头叙事（v2.14）：走格时由 tokenTick 每帧带一步
   applyCam();
   renderer.render(scene, cam);
   if (window.__FPS_MARK) window.__FPS_MARK();     // ?fps=1 时统计真正画出的帧
@@ -2223,6 +2232,7 @@ function highlight(i) {
 let onTileClick = null;
 
 function panBy(dx, dy) {
+  camManual();                       // 用户自己拖 = 暂停自动镜头（v2.14）
   const k = view.d * 2 * HFOV() / innerHeight;
   const sa = Math.sin(view.az), ca = Math.cos(view.az);
   view.tx += (-ca * dx - sa * dy) * k;
@@ -2303,6 +2313,7 @@ el.addEventListener('contextmenu', e => e.preventDefault());
 
 el.addEventListener('wheel', e => {
   e.preventDefault();
+  camManual();
   view.d = Math.min(LIM.d[1], Math.max(LIM.d[0], view.d * (e.deltaY > 0 ? 1.12 : 0.89)));
   requestRender();
 }, { passive: false });
@@ -2320,6 +2331,7 @@ el.addEventListener('touchstart', e => {
 el.addEventListener('touchmove', e => {
   if (!pinch || e.touches.length !== 2) return;
   e.preventDefault();
+  camManual();
   const [a, b] = e.touches;
   const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
   const mx = (a.clientX + b.clientX) / 2, my = (a.clientY + b.clientY) / 2;
@@ -2336,7 +2348,158 @@ el.addEventListener('dblclick', e => { e.preventDefault(); resetView(); });
   if (_btnReset) _btnReset.addEventListener('click', () => resetView());
 }
 
-function resetView() { view = presetView(); requestRender(); }
+function resetView() {
+  view = presetView();
+  CAM.backHome = false;
+  CAM.holdUntil = 0;
+  requestRender();
+}
+
+/* ============================================================
+   7.2 镜头叙事（v2.14）：换手横移 / 走格跟随 / 落格停一拍
+
+   为什么不用 tween 队列：「目标位姿 + 指数阻尼」更省事也更像人拿相机。
+   走格时目标每帧都在动，阻尼天然产生约 100ms 滞后 —— 观感是「跟着跑」，
+   而不是硬绑在棋子上（硬绑会让画面里除了棋子全都糊成拉丝）。
+
+   三条硬约束：
+   1. 静止不渲染：位姿收敛后立刻停帧。换手保持窗口用一个 setTimeout 唤醒，
+      不做常驻 rAF（手机待机时白耗电是之前刻意避开的事）。
+   2. 走格期间不另起循环：tokenTick 每帧本来就要 draw()，draw 里顺带推进镜头，
+      省一次渲染。
+   3. 用户一动手（拖 / 缩放 / 双击）就暂停 6s —— 自动镜头和手动控制抢方向盘，
+      比没有自动镜头更烦。
+
+   ⚠ 开发中砍掉的：「点地块把镜头推近」。实测地块详情是模态弹窗 + 背景高斯模糊
+     （手机 390×844 时遮掉 85% 高度、桌面也整屏模糊），推近了根本看不见，
+     关掉面板再回全景纯属多余运动。要做得先改弹窗形态，别只改镜头。
+   ============================================================ */
+const CAM = {
+  follow: false,        // 宿主开关（顶栏 🎥），默认关；进入 3D 时由宿主打开
+  pausedUntil: 0,       // 手动操作后的静默窗口
+  holdPid: null,        // 保持窗口里盯着的玩家
+  holdUntil: 0,
+  backHome: false,      // follow 关掉后平滑回一次全景
+  base: null,           // presetView 缓存：它要读 canvas 盒子，每帧算会 layout 抖动
+  last: 0,
+  raf: 0,
+  wake: 0
+};
+
+function camBase() {
+  if (!CAM.base) CAM.base = presetView();
+  return CAM.base;
+}
+const camClamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+function camTokenAt(pid) {
+  return TOK.cur.get(pid) || TOK.seats.find((s) => s && s.pid === pid) || null;
+}
+
+/* 构图：把注视点从棋子本身往棋盘中心拉回 16%。
+   贴着边线的棋子如果正对镜头，画面会有一半是盘外空地（手机竖屏下实测空掉下半屏）；
+   往中心拉一点，棋子落在三分线上、棋盘填满画框，看起来才是「在看这局棋」，
+   而不是「在盯着棋盘外面」。 */
+const CAM_PULL = 0.84;
+
+function camPoseToken(pid, zoom, elAdd) {
+  const at = camTokenAt(pid);
+  if (!at) return null;
+  const b = camBase();
+  return { tx: at.x * CAM_PULL, ty: 0.5, tz: at.z * CAM_PULL,
+           d: camClamp(b.d * zoom, 5.5, 15),
+           el: camClamp(b.el + elAdd, LIM.el[0], 1.2), az: b.az };
+}
+
+/* 返回 null = 这一帧不动镜头（手动操作静默期 / follow 关着） */
+function camWant(now) {
+  if (!CAM.follow) return CAM.backHome ? camBase() : null;
+  if (now < CAM.pausedUntil) return null;
+  const mover = TOK.move.keys().next();
+  if (!mover.done) return camPoseToken(mover.value, 0.52, 0.05);
+  if (CAM.holdPid && now < CAM.holdUntil) return camPoseToken(CAM.holdPid, 0.64, 0.04);
+  return camBase();
+}
+
+/* 朝目标位姿走一步，返回最大剩余偏差（世界单位） */
+function camMoveToward(want, dtForce) {
+  if (!want) return 0;
+  const now = performance.now();
+  const dt = dtForce != null ? dtForce : (CAM.last ? Math.min(64, now - CAM.last) : 16);
+  CAM.last = now;
+  const tau = TOK.move.size ? 95 : 190;      // 跟走格要跟得上；回全景要慢一点
+  const k = 1 - Math.exp(-dt / tau);
+  let far = 0;
+  for (const key of ['tx', 'ty', 'tz', 'd', 'el', 'az']) {
+    const dv = want[key] - view[key];
+    if (Math.abs(dv) < 1e-4) continue;
+    view[key] += dv * k;
+    far = Math.max(far, Math.abs(want[key] - view[key]));
+  }
+  return far;
+}
+
+function camStep(dtForce) {
+  if (!(CAM.follow || CAM.backHome)) return 0;
+  return camMoveToward(camWant(performance.now()), dtForce);
+}
+
+function camTick() {
+  CAM.raf = 0;
+  if (TOK.move.size) return;                 // 走格期间由 tokenLoop 驱动（tokenTick → draw）
+  const now = performance.now();
+  const want = camWant(now);
+  if (!want) { CAM.last = 0; return; }
+  if (camMoveToward(want) > 0.006) {
+    draw();
+    CAM.raf = requestAnimationFrame(camTick);
+    return;
+  }
+  camMoveToward(want, 1e6);                  // 贴齐，避免永远差一点点导致反复起循环
+  draw();
+  CAM.last = 0;
+  if (!CAM.follow) CAM.backHome = false;
+  /* 位姿到位就停帧；保持窗口结束时再唤醒一次去回全景 */
+  if (CAM.holdPid && CAM.holdUntil > now) {
+    clearTimeout(CAM.wake);
+    CAM.wake = setTimeout(() => { CAM.wake = 0; camKick(); }, Math.max(40, CAM.holdUntil - now));
+  }
+}
+
+function camKick() {
+  if (CAM.raf) return;
+  if (TOK.move.size) return;                 // tokenLoop 会带
+  if (typeof requestAnimationFrame !== 'function') return;
+  CAM.last = 0;
+  CAM.raf = requestAnimationFrame(camTick);
+}
+
+function camHold(pid, ms) {
+  if (!CAM.follow || performance.now() < CAM.pausedUntil) return;
+  CAM.holdPid = pid;
+  CAM.holdUntil = performance.now() + ms;
+}
+
+function camManual() {
+  CAM.pausedUntil = performance.now() + 6000;
+  CAM.holdUntil = 0;
+  if (CAM.wake) { clearTimeout(CAM.wake); CAM.wake = 0; }
+}
+
+function setFollow(on) {
+  const v = !!on;
+  if (v === CAM.follow) return;
+  CAM.follow = v;
+  if (!v) {
+    CAM.holdUntil = 0;
+    CAM.backHome = true;                     // 关掉时平滑回全景，别把镜头丢在半路
+  } else {
+    CAM.backHome = false;
+    CAM.pausedUntil = 0;
+    if (turnPid) camHold(turnPid, 1400);
+  }
+  camKick();
+}
 
 /* ============================================================
    8. 尺寸 / 成本 / 启动
@@ -2386,6 +2549,7 @@ function resize() {
   renderer.setSize(w, h, false);
   cam.aspect = w / h;
   cam.updateProjectionMatrix();
+  CAM.base = null;                 // 舞台尺寸变了，全景位姿要重算（镜头叙事缓存）
   draw();
 }
 
@@ -2675,6 +2839,45 @@ const B3D = {
   view: () => view,
   resetView,
   setView: (v) => { Object.assign(view, v || {}); resize(); },
+  /* ---- 镜头叙事（v2.14）---- */
+  setFollow,
+  /* 冻住镜头：关掉跟随 / 回位，掐掉待跑的帧 —— 截图和调试时用，
+     否则一帧 8% 的阻尼回位会让「刚设好的机位」在截图前跑掉。 */
+  camFreeze: () => {
+    CAM.follow = false; CAM.backHome = false;
+    CAM.holdUntil = 0; CAM.pausedUntil = 0;
+    if (CAM.raf) { cancelAnimationFrame(CAM.raf); CAM.raf = 0; }
+    CAM.last = 0;
+    return B3D.camInfo();
+  },
+  camInfo: () => {
+    const b = camBase();
+    return {
+      follow: CAM.follow,
+      pausedLeft: Math.max(0, Math.round(CAM.pausedUntil - performance.now())),
+      holdPid: CAM.holdPid, holdLeft: Math.max(0, Math.round(CAM.holdUntil - performance.now())),
+      running: !!CAM.raf,
+      view: { tx: +view.tx.toFixed(3), ty: +view.ty.toFixed(3), tz: +view.tz.toFixed(3),
+              d: +view.d.toFixed(2), el: +view.el.toFixed(3) },
+      home: { tx: +b.tx.toFixed(2), ty: +b.ty.toFixed(2), tz: +b.tz.toFixed(2),
+              d: +b.d.toFixed(2), el: +b.el.toFixed(3) }
+    };
+  },
+  /* headless 验收：手动推 n 步（16ms/步）走完镜头阻尼，不依赖 rAF。
+     收尾要和 camTick 一致（贴齐 + 清 backHome + 掐掉待跑的帧），否则
+     测试里刚 setView 的位姿会被上一轮循环拖回全景。 */
+  camRun: (n) => {
+    let far = 0;
+    for (let i = 0; i < (n || 60); i++) far = camStep(16);
+    if (far <= 0.02) {
+      camMoveToward(camWant(performance.now()), 1e6);
+      if (!CAM.follow) CAM.backHome = false;
+    }
+    if (CAM.raf) { cancelAnimationFrame(CAM.raf); CAM.raf = 0; }
+    CAM.last = 0;
+    draw();
+    return B3D.camInfo();
+  },
   rollDice: (a, b) => rollDice3D(a, b),
   renderNow: () => { applyCam(); renderer.render(scene, cam); stat(); },
   mounted: () => !!mountEl,
