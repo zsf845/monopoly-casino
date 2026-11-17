@@ -121,9 +121,28 @@ function normalizeState(s) {
     id: p.id, name: p.name, color: p.color,
     /* emoji 给归属头像牌的 CanvasTexture 用；state 里本来就带，之前漏拷了 */
     emoji: typeof p.emoji === 'string' ? p.emoji : '',
-    pos: Math.max(0, Math.min(39, Math.trunc(Number(p.pos) || 0)))
+    pos: Math.max(0, Math.min(39, Math.trunc(Number(p.pos) || 0))),
+    /* 出局 / 离场（v2.13）：2D 的 syncTokens 是 display:none 把棋子藏掉，
+       3D 原来照样渲染 —— 破产的人还完整站在盘上，读起来像「还在局内」。 */
+    out: !!(p.bankrupt || p.left)
   }));
-  return { board, players };
+  /* 当前回合（v2.13）：2D 靠玩家卡片的「行动中」标签，手机竖屏那张卡片是收起的，
+     盘面上又一个字没有 —— 只能去读底部那行小字。渲染层要能自己标出谁在行动。 */
+  const tv = s ? s.turnIndex : undefined;
+  const turnIndex = (typeof tv === 'number' && tv >= 0 && tv < players.length) ? Math.trunc(tv) : -1;
+  /* 挂牌 / 拍卖（v2.13）：2D 有 .tile.listed 徽标与拍卖条，3D 原来什么都不显示。
+     这里只带「哪几格」，价格 / 卖家 / 倒计时仍由 2D 弹窗负责。 */
+  const listed = [];
+  for (const l of ((s && s.listings) || [])) {
+    const i = Math.trunc(Number(l && l.tile));
+    if (i >= 0 && i < BOARD.length && listed.indexOf(i) < 0) listed.push(i);
+  }
+  const a = s && s.auction;
+  const at = a && a.kind === 'deed' ? Math.trunc(Number(a.tile)) : -1;
+  return {
+    board, players, turnIndex, listed,
+    auctionTile: (at >= 0 && at < BOARD.length) ? at : -1
+  };
 }
 
 function seedState(seed) {
@@ -803,6 +822,111 @@ function buildSeals() {
   sealMesh.instanceMatrix.needsUpdate = true;
 }
 
+/* ---------- 4.87 挂牌 / 拍卖标记（v2.13）----------
+   2D 有 `.tile.listed` 徽标和拍卖条，3D 原来对这两种「这块正在卖」的状态完全没有表达。
+   做成地块顶面的一圈虚线框：挂牌 = 金、拍卖 = 红。
+   为什么不铺底色：挂牌的地上可能已经有楼 / 抵押封条，铺底会互相抢；框线沿格边，
+   楼站在框内不受影响。一个 InstancedMesh 吃两种状态（靠 instanceColor 上色），+1 drawcall。 */
+const TAG_MAT = (() => {
+  const S = 128, cv = document.createElement('canvas');
+  cv.width = cv.height = S;
+  const g = cv.getContext('2d');
+  g.strokeStyle = '#ffffff';            // 白框 + instanceColor 上色，一个 mesh 表达两种状态
+  g.lineWidth = 11;
+  g.setLineDash([17, 12]);
+  g.strokeRect(7, 7, S - 14, S - 14);
+  const tex = new T.CanvasTexture(cv);
+  tex.colorSpace = T.SRGBColorSpace;
+  tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  return new T.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false });
+})();
+const tagMesh = new T.InstancedMesh(new T.PlaneGeometry(1, 1), TAG_MAT, 40);
+tagMesh.name = 'TAGS';
+tagMesh.count = 0;
+tagMesh.frustumCulled = false;         // 实例矩阵手填，默认包围球不可靠
+layer.add(tagMesh);
+const TAG_COLOR = { listed: '#f5c451', auction: '#f87171' };
+
+function buildTags() {
+  const list = [];
+  for (const i of (ST.listed || [])) {
+    if (i === ST.auctionTile) continue;          // 同一格既挂牌又在拍：拍卖更急，只画红
+    if (tiles[i]) list.push({ t: tiles[i], c: TAG_COLOR.listed });
+  }
+  if (ST.auctionTile >= 0 && tiles[ST.auctionTile]) list.push({ t: tiles[ST.auctionTile], c: TAG_COLOR.auction });
+
+  const e = new T.Euler(-Math.PI / 2, 0, 0), q = new T.Quaternion().setFromEuler(e);
+  const one = new T.Vector3(1, 1, 1), p = new T.Vector3(), col = new T.Color();
+  const y = TILE_TOP + 0.014;      // 高于抵押封条（TILE_TOP + ROAD.yOffset），不共面也就不会穿透
+  list.forEach((it, k) => {
+    const t = it.t;
+    p.set(t.cx, y, t.cz);
+    mtx.compose(p, q, one.set(t.w - 0.12, t.d - 0.12, 1));
+    tagMesh.setMatrixAt(k, mtx);
+    tagMesh.setColorAt(k, col.set(it.c));
+  });
+  tagMesh.count = list.length;
+  tagMesh.instanceMatrix.needsUpdate = true;
+  if (tagMesh.instanceColor) tagMesh.instanceColor.needsUpdate = true;
+}
+
+/* ---------- 4.88 当前回合光环（v2.13）----------
+   桌面端侧栏玩家卡片上有「行动中」小标签，手机竖屏那张卡片是收起的（实测 offsetParent=false），
+   盘面上再没有任何标识 —— 只能去读底部一行小字「等待 X 行动」。
+   做法：行动玩家的棋子脚下套一圈玩家色光环，跟着棋子走。
+   性能：单 mesh，换手时做一次 600ms 放大淡入，之后完全静止。
+   不做常驻呼吸动画 —— 那会让「静止不渲染」失效，手机上白白耗电，而这个信息静止也能读到。 */
+/* 环半径按棋子包围盒派生：棋子底座直径 0.30（半径 0.15）会把环整个盖住，
+   第一版 0.42~0.62 倍实测「看不见」；改成 0.56~0.80 倍 = 0.168~0.24，
+   露在底座外侧一圈，同时外径 0.48 仍小于路面进深 0.54，不会压到相邻格。 */
+const TURN_R = (M.Models.get('token').size[0] || 0.3);
+const turnRing = new T.Mesh(
+  new T.RingGeometry(TURN_R * 0.56, TURN_R * 0.80, 40),
+  new T.MeshBasicMaterial({ color: 0xf5c451, transparent: true, opacity: 0.85,
+    depthWrite: false, side: T.DoubleSide })
+);
+turnRing.rotation.x = -Math.PI / 2;
+turnRing.visible = false;
+turnRing.renderOrder = 6;              // 压在封条 / 挂牌框之上；棋子仍按深度遮挡
+layer.add(turnRing);
+let turnPid = null, turnRaf = 0;
+
+function placeTurnRing() {
+  if (!turnPid) return;
+  const at = TOK.cur.get(turnPid);
+  if (!at) { turnRing.visible = false; return; }
+  turnRing.visible = true;
+  turnRing.position.set(at.x, at.y + 0.004, at.z);
+}
+
+function turnIntro() {
+  if (typeof requestAnimationFrame !== 'function') return;
+  const t0 = performance.now();
+  if (turnRaf) cancelAnimationFrame(turnRaf);
+  const step = () => {
+    const t = Math.min(1, (performance.now() - t0) / 600);
+    const e = 1 - Math.pow(1 - t, 3);
+    turnRing.scale.setScalar(1.45 - 0.45 * e);
+    turnRing.material.opacity = 0.1 + 0.75 * e;
+    draw();
+    turnRaf = t < 1 ? requestAnimationFrame(step) : 0;
+    if (!turnRaf) { turnRing.scale.setScalar(1); turnRing.material.opacity = 0.85; draw(); }
+  };
+  turnRaf = requestAnimationFrame(step);
+}
+
+function syncTurn() {
+  const p = ST.turnIndex >= 0 ? ST.players[ST.turnIndex] : null;
+  const next = (p && !p.out) ? p.id : null;
+  const changed = next !== turnPid;
+  turnPid = next;
+  if (!next) { turnRing.visible = false; requestRender(); return; }
+  turnRing.material.color.set(p.color || '#f5c451');
+  placeTurnRing();
+  requestRender();
+  if (changed) turnIntro();            // 只在换手时动一次
+}
+
 /* ---------- 4.9 拐角小景（v2.8）：起点 / 监狱 / 游乐场 / 入狱各一座 ----------
    四座模型在契约里是四个独立 key（corner.go / corner.jail / corner.fun / corner.toJail），
    占地都 ≤0.76²、居中落在 1.55² 的角格格心；棋子被泊位规则挪到「内偏带」。
@@ -870,9 +994,11 @@ function rebuildAll() {
   buildHouses();
   buildCrown();
   buildSeals();          // 抵押查封条跟着 state 走（state 每秒一次，这里只重写实例矩阵）
+  buildTags();           // 挂牌 / 拍卖虚线框（同上，只重写实例矩阵）
   buildOwners();         // 归属头像牌跟着 state 走（归属/emoji 变了要重建纹理）
   buildCorners();
   buildTokens();
+  syncTurn();            // 棋子落位之后才能定位光环
   buildDiceSet();
   buildPick();           // 楼/角景的占地柱跟着 state 重建（不加盖也得刷，不然会点到上一帧的楼）
   renderer.shadowMap.needsUpdate = true;
@@ -882,6 +1008,7 @@ function rebuildAll() {
 buildHouses();
 buildCrown();
 buildSeals();
+buildTags();
 buildOwners();
 buildCorners();
 
@@ -895,9 +1022,11 @@ function relayout() {
   buildHouses();
   buildCrown();
   buildSeals();
+  buildTags();
   buildOwners();           // 名称卡位置变了，头像牌要跟着重排
   buildCorners();          // 拐角小景跟着地块顶面走
   buildTokens();
+  syncTurn();              // 泊位 / 顶面一变，光环要重新定位
   buildDiceSet();          // 骰盘落在广场面上，广场参数一动就得重新取
   buildPick();             // 地块 / 楼体尺寸跟着重排，拾取盒必须一起重建
   renderer.shadowMap.needsUpdate = true;
@@ -1204,6 +1333,7 @@ function tokenTick() {
     } else running = true;
   });
   for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
+  placeTurnRing();                       // 光环跟着行动的棋子走（v2.13）
   /* v2.11.2：走格期间每帧烘阴影。旧的隔帧方案（v2.8.2 省 GPU）让影子只有 30Hz，
      而棋子每帧都在动 —— 影子相对模型滞后半拍、逐帧跳变，表现为内圈道路上的
      「频闪」（用户 2026-11-17 实测）。走格只持续几百 ms，每帧重烘的成本可接受。 */
@@ -1285,6 +1415,7 @@ function applyFx(p) {
     writeSeat(k, at);
     if (path.length) TOK.prevPos.set(pid, path[path.length - 1]);
     for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
+    placeTurnRing();                   // 传送后光环也要跟着挪
     renderer.shadowMap.needsUpdate = true;
     requestRender();
     return;
@@ -1314,7 +1445,14 @@ function buildTokens() {
   tokenMeshes.length = 0;
   TOK.parts.length = 0;
   TOK.seats.length = 0;
-  const roster = (ST.players || []).filter(p => p.pos != null);
+  /* 出局 / 离场的棋子不下场（与 2D 的 display:none 一致）。 */
+  const roster = (ST.players || []).filter(p => p.pos != null && !p.out);
+  /* 已经从盘上撤掉的玩家：动画与坐标必须一起清，否则下一个人复用了这个座位下标时，
+     writeSeat 会把旧玩家的位置写到新玩家身上（串位）。 */
+  const alive = new Set(roster.map(p => p.id));
+  for (const k of [...TOK.cur.keys()]) if (!alive.has(k)) TOK.cur.delete(k);
+  for (const k of [...TOK.move.keys()]) if (!alive.has(k)) TOK.move.delete(k);
+  for (const k of [...TOK.prevPos.keys()]) if (!alive.has(k)) TOK.prevPos.delete(k);
   if (!roster.length) { TOK.move.clear(); TOK.cur.clear(); TOK.prevPos.clear(); return; }
 
   const desc = M.Models.get('token');
@@ -2502,6 +2640,39 @@ const B3D = {
              tiltDeg: OWNER.tiltDeg, minTiltDeg: OWNER.minTiltDeg, clamped: OWNER.clamped,
              size: OWNER.size, clearance: OWNER.clearance, groups };
   },
+  /* 3D 视图下 2D 棋子元素是 display:none（rect 全 0）——
+     宿主画「+¥500」这类 DOM 飘字时用它取棋子在屏幕上的真实位置。
+     返回视口坐标（CSS px），已把画布自身的偏移算进去。 */
+  tokenScreen: (pid) => {
+    let at = TOK.cur.get(pid);
+    if (!at) { const s = TOK.seats.find(x => x && x.pid === pid); if (s) at = s; }
+    if (!at || !canvas || !canvas.getBoundingClientRect) return null;
+    const v = new T.Vector3(at.x, at.y + 0.16, at.z).project(cam);
+    if (!(v.z < 1)) return null;                     // 在相机背后，投影会翻到反方向
+    const r = canvas.getBoundingClientRect();
+    if (!r.width || !r.height) return null;
+    return { x: r.left + (v.x * 0.5 + 0.5) * r.width, y: r.top + (-v.y * 0.5 + 0.5) * r.height, visible: true };
+  },
+  /* 挂牌 / 拍卖标记验收 */
+  tagsInfo: () => {
+    const m = new T.Matrix4(), p = new T.Vector3(), q = new T.Quaternion(), s = new T.Vector3(), c = new T.Color();
+    const items = [];
+    for (let k = 0; k < tagMesh.count; k++) {
+      tagMesh.getMatrixAt(k, m); m.decompose(p, q, s);
+      if (tagMesh.instanceColor) tagMesh.getColorAt(k, c);
+      items.push({ x: +p.x.toFixed(2), y: +p.y.toFixed(2), z: +p.z.toFixed(2),
+                   w: +s.x.toFixed(2), d: +s.y.toFixed(2), color: '#' + c.getHexString() });
+    }
+    return { count: tagMesh.count, listed: (ST.listed || []).slice(), auctionTile: ST.auctionTile, items };
+  },
+  /* 当前回合光环验收 */
+  turnInfo: () => ({
+    pid: turnPid, turnIndex: ST.turnIndex, visible: turnRing.visible,
+    color: '#' + turnRing.material.color.getHexString(),
+    pos: turnRing.visible
+      ? { x: +turnRing.position.x.toFixed(2), y: +turnRing.position.y.toFixed(2), z: +turnRing.position.z.toFixed(2) }
+      : null
+  }),
   pointerDebug: () => ({ tap: !!tap, drag: !!drag, hover: HOVER_OK }),
   get onTileClick() { return onTileClick; },
   set onTileClick(fn) { onTileClick = typeof fn === 'function' ? fn : null; if (!onTileClick) highlight(-1); }

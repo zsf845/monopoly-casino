@@ -2886,13 +2886,25 @@ async function rollDiceAnim(values) {
    飘字 / 卡牌 / 弹窗
    ========================================================= */
 function floatMoney(playerId, amount) {
-  const e = tokenEls[playerId];
-  if (!e) return;
-  const r = e.getBoundingClientRect();
-  const f = el('div', 'float-money ' + (amount >= 0 ? 'plus' : 'minus'), (amount >= 0 ? '+' : '-') + fmt(Math.abs(amount)).slice(1) + '');
+  /* ⚠ 3D 视图下 #board 是 display:none，2D 棋子的 getBoundingClientRect() 全是 0 ——
+     旧代码直接把飘字定到 (0,0)，实测 +¥800 落在屏幕左上角 (-22,10)。
+     所以先问渲染层要棋子的真实屏幕坐标（相机投影），拿不到再退回 2D 的 DOM 位置。 */
+  let x = 0, y = 0, ok = false;
+  if (board3dOn && V3 && V3.B3D && V3.B3D.tokenScreen) {
+    const s = V3.B3D.tokenScreen(playerId);
+    if (s && s.visible) { x = s.x; y = s.y; ok = true; }
+  }
+  if (!ok) {
+    const e = tokenEls[playerId];
+    if (!e) return;
+    const r = e.getBoundingClientRect();
+    if (!r.width && !r.height) return;   // 棋子被藏起来了（出局 / 未渲染）→ 宁可不飘，也别堆在左上角
+    x = r.left + r.width / 2; y = r.top;
+  }
+  const f = el('div', 'float-money ' + (amount >= 0 ? 'plus' : 'minus'), '');
   f.textContent = (amount >= 0 ? '+' : '−') + '¥' + Math.abs(amount).toLocaleString('zh-CN');
-  f.style.left = r.left + r.width / 2 + 'px';
-  f.style.top = r.top + 'px';
+  f.style.left = x + 'px';
+  f.style.top = y + 'px';
   $('#fxLayer').appendChild(f);
   setTimeout(() => f.remove(), 1600);
 }
