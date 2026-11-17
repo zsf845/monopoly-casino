@@ -543,6 +543,62 @@ function houseShift(t, depth) {
   return horiz ? { dx: 0, dz: s * d } : { dx: s * d, dz: 0 };
 }
 
+/* ---------- 4.89 建造「长出来」（v2.13）----------
+   state 每秒重放一次，建筑 / 冠层实例每次都要整批重建 —— 所以「盖房」原来是啪一下出现。
+   这里只给**这一格的建筑或地标真的变了**那批实例播一次 260ms 的竖向生长：
+   底边钉在地块顶面、从地里顶起来（uniform 缩放 + 底部为轴，不是从中心鼓出来）。
+   · 变化判定：重建前比一次 `houses:landmark` 签名，首次渲染（prev 为空）不播；
+   · 代价：只在 260ms 内改几十个实例矩阵 + 逐帧烘阴影，其余时间完全静态；
+   · 抵押压暗 / 归属牌 / 拾取盒都不受影响（只在矩阵上做乘法）。 */
+const GROW = { prev: new Map(), next: new Map(), changed: new Set(), items: [], raf: 0, t0: 0 };
+const GROW_MS = 260;
+
+function growMark() {
+  /* rebuildAll 开头调用：算出「哪几格变了」，buildHouses / buildCrown 据此决定要不要从 0 长起 */
+  GROW.changed.clear();
+  GROW.next.clear();
+  for (const t of tiles) {
+    const c = cellOf(t.i);
+    const sig = c.houses + ':' + c.landmark;
+    GROW.next.set(t.i, sig);
+    if (GROW.prev.size && GROW.prev.get(t.i) !== sig) GROW.changed.add(t.i);
+  }
+  GROW.items.length = 0;
+  if (GROW.raf) { cancelAnimationFrame(GROW.raf); GROW.raf = 0; }
+}
+
+/* 收集一个待生长实例：e=1 时的矩阵参数（中心点 + 尺寸）*/
+function growAdd(mesh, k, x, y1, z, sx, sy, sz) {
+  GROW.items.push({ mesh, k, x, y1, z, sx, sy, sz });
+}
+function growWrite(it, e) {
+  mtx.compose(vp.set(it.x, TILE_TOP + (it.y1 - TILE_TOP) * e, it.z),
+    qt.identity(), vs.set(it.sx * e, it.sy * e, it.sz * e));
+  it.mesh.setMatrixAt(it.k, mtx);
+}
+function growRun() {
+  /* ⚠ 必须**复制**：next 是每轮 clear() 复用的同一个 Map，
+     直接 `prev = next` 会让下一次 clear 把 prev 一起清空 —— 签名永远相等、动画永不触发
+     （踩过一次，growInfo 里 prevSize 一直等于 nextSize）。 */
+  GROW.prev = new Map(GROW.next);
+  if (!GROW.items.length || typeof requestAnimationFrame !== 'function') return;
+  GROW.items.forEach((it) => growWrite(it, 0.001));
+  GROW.items.forEach((it) => { it.mesh.instanceMatrix.needsUpdate = true; });
+  draw();
+  GROW.t0 = performance.now();
+  const step = () => {
+    const t = Math.min(1, (performance.now() - GROW.t0) / GROW_MS);
+    const e = 1 - Math.pow(1 - t, 3);                       // ease-out：起手快、落地稳
+    GROW.items.forEach((it) => growWrite(it, Math.max(0.001, e)));
+    GROW.items.forEach((it) => { it.mesh.instanceMatrix.needsUpdate = true; });
+    renderer.shadowMap.needsUpdate = true;                  // 长高的过程中影子要跟着长
+    draw();
+    if (t < 1) GROW.raf = requestAnimationFrame(step);
+    else { GROW.raf = 0; GROW.items.length = 0; }
+  };
+  GROW.raf = requestAnimationFrame(step);
+}
+
 function buildHouses() {
   for (const m of houseMeshes) { layer.remove(m); m.geometry.dispose(); m.material.dispose(); }
   houseMeshes.length = 0;
@@ -574,11 +630,15 @@ function buildHouses() {
         const horiz = (s.t.side === 'N' || s.t.side === 'S');
         const sh = houseShift(s.t, desc.size[2]);          // 四条边的位移方向不同，逐格算
         /* part.pos 是「部件中心相对地块顶面」的偏移，单部件自动落到 size/2 */
-        mtx.compose(vp.set(s.t.cx + (horiz ? s.off : 0) + sh.dx,
-                           TILE_TOP + part.pos[1],
-                           s.t.cz + (horiz ? 0 : s.off) + sh.dz),
-          qt.identity(), vs.set(1, 1, 1));
+        const gx = s.t.cx + (horiz ? s.off : 0) + sh.dx;
+        const gz = s.t.cz + (horiz ? 0 : s.off) + sh.dz;
+        const y1 = TILE_TOP + part.pos[1];
+        const grow = GROW.changed.has(s.t.i);
+        const e = grow ? 0.001 : 1;
+        mtx.compose(vp.set(gx, TILE_TOP + (y1 - TILE_TOP) * e, gz),
+          qt.identity(), vs.set(e, e, e));
         mesh.setMatrixAt(k, mtx);
+        if (grow) growAdd(mesh, k, gx, y1, gz, 1, 1, 1);
         /* 抵押格的建筑一起压暗：只铺地面封条、楼还是锃亮的，会读成「地上有灰」而不是
            「这块被查封了」。乘系数而不是换色，楼的高光/阴影层次还在。 */
         col.set(part.color === 'self' ? '#ffffff' : part.color);
@@ -612,7 +672,7 @@ function buildCrown() {
     for (const L of M.crownLayers(st.crown, { base: st.crownBase })) {
       const key = `${L.geo}|${L.topRatio}|${L.seg}`;
       if (!groups.has(key)) groups.set(key, { geo: L.geo, tr: L.topRatio, seg: L.seg, items: [] });
-      groups.get(key).items.push({ x: t.cx + sh.dx, z: t.cz + sh.dz, y: top + L.y, size: L.size, color: L.color });
+      groups.get(key).items.push({ ti: t.i, x: t.cx + sh.dx, z: t.cz + sh.dz, y: top + L.y, size: L.size, color: L.color });
     }
   }
 
@@ -621,8 +681,12 @@ function buildCrown() {
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     g.items.forEach((it, k) => {
-      mtx.compose(vp.set(it.x, it.y, it.z), qt.identity(), vs.set(it.size[0], it.size[1], it.size[2]));
+      const grow = GROW.changed.has(it.ti);
+      const e = grow ? 0.001 : 1;
+      mtx.compose(vp.set(it.x, TILE_TOP + (it.y - TILE_TOP) * e, it.z),
+        qt.identity(), vs.set(it.size[0] * e, it.size[1] * e, it.size[2] * e));
       mesh.setMatrixAt(k, mtx);
+      if (grow) growAdd(mesh, k, it.x, it.y, it.z, it.size[0], it.size[1], it.size[2]);
       mesh.setColorAt(k, col.set(it.color));
     });
     mesh.instanceColor.needsUpdate = true;
@@ -990,6 +1054,7 @@ function buildCorners() {
 }
 
 function rebuildAll() {
+  growMark();            // 先比一次建筑/地标签名：这一格变了才播「长出来」
   syncOwner();           // setModel('owner',…) 走这条路：尺寸/倾角可能刚被换掉
   buildHouses();
   buildCrown();
@@ -1001,6 +1066,7 @@ function rebuildAll() {
   syncTurn();            // 棋子落位之后才能定位光环
   buildDiceSet();
   buildPick();           // 楼/角景的占地柱跟着 state 重建（不加盖也得刷，不然会点到上一帧的楼）
+  growRun();             // 有新建筑才播，播完自动停（GROW.prev 在这里更新）
   renderer.shadowMap.needsUpdate = true;
   applyCam(); renderer.render(scene, cam); stat();
 }
@@ -1014,6 +1080,7 @@ buildCorners();
 
 /* 调参用：路宽 / 色带位置一动，整盘都要重排（色带、名称、建筑、冠层、泊位、棋子） */
 function relayout() {
+  growMark();           // 重排不是「盖房」：签名没变 → changed 为空 → 不播生长
   syncScene();          // register 换的是新对象，必须重新取缓存，否则页面还在用旧参数
   syncOwner();          // 名称卡厚度 / owner.size 变了 → 重算安全倾角与几何
   layoutTiles();
@@ -1029,6 +1096,7 @@ function relayout() {
   syncTurn();              // 泊位 / 顶面一变，光环要重新定位
   buildDiceSet();          // 骰盘落在广场面上，广场参数一动就得重新取
   buildPick();             // 地块 / 楼体尺寸跟着重排，拾取盒必须一起重建
+  growRun();               // changed 为空（签名没变）→ 只同步签名，不播动画
   renderer.shadowMap.needsUpdate = true;
   applyCam(); renderer.render(scene, cam); stat();
 }
@@ -2673,6 +2741,18 @@ const B3D = {
       ? { x: +turnRing.position.x.toFixed(2), y: +turnRing.position.y.toFixed(2), z: +turnRing.position.z.toFixed(2) }
       : null
   }),
+  /* 建造生长动画验收：正在播的实例数 / 变化格 / 首个实例当前缩放 */
+  growInfo: () => {
+    let sample = null;
+    if (GROW.items.length) {
+      const m = new T.Matrix4(), p = new T.Vector3(), q = new T.Quaternion(), s = new T.Vector3();
+      GROW.items[0].mesh.getMatrixAt(GROW.items[0].k, m);
+      m.decompose(p, q, s);
+      sample = { y: +p.y.toFixed(3), sx: +s.x.toFixed(3), sy: +s.y.toFixed(3) };
+    }
+    return { items: GROW.items.length, playing: !!GROW.raf, changed: [...GROW.changed], sample,
+             prevSize: GROW.prev.size, nextSize: GROW.next.size };
+  },
   pointerDebug: () => ({ tap: !!tap, drag: !!drag, hover: HOVER_OK }),
   get onTileClick() { return onTileClick; },
   set onTileClick(fn) { onTileClick = typeof fn === 'function' ? fn : null; if (!onTileClick) highlight(-1); }
