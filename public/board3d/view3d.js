@@ -618,19 +618,62 @@ function buildCrown() {
    归属从此在 3D 上一眼可读（此前只有 HUD 的数字）。
 
    几何要点（改之前务必读完，都是实测踩过的）：
-   · 牌顶边贴名称卡外沿（半径 BAND_C()+BAND_D/2 = 5.97），y = TILE_TOP+BAND_H = 0.66；
-     PlaneGeometry 先 translate(0,-SZ/2,0) 把局部原点挪到**顶边**，再 rotation.x = -65°。
-   · 倾角必须 ≥62°：底边 y = 0.66 - SZ·cosθ，底座顶面 y=Y0=0.44；
-     45° 时底边 0.335 钻进底座被切掉下半，65° 时 0.466 完整露出。
+   · 牌顶边贴名称卡外沿（半径 BAND_C()+BAND_D/2 = 5.97），y = TILE_TOP+BAND_H；
+     PlaneGeometry 先 translate(0,-size/2,0) 把局部原点挪到**顶边**，再绕局部 X 倾斜。
+   · size / tilt / clearance 都在契约 owner 里，倾角由 syncOwner() 按底座净空反算下限，
+     不够就自动抬（历史事故：45° 时底边 0.335 钻进底座 0.44 被切掉下半）。
    · 朝向按边固定朝棋盘外（S:0 N:π E:π/2 W:-π/2），不做 billboard ——
      远侧是背面是「统一朝外」的必然代价，换来的是走近哪条边就从哪边正对可读。
 
    合批：一个玩家一张 canvas 纹理 + 一个 InstancedMesh，drawcall ≈ 有牌玩家数（≤6）。
    emoji 来自 state.players[].emoji（normalizeState 已保留）。 */
-const OWNER_SZ = 0.46;
-const OWNER_TILT = -(65 * Math.PI / 180);
-const OWNER_GEO = new T.PlaneGeometry(OWNER_SZ, OWNER_SZ).translate(0, -OWNER_SZ / 2, 0);
+/* 尺寸 / 倾角 / 净空全部来自契约 owner（v2.12）；这里只放运行时求出的值。
+   安全倾角下限由「牌底边不能钻进底座」反算：
+     底边 y = TILE_TOP + BAND_H − size·cosθ，要求 ≥ Y0 + clearance
+     → cosθ ≤ (TILE_TOP + BAND_H − Y0 − clearance) / size
+   契约 tilt 小于下限时自动抬到下限，并置 clamped（ownerInfo() 可见）。
+   这样改 band.h（名称卡厚度）或 owner.size 都不会再出现「牌被底座切掉下半」。 */
+const OWNER = { size: 0.46, tiltDeg: 65, minTiltDeg: 0, clearance: 0.01, clamped: false };
+let OWNER_TILT = -(65 * Math.PI / 180);
+let ownerGeoCache = null, ownerGeoSize = -1;
+let ownerSig = '';                 // 只在参数真变时 warn，state 每秒刷新不能刷屏
 const ownerMeshes = [];
+
+/* 几何按 size 惰性重建：契约改 size 时不必改渲染层，旧几何顺手释放 */
+function ownerGeo(size) {
+  if (ownerGeoSize !== size) {
+    if (ownerGeoCache) ownerGeoCache.dispose();
+    ownerGeoCache = new T.PlaneGeometry(size, size).translate(0, -size / 2, 0);
+    ownerGeoSize = size;
+  }
+  return ownerGeoCache;
+}
+
+function syncOwner() {
+  const d = M.Models.get('owner') || {};
+  const size = Math.max(0.05, Math.min(1.2, Number(d.size) || 0.46));
+  const clr = Math.max(0, Number(d.clearance) || 0);
+  const want = Math.max(0, Math.min(89, Number(d.tilt) || 65));
+  /* 牌顶边（TILE_TOP+BAND_H）到「底座顶面 + 净空」之间还剩多少垂直余量 */
+  const room = (TILE_TOP + BAND_H) - Y0 - clr;
+  let minTilt = 0;
+  if (room <= 0) minTilt = 89;                       // 极端配置：再平躺也露不出，压到 89° 兜底
+  else if (room < size) minTilt = Math.acos(room / size) * 180 / Math.PI;
+  const tiltDeg = Math.max(want, minTilt);
+  OWNER.size = size;
+  OWNER.clearance = clr;
+  OWNER.minTiltDeg = +minTilt.toFixed(1);
+  OWNER.tiltDeg = +tiltDeg.toFixed(1);
+  OWNER.clamped = tiltDeg > want + 1e-6;
+  OWNER_TILT = -tiltDeg * Math.PI / 180;
+  const sig = size + '|' + clr + '|' + want + '|' + BAND_H.toFixed(4) + '|' + TILE_TOP.toFixed(4);
+  if (OWNER.clamped && sig !== ownerSig) {
+    console.warn('[3D] 契约 owner.tilt=' + want + '° 会切到底座，已抬到 ' + OWNER.tiltDeg +
+      '°（size=' + size + ', clearance=' + clr + '）');
+  }
+  ownerSig = sig;
+}
+syncOwner();
 
 function ownerTexture(p) {
   const cv = document.createElement('canvas');
@@ -679,7 +722,7 @@ function buildOwners() {
        牌是单层平面，一遍就够，省一半。 */
     const mat = new T.MeshBasicMaterial({ map: ownerTexture(player), transparent: true,
       side: T.DoubleSide, forceSinglePass: true });
-    const mesh = new T.InstancedMesh(OWNER_GEO, mat, list.length);
+    const mesh = new T.InstancedMesh(ownerGeo(OWNER.size), mat, list.length);
     mesh.name = 'OWN_' + id;
     mesh.frustumCulled = false;          // 实例矩阵手动填，默认包围球不可靠（会整批误剔除）
     list.forEach((t, k) => {
@@ -740,8 +783,11 @@ function buildSeals() {
      路面同为 TILE_TOP+0.004 → 斜视角下 z-fighting「穿透」。
      v2.11.1 从 FRONT+0.02(5.14) 起铺，与道路外沿 5.06 之间留了 0.08 的缝，肉眼可见；
      v2.11.2 内沿收到 ROAD_OUT()+0.005(5.065)：缝仅 5mm（1280px 下 <1px，看不见），
-     又与沥青留了 5mm 净空不共面，既不穿透也无缝。 */
+     又与沥青留了 5mm 净空不共面，既不穿透也无缝。
+     v2.12：高度改读 ROAD.yOffset（不再写死 0.004）。两者水平不重叠，
+     所以「与路面同高」是安全的；但改路高时若封条不动，就会被路面吞掉。 */
   const inner = ROAD_OUT() + 0.005;   // 5.065：紧贴道路外沿（5.06），缝 5mm ≈ 不可见
+  const sealY = TILE_TOP + ROAD.yOffset;   // 跟路面同层，改 yOffset 自动跟随
   hit.forEach((t, k) => {
     const ns = t.side === 'N' || t.side === 'S';
     const along = (ns ? t.w : t.d) - 0.04;                                  // 沿边方向，留黑缝
@@ -749,7 +795,7 @@ function buildSeals() {
     const radial = Math.max(0.1, outer - inner);
     const rc = (outer + inner) / 2;
     const sgn = outSign(t);
-    p.set(ns ? t.cx : sgn * rc, TILE_TOP + 0.004, ns ? sgn * rc : t.cz);
+    p.set(ns ? t.cx : sgn * rc, sealY, ns ? sgn * rc : t.cz);
     mtx.compose(p, q, one.set(ns ? along : radial, ns ? radial : along, 1));
     sealMesh.setMatrixAt(k, mtx);
   });
@@ -820,6 +866,7 @@ function buildCorners() {
 }
 
 function rebuildAll() {
+  syncOwner();           // setModel('owner',…) 走这条路：尺寸/倾角可能刚被换掉
   buildHouses();
   buildCrown();
   buildSeals();          // 抵押查封条跟着 state 走（state 每秒一次，这里只重写实例矩阵）
@@ -841,6 +888,7 @@ buildCorners();
 /* 调参用：路宽 / 色带位置一动，整盘都要重排（色带、名称、建筑、冠层、泊位、棋子） */
 function relayout() {
   syncScene();          // register 换的是新对象，必须重新取缓存，否则页面还在用旧参数
+  syncOwner();          // 名称卡厚度 / owner.size 变了 → 重算安全倾角与几何
   layoutTiles();
   buildNames();
   rebuildRoads();
@@ -2451,7 +2499,8 @@ const B3D = {
       return { name: mesh.name, count: mesh.count, cards };
     });
     return { batches: ownerMeshes.length, total: ownerMeshes.reduce((a, m) => a + m.count, 0),
-             tiltDeg: Math.round(-OWNER_TILT * 180 / Math.PI), groups };
+             tiltDeg: OWNER.tiltDeg, minTiltDeg: OWNER.minTiltDeg, clamped: OWNER.clamped,
+             size: OWNER.size, clearance: OWNER.clearance, groups };
   },
   pointerDebug: () => ({ tap: !!tap, drag: !!drag, hover: HOVER_OK }),
   get onTileClick() { return onTileClick; },

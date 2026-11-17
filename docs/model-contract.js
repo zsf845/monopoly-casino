@@ -279,6 +279,31 @@
     }
   });
 
+  /* 归属头像牌（v2.12）：有主地块在名称卡下沿挂的玩家头像牌。
+     以前 size / tilt 是渲染层常量（OWNER_SZ / OWNER_TILT），名称卡一改厚、牌面一大，
+     牌底边就会钻进底座被裁切（45° 时底边 0.335 < 底座顶面 0.44 的实测事故）。
+     现在三个量进契约：
+       size      牌边长（方形）
+       tilt      后仰角度（度，从牌面竖直起算；越大越平躺）
+       clearance 牌底边与底座顶面的最小净空
+     渲染层按 clearance 反算安全倾角下限，契约 tilt 不够时自动抬到下限并置 clamped
+     （见 __MPB / B3D.ownerInfo().clamped），所以改 band.h / size 不会再切边。
+
+     垂直预算：牌底边 y = TILE_TOP + band.h − size·cos(tilt) ≥ 底座顶面 + clearance
+     默认：0.62 + 0.04 − 0.46·cos65° = 0.4656 ≥ 0.44 + 0.01 = 0.45 ✓
+
+     ⚠ size 实际上限 ≈ 0.52（底边 = 0.66 − size，再大就顶到 0.44 以下），
+       改 size / tilt 后请看一眼 ownerInfo().clamped。
+     ⚠ 牌挂在名称卡**外沿**，所以只跟 band.h（厚度）耦合，与 band.d / band.w 无关。 */
+  define('owner', {
+    label: '归属头像牌（名称卡下沿的玩家头像牌）',
+    geo: 'plane',
+    size: 0.46,
+    tilt: 65,
+    clearance: 0.01,
+    replaceWith: 'GLB 小立牌 / 带头像框的立体牌'
+  });
+
   /* 地标冠层（landmark 维度）：**叠在楼顶的那一坨**，渲染层按 crownLayers() 逐层摆。
      规格来源：真 state landmark 0~30 每层 ×2，但 30 层逐环堆会有 3 个单位高 → 视觉必须收敛。
      收敛规则：环数封顶 3，第 4 层起不再加环，改为顶珠逐层长高（每层 +30%，封顶 2.2 倍）。

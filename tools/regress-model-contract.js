@@ -367,4 +367,83 @@ ok('替换骰子 / 骰盘：只调 register，落点规则与 partsOf 形态不�
   assert.strictEqual(M.Models.partsOf(M.Models.get('diceTray')).length, trayParts);
 });
 
+// 6) 归属头像牌（v2.12）：参数在契约，安全倾角由「不能钻进底座」反算
+const BAND_TOP_FLOOR = 0.62;   // TILE_TOP = 底座厚 0.44 + 地块厚 0.18，属结构性常量
+const BASE_TOP = 0.44;
+
+ok('owner：尺寸/倾角/净空在契约，默认参数必须露出底座', () => {
+  const o = M.Models.get('owner'), s = M.Models.get('scene');
+  assert.strictEqual(o.size, 0.46);
+  assert.strictEqual(o.tilt, 65);
+  assert.ok(o.clearance > 0, '净空必须为正，否则牌底边正好压在底座顶面上仍会被切');
+
+  /* 底边 y = TILE_TOP + band.h − size·cos(tilt)，必须 ≥ 底座顶面 + clearance */
+  const room = BAND_TOP_FLOOR + s.band.h - BASE_TOP - o.clearance;
+  const bottom = BAND_TOP_FLOOR + s.band.h - o.size * Math.cos(o.tilt * Math.PI / 180);
+  assert.ok(bottom >= BASE_TOP + o.clearance - 1e-9,
+    `牌底边 ${bottom.toFixed(3)} 必须 ≥ ${(BASE_TOP + o.clearance).toFixed(3)}`);
+  assert.ok(room < o.size, '默认处在「必须靠倾角才露得出」的区间，说明倾角不是摆设');
+
+  const minTilt = Math.acos(room / o.size) * 180 / Math.PI;
+  assert.ok(o.tilt > minTilt, `契约倾角 ${o.tilt}° 必须大于安全下限 ${minTilt.toFixed(1)}°`);
+});
+
+ok('owner：只改 size 时，安全下限必须超过 65°（渲染层要能发现并抬角）', () => {
+  const s = M.Models.get('scene');
+  const orig = M.Models.get('owner');
+  M.Models.register('owner', { size: 0.90 });          // 不动 tilt
+  const o = M.Models.get('owner');
+  assert.strictEqual(o.size, 0.90);
+  assert.strictEqual(o.tilt, 65, '深合并保留 tilt');
+  assert.strictEqual(o.clearance, orig.clearance, '深合并保留 clearance');
+
+  const room = BAND_TOP_FLOOR + s.band.h - BASE_TOP - o.clearance;
+  const minTilt = Math.acos(Math.min(1, room / o.size)) * 180 / Math.PI;
+  assert.ok(minTilt > o.tilt,
+    `0.9 的牌在 65° 下底边只有 ${(BAND_TOP_FLOOR + s.band.h - o.size * Math.cos(Math.PI / 3)).toFixed(3)}，必须抬角`);
+
+  M.Models.register('owner', { size: 0.46 });            // 还原
+  assert.strictEqual(M.Models.get('owner').size, 0.46);
+});
+
+// 7) 拐角小景（v2.8）：四个 key 都在契约，parts 可整体替换
+ok('corner.*：四座角景可替换，占地 / 高度 / 基本体都受约束', () => {
+  const KEYS = ['corner.go', 'corner.jail', 'corner.fun', 'corner.toJail'];
+  const GEOS = ['box', 'cyl', 'cone', 'sphere', 'torus'];
+  for (const k of KEYS) {
+    const d = M.Models.get(k);
+    assert.strictEqual(d.geo, 'composite', `${k} 必须是复合造型`);
+    assert.ok(Array.isArray(d.parts) && d.parts.length > 0, `${k} 要有 parts`);
+    assert.strictEqual(M.Models.partsOf(d).length, d.parts.length, `${k} partsOf 不得丢部件`);
+    /* 角格 1.55²，小景占地 ≤0.76² 才有地方站棋子；高度 ≤0.98 不挡对角门牌 */
+    assert.ok(d.size[0] <= 0.76 + 1e-9 && d.size[2] <= 0.76 + 1e-9, `${k} 占地超 0.76²`);
+    assert.ok(d.size[1] <= 0.98 + 1e-9, `${k} 高度超 0.98`);
+    for (const p of M.Models.partsOf(d)) {
+      assert.ok(GEOS.includes(p.geo), `${k}.${p.name} geo=${p.geo} 不在渲染层支持列表`);
+      assert.ok(p.size.every(v => v > 0), `${k}.${p.name} 尺寸必须为正`);
+    }
+  }
+
+  /* 只换 parts：整体替换，未覆盖的包围盒保留（渲染层调用点零改动） */
+  const orig = M.Models.get('corner.go');
+  M.Models.register('corner.go', { parts: [
+    { name: 'only', geo: 'box', size: [0.5, 0.5, 0.5], pos: [0, 0.25, 0], color: '#fff' }
+  ] });
+  const g1 = M.Models.get('corner.go');
+  assert.strictEqual(g1.parts.length, 1, 'parts 是整体替换，不按索引拼接');
+  assert.strictEqual(g1.size[1], orig.size[1], '未覆盖的包围盒保留');
+  M.Models.register('corner.go', { parts: orig.parts });   // 还原
+  assert.strictEqual(M.Models.get('corner.go').parts.length, orig.parts.length);
+});
+
+// 8) 两份副本：测试读 docs，线上加载 public —— 分叉就是「测试全绿但线上错」
+ok('docs 与 public 两份契约内容一致（防止只改一份）', () => {
+  const fs = require('fs'), path = require('path');
+  const norm = s => s.replace(/\r\n/g, '\n');
+  const docs = norm(fs.readFileSync(path.join(__dirname, '../docs/model-contract.js'), 'utf8'));
+  const pub = norm(fs.readFileSync(path.join(__dirname, '../public/board3d/model-contract.js'), 'utf8'));
+  assert.strictEqual(docs, pub,
+    'docs 与 public/board3d 的契约已分叉：改一份必须同步另一份（cp 即可）');
+});
+
 console.log(`\nregress-model-contract: ${n} 项全部通过`);
