@@ -586,13 +586,13 @@ function growRun() {
   GROW.items.forEach((it) => { it.mesh.instanceMatrix.needsUpdate = true; });
   draw();
   GROW.t0 = performance.now();
-  const step = () => {
+  const step = (ts) => {
     const t = Math.min(1, (performance.now() - GROW.t0) / GROW_MS);
     const e = 1 - Math.pow(1 - t, 3);                       // ease-out：起手快、落地稳
     GROW.items.forEach((it) => growWrite(it, Math.max(0.001, e)));
     GROW.items.forEach((it) => { it.mesh.instanceMatrix.needsUpdate = true; });
     renderer.shadowMap.needsUpdate = true;                  // 长高的过程中影子要跟着长
-    draw();
+    draw(ts);
     if (t < 1) GROW.raf = requestAnimationFrame(step);
     else { GROW.raf = 0; GROW.items.length = 0; }
   };
@@ -967,12 +967,12 @@ function turnIntro() {
   if (typeof requestAnimationFrame !== 'function') return;
   const t0 = performance.now();
   if (turnRaf) cancelAnimationFrame(turnRaf);
-  const step = () => {
+  const step = (ts) => {
     const t = Math.min(1, (performance.now() - t0) / 600);
     const e = 1 - Math.pow(1 - t, 3);
     turnRing.scale.setScalar(1.45 - 0.45 * e);
     turnRing.material.opacity = 0.1 + 0.75 * e;
-    draw();
+    draw(ts);
     turnRaf = t < 1 ? requestAnimationFrame(step) : 0;
     if (!turnRaf) { turnRing.scale.setScalar(1); turnRing.material.opacity = 0.85; draw(); }
   };
@@ -1074,7 +1074,10 @@ function rebuildAll() {
   buildPick();           // 楼/角景的占地柱跟着 state 重建（不加盖也得刷，不然会点到上一帧的楼）
   growRun();             // 有新建筑才播，播完自动停（GROW.prev 在这里更新）
   renderer.shadowMap.needsUpdate = true;
-  applyCam(); renderer.render(scene, cam); stat();
+  /* 有动画在跑就别再插一帧同步渲染：那一帧 rAF 本来就会画（而且 state 常常正好落在
+     运镜 / 走格中间），两帧挤进同一个 vsync 就是一次掉帧。手机上读作「切镜头卡一下」。 */
+  if ((camUp && CAM.raf) || TOK.raf || turnRaf || GROW.raf) requestRender();
+  else { applyCam(); renderer.render(scene, cam); stat(); }
 }
 
 buildHouses();
@@ -1396,8 +1399,8 @@ function writeSeat(k, pos) {
   }
 }
 
-/* 推进一帧，返回是否还有人在走 */
-function tokenTick() {
+/* 推进一帧，返回是否还有人在走（ts 只在 rAF 里给，用来让 draw 按帧去重） */
+function tokenTick(ts) {
   if (!TOK.parts.length) { TOK.move.clear(); return false; }
   let running = false, donePid = null;
   TOK.move.forEach((m, pid) => {
@@ -1417,7 +1420,7 @@ function tokenTick() {
      而棋子每帧都在动 —— 影子相对模型滞后半拍、逐帧跳变，表现为内圈道路上的
      「频闪」（用户 2026-11-17 实测）。走格只持续几百 ms，每帧重烘的成本可接受。 */
   renderer.shadowMap.needsUpdate = true;
-  draw();
+  draw(ts);
   if (!running) {
     if (TOK.watch) { clearTimeout(TOK.watch); TOK.watch = 0; }
     /* 落格后不再一律回全景（旧版停 900ms 就回，白多一次切换）：镜头停在棋子上，
@@ -1428,13 +1431,13 @@ function tokenTick() {
   return running;
 }
 
-function tokenLoop() {
+function tokenLoop(ts) {
   TOK.raf = 0;
   const now = performance.now();
   const dt = TOK.last ? Math.min(64, now - TOK.last) : 16;
   TOK.last = now;
   TOK.clock += dt;
-  if (tokenTick()) TOK.raf = requestAnimationFrame(tokenLoop);
+  if (tokenTick(ts)) TOK.raf = requestAnimationFrame(tokenLoop);
   else TOK.last = 0;
 }
 /* 兜底落位：后台标签页 / 省电模式下 rAF 会被节流或停掉，
@@ -2115,7 +2118,18 @@ function applyCam() {
 }
 
 let raf = 0;
-function draw() {
+/* 本帧已经画过的时间戳。rAF 的每个回调都拿到**同一个** timestamp，
+   所以它天然是一个「帧号」—— 用它去重，一帧最多画一次。
+   为什么必须要这道闸：页面上同时存在五条独立 rAF 循环（走格 tokenLoop、运镜 camTick、
+   光环入场 turnIntro、建筑生长 GROW、按需 requestRender），一帧里被叫 2~3 次是常态，
+   而「结束回合」那一刻正好是「收镜 tween + 换手光环」重叠 —— 手机上就是 30fps 对半砍，
+   读作「切镜头卡一下」。 */
+let drawTs = -1;
+function draw(ts) {
+  if (ts != null) {                                // 带时间戳 = 来自 rAF，按帧去重
+    if (ts === drawTs) return;
+    drawTs = ts;
+  }
   /* 走格期间由这里推进镜头（tokenTick 每帧本来就要画），静止运镜由 camTick 驱动，
      两边都推会让阻尼双倍快，所以非走格时这里一步不动 */
   if (TOK.move.size) camStep();
@@ -2124,7 +2138,7 @@ function draw() {
   if (window.__FPS_MARK) window.__FPS_MARK();     // ?fps=1 时统计真正画出的帧
 }
 function requestRender() {
-  if (!raf) raf = requestAnimationFrame(() => { raf = 0; draw(); });
+  if (!raf) raf = requestAnimationFrame((ts) => { raf = 0; draw(ts); });
 }
 
 /* ---------- 交互 ---------- */
@@ -2401,7 +2415,7 @@ function resetView() {
 }
 
 /* ============================================================
-   7.2 镜头叙事（v2.17：等骰子读秒 + 镜头到位才起步 + 正对街道）
+   7.2 镜头叙事（v2.18：收镜意图压过残留走格 + 一帧只画一次）
 
    只服务本地玩家，别人回合镜头一律不动 —— 一局固定三拍：
      1. 轮到自己 → 回默认全景（要投骰，得看见全盘和中央骰盘）
@@ -2409,16 +2423,22 @@ function resetView() {
      3. 点「结束回合」→ 回默认全景
    双骰时第 3 拍提前到「走完 + 操作/响应」之后，再回全景等下一次投骰。
 
-   v2.17 按实测反馈又修了三处（前两条是「太急」，第三条是渲染 bug）：
-   · 「骰子刚停镜头就飞走，还没看清掷了多少」——v2.16 是 456ms 就起运镜，几乎和骰子
-     停稳同一刻。现在先「读秒」CUE.read=640ms 不动，再起运镜；服务端 DICE_READ_MS 同步
-     加了 1000ms，两边的时间预算写在 CUE 上方的注释里。
-   · 「镜头还没到棋子，棋子已经走了」——两道保险：
-       ① 服务端把 fx move 往后挪（DICE_MS 900 → 真人 1900），镜头 1722ms 到位后还剩
-          178ms 停一拍；② 客户端再加一道闸 camMoveCue，fx move 若早到就**推迟起步**，
-          等镜头 tween 收工 + CUE.beat 才让棋子动（设备慢、tween 被拉长也不会抢跑）。
-   · 「棋子一动模型就消失」——InstancedMesh 的视锥剔除用的是建的时候算的包围球，
-     棋子走起来矩阵变了、球还留在原地，镜头跟上去就把整批实例剔掉。改成不剔除。
+   v2.18 修的两条（都是「手机上看着不对」）：
+   · 「结束回合时镜头闪回一下，切过去又切回来」——两个来源：
+     ① camGoal 里「自己在走格」排在「收镜」前面 —— 点结束回合时棋子还在跳（或 state
+        的 settle 还在排队），镜头飞回家一半又被拽回棋子，走完再飞回家。现在 backHome
+        是最高优先级，且「跟走格」要求 focusPid 仍指向我（收镜会清掉它），settle 一律不跟。
+     ② 窗口 resize（手机地址栏收起 / 横竖屏）里 `view = presetView()` 是硬写 —— 运镜
+        飞在半路会被拍回全景一帧、下一帧又被 tween 拉回半空。现在只在空闲时重新取景。
+   · 「过渡不够丝滑 / 棋子移动卡顿」——页面上同时跑五条 rAF（走格 / 运镜 / 光环入场 /
+     建筑生长 / 按需渲染），同一帧里 draw() 被叫 2~3 次是常态，而结束回合那一刻正好是
+     「收镜 tween + 换手光环」重叠 → 帧率对半砍。现在 draw(ts) 按 rAF 时间戳去重，
+     一帧只画一次；state 重建也不再往正在跑的帧里插一帧同步渲染，且同一份快照直接跳过。
+
+   v2.17 的三处（保留说明）：
+   · 「骰子刚停镜头就飞走」→ 骰子停稳后先读秒 CUE.read=640ms 不动，再起运镜。
+   · 「镜头还没到棋子，棋子已经走了」→ 服务端 fx move 挪到 1900ms + 客户端闸门 camMoveCue。
+   · 「棋子一动模型就消失」→ InstancedMesh 的包围球不刷新导致整批被视锥剔除，改不剔除。
 
    v2.16 的三处（保留说明）：
    · 「点结束回合，镜头卡一下才动」——旧版是纯指数阻尼，第一帧只走 8%，前面 100ms
@@ -2531,13 +2551,23 @@ function camPoseFocus(pid) {
 
 /* 当前这一帧该看向哪 —— 返回 { key, pose }；null = 这帧不动（手动静默期 / follow 关着） */
 function camGoal(now) {
-  if (!CAM.follow) return CAM.backHome ? { key: 'home', pose: camBase() } : null;
-  if (now < CAM.pausedUntil) return null;
-  /* 只跟自己的走格。别人走格时镜头留在默认全景 —— 否则每换一个人都要被拽一次。
+  if (now < CAM.pausedUntil) return null;      // 玩家刚拖过镜头：谁也别抢方向盘
+  /* 收镜意图（backHome）优先级最高，必须先于「走格」判断。
+     以前这段排在最下面：点了结束回合，收镜 tween 刚起步，可我这枚棋子还在跳
+     （或者 state 那条 settle 还在排队）→ camGoal 又返回 'move'，镜头飞回去盯棋子，
+     等走完再飞回家 —— 就是「切过去又切回来」那一下闪回。 */
+  if (CAM.backHome) return { key: 'home', pose: camBase() };
+  if (!CAM.follow) return null;
+  /* 只跟自己的走格，而且只在「镜头确实在盯我」的时候跟：
+     · 别人走格一律不跟 —— 否则每换一个人镜头都要被拽一次。
+     · 收了镜（camHome 会把 focusPid 清空）就不再跟这半截走格 —— 否则「点了结束回合
+       先飞走、走到一半又被自己的棋子拽回去、落格再飞回来」，正是那次闪回的另一半。
      ⚠ 还没起步（TOK.clock < t0，正在等镜头到位）时不算「走格」：这一拍的目标仍是
-       聚焦，否则会把正在飞的 tween 降级成阻尼（阻尼起步慢），镜头会被拽住半拍。 */
+       聚焦，否则会把正在飞的 tween 降级成阻尼（阻尼起步慢），镜头会被拽住半拍。
+     ⚠ 只认 mode === 'hop'（真的逐格走）。state 每次都可能在同格重排时排一条 settle
+       （泊位错开 170ms 的微调），跟着它转镜头毫无意义，还会在收镜时制造假闪回。 */
   const mv = CAM.me ? TOK.move.get(CAM.me) : null;
-  if (mv && TOK.clock >= mv.t0) {
+  if (mv && mv.mode === 'hop' && CAM.focusPid === CAM.me && TOK.clock >= mv.t0) {
     return { key: 'move', pose: camPoseFocus(CAM.me) || camBase() };
   }
   if (CAM.holdPid && now < CAM.holdUntil) {
@@ -2608,6 +2638,10 @@ function camDamp(want, dt) {
 function camAdvance(now, dt) {
   const g = camGoal(now);
   if (!g) { CAM.tw = null; return 0; }        // 静默期：什么都别做
+  /* 收镜到站就撤掉这个意图。不能只靠 camTick 的收尾分支清 —— 走格期间 camTick 根本不跑
+     （camKick 会直接返回，由 tokenLoop 带），只靠那里清会把 backHome 挂住，
+     后面的聚焦 / 跟随全被它压掉。 */
+  if (CAM.backHome && g.key === 'home' && camPoseGap(g.pose) <= 0.004) CAM.backHome = false;
   /* 只有「自己在走格」才用阻尼跟随 —— 别人走格时 camGoal 给的是 focus / home，
      那种静止目标要走 tween，否则转场会退化成慢起步的阻尼。 */
   if (g.key === 'move') {
@@ -2648,21 +2682,24 @@ function camStep(dtForce) {
   return camAdvance(now, dt);
 }
 
-function camTick() {
+function camTick(ts) {
   CAM.raf = 0;
   if (TOK.move.size) return;                  // 走格期间由 tokenLoop 驱动（tokenTick → draw）
   const now = camNow();
   const dt = CAM.last ? Math.min(64, now - CAM.last) : 16;
   CAM.last = now;
   if (camAdvance(now, dt) > 0.004) {
-    draw();
+    draw(ts);
     CAM.raf = requestAnimationFrame(camTick);
     return;
   }
-  draw();
+  draw(ts);
   CAM.last = 0;
   /* 保持窗口过了就把锚点清掉，别让 camInfo / 下一轮误读成「还在盯着谁」 */
   if (CAM.holdPid && CAM.holdUntil <= now) { CAM.holdPid = null; CAM.holdUntil = 0; }
+  /* 收镜到站：清掉 backHome，否则它会一直压着后面的「聚焦 / 走格」目标
+     （camGoal 里 backHome 是最高优先级，不清就等于永久取消自动镜头） */
+  if (CAM.backHome && camPoseGap(camBase()) <= 0.004) CAM.backHome = false;
   if (!CAM.follow) CAM.backHome = false;
   /* 位姿到位就停帧；保持窗口结束时再唤醒一次去回全景 */
   if (CAM.holdPid && CAM.holdUntil > now) {
@@ -2675,7 +2712,9 @@ function camKick() {
   if (CAM.raf) return;
   if (TOK.move.size) return;                  // tokenLoop 会带
   if (typeof requestAnimationFrame !== 'function') return;
-  CAM.last = 0;
+  /* 第一帧按真实间隔推进：以前一律按 16ms 假设，设备卡一下（首帧 40ms）就会
+     「先慢半拍、再一跳」—— 手机上的起步顿挫有一半来自这里。 */
+  CAM.last = camNow();
   CAM.raf = requestAnimationFrame(camTick);
 }
 
@@ -2683,6 +2722,7 @@ function camHold(pid, ms) {
   if (!CAM.follow || camNow() < CAM.pausedUntil) return;
   CAM.holdPid = pid;
   CAM.holdUntil = camNow() + ms;
+  CAM.backHome = false;                        // 明确的「盯着棋子」意图，撤掉收镜
 }
 
 /* ---- 三拍的具体动作 ---- */
@@ -2692,6 +2732,7 @@ function camFocus(pid) {
   if (camNow() < CAM.pausedUntil) return;     // 玩家刚手动调过，别抢方向盘
   CAM.focusPid = pid;
   CAM.extraRoll = false;
+  CAM.backHome = false;                        // 要盯棋子了，收镜意图作废
   CAM.holdPid = null;
   CAM.holdUntil = 0;
   CAM.key = '';                                // 强制重新起运镜（同一个人也可能刚被收镜过）
@@ -2770,6 +2811,7 @@ function camManual() {
   CAM.pausedUntil = camNow() + 6000;
   CAM.holdUntil = 0;
   CAM.tw = null;
+  CAM.backHome = false;                        // 玩家接管，别 6s 后又自己飞回全景
   CAM.arriveAt = 0;                            // 玩家接管镜头，走格闸门别再拦
   if (CAM.wake) { clearTimeout(CAM.wake); CAM.wake = 0; }
   if (CAM.diceTimer) { clearTimeout(CAM.diceTimer); CAM.diceTimer = 0; }
@@ -2864,7 +2906,19 @@ function resize() {
   draw();
 }
 
-addEventListener('resize', () => { if (!mountEl) return; view = presetView(); resize(); });
+/* 窗口尺寸变化（手机地址栏收起 / 横竖屏 / 分屏）：
+   以前这里 `view = presetView()` 是**硬写**——运镜飞在半路时会被拍回全景一帧，
+   下一帧又被 tween 拉回半空，肉眼就是「闪了一下」。现在只改 aspect 与全景缓存，
+   位姿交给正在跑的运镜；只有完全空闲时才按新尺寸重新取景。 */
+addEventListener('resize', () => {
+  if (!mountEl) return;
+  resize();                                  // setSize + aspect + CAM.base = null + 画一帧
+  if (CAM.tw || TOK.move.size || CAM.raf) return;   // 有动画在跑：别碰位姿
+  const g = camGoal(camNow());
+  if (g) { Object.assign(view, g.pose); view.az = g.pose.az; }
+  else view = presetView();
+  draw();
+});
 
 /* ---------- 自适应画质（v2.8.2） ----------
    同页不同机器帧率差很多：独显台式机 60fps，集显 / 4K 大窗口可能 20~30fps。
@@ -3150,9 +3204,22 @@ function syncDice(s) {
   rollDice3D(d[0], d[1]);
 }
 
+/* 上一条喂进来的快照（原样 JSON）。服务端只在「有事发生」时广播，但同一份 state 会被
+   重复喂进来：进 3D 的 setState、重连补帧、宿主连发两条 —— 每次都要走整套重建
+   （十几组 InstancedMesh 重铺 + 全量烘阴影 + 一帧同步渲染），手机上就是一次明显掉帧。
+   快照一模一样时直接返回：场景本来就已经是它了。 */
+let lastStateJson = '';
+
 const B3D = {
   mount, unmount, resize, syncDice, applyFx,
-  setState: (s) => { ST = normalizeState(s); rebuildAll(); },
+  setState: (s) => {
+    let key = '';
+    try { key = s ? JSON.stringify(s) : ''; } catch (e) { key = ''; }
+    if (key && key === lastStateJson) return;      // 同一份快照：不重建、不重烘、不重画
+    if (key) lastStateJson = key;
+    ST = normalizeState(s);
+    rebuildAll();
+  },
   state: () => JSON.parse(JSON.stringify(ST)),
   canvas: () => canvas,
   view: () => view,
