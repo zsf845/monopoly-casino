@@ -1283,6 +1283,10 @@ const tokenMeshes = [];
      · 传送（回起点 / 入狱 / 抽卡）不铺假路径 —— 位移 > maxStep 直接落位
      · setState 每秒一次，重建时若该玩家还在走，接着走，不能跳回终点
      · headless 没有 rAF，用 __MPB.animTick(ms) 手动推进（与浏览器同一套时钟） */
+/* 镜头状态机（CAM）在第 7.2 节才定义，可 buildTokens() 在本节末就随首屏跑一次 ——
+   那时候走格闸门 camMoveCue 还不能读 CAM（撞 TDZ）。用这个开关挡住：
+   CAM 定义完置 true，之前的调用一律「不拦」。 */
+let camUp = false;
 const TOK = {
   clock: 0, raf: 0, last: 0, shadowTick: 0,
   move: new Map(),        // pid -> {pts, seg, L, t0, dur, end, idx}
@@ -1523,7 +1527,13 @@ function applyFx(p) {
   for (const idx of path) pts.push(tileAnchorPt(idx));
   const geo = withSegs(pts);
   const to = path[n - 1];
-  const t0 = prev ? Math.max(TOK.clock, prev.t0 + prev.dur) : TOK.clock;
+  /* 起步时刻：不能抢在「飞向自己棋子」的镜头前面 —— 见 camMoveCue（v2.17）。
+     服务端 1900ms 才发这条 fx 时这里通常不拦（镜头 1722ms 就到位了）；
+     设备慢、tween 被拉长、或 DICE_READ_MS 调小时才会真的推迟几十~几百毫秒。 */
+  const t0 = Math.max(
+    prev ? Math.max(TOK.clock, prev.t0 + prev.dur) : TOK.clock,
+    camMoveCue(pid)
+  );
   TOK.move.set(pid, {
     ...geo, end: Object.assign({}, pts[pts.length - 1]), idx: k, from: null, to,
     mode: 'hop', step, t0, dur: geo.seg.length * step
@@ -1596,6 +1606,13 @@ function buildTokens() {
       seats.length);
     mesh.castShadow = !!desc.castShadow;
     mesh.instanceMatrix.setUsage(T.DynamicDrawUsage);   // 每帧改矩阵
+    /* v2.17「棋子一动就消失」的根因：InstancedMesh 的视锥剔除用的是**建的时候**算出的
+       包围球（Frustum.intersectsObject 读 object.boundingSphere，只有 computeBoundingSphere()
+       会刷新）。棋子走起来后矩阵变了、球还留在出发的座位附近 —— 镜头一跟上去，这颗小球
+       就被甩出视锥，整批实例一起被剔掉，于是「棋子跳出去两格就没了，落格后又出现」。
+       棋子总共几枚、几何很小（1 个 drawcall 级别），直接关掉剔除比每帧重算包围球便宜，
+       也不会因为漏算 hopLift 的抬升又出别的问题。 */
+    mesh.frustumCulled = false;
     seats.forEach((s, k) => {
       mesh.setColorAt(k, col.set(part.color === 'self' ? (s.pl.color || '#ffffff') : (part.color || '#ffffff')));
     });
@@ -1643,7 +1660,9 @@ function buildTokens() {
       TOK.move.set(pid, {
         ...path, end, idx: k, from: prevPos, to: s.pl.pos,
         mode: 'hop',
-        t0: TOK.clock + TOK.cfg.delay,
+        /* 快照驱动的走格也过一道镜头闸门：半路进房 / 断线补帧时镜头可能正在飞，
+           让棋子等它落地起步，比「人已经在走、镜头还在赶」好读 */
+        t0: Math.max(TOK.clock + TOK.cfg.delay, camMoveCue(pid)),
         dur: path.seg.length * TOK.cfg.hopStep     // 一格 165ms，与 2D 同节奏
       });
       writeSeat(k, cur);
@@ -2382,34 +2401,35 @@ function resetView() {
 }
 
 /* ============================================================
-   7.2 镜头叙事（v2.16：三拍 + 正对街道 + 等骰子落定）
+   7.2 镜头叙事（v2.17：等骰子读秒 + 镜头到位才起步 + 正对街道）
 
    只服务本地玩家，别人回合镜头一律不动 —— 一局固定三拍：
      1. 轮到自己 → 回默认全景（要投骰，得看见全盘和中央骰盘）
-     2. 骰子落定 → 推到本体棋子、正对所在街道，走格全程跟随
+     2. 骰子落定 → 停一拍让人看清点数 → 推到本体棋子、正对所在街道，走格全程跟随
      3. 点「结束回合」→ 回默认全景
    双骰时第 3 拍提前到「走完 + 操作/响应」之后，再回全景等下一次投骰。
 
-   v2.16 按实测反馈修了三处：
-   · 「点结束回合，镜头卡一下才动」——旧版是纯指数阻尼，第一帧只走 8%，
-     前面 100ms 几乎零位移，读起来就是卡了一下才起步。现在静止运镜改用
-     **有明确时长的 tween**（easeOutQuad，320~640ms）：按下即有速度，尾部自然缓停。
-   · 「点掷骰子镜头就动，应该等骰子摇完」——旧版 fx dice 一进来就推近，骰子还在
-     翻滚，两个运动抢注意力。现在等翻滚尾段（520ms × 0.8 + 40ms ≈ 456ms）就起运镜，
-     500ms 左右收工 —— 正好赶在服务端 fx move（900ms）之前，顺序是
-     骰子停 → 镜头到位 → 棋子起步。
-   · 「聚焦不是正对街道」——旧版沿用全景的 az=0，只是把注视点拉近，等于从固定
-     机位斜看地块。现在按棋子所在边取方位角（南 0 / 东 π/2 / 北 π / 西 -π/2）、
-     俯角压到 50°，注视点往盘内收 0.7 —— 门牌正对镜头、和棋子同框，画面底部
-     不再留一圈棋盘外的空桌台。
-     过拐角时方位角走最短路径、用更慢的时间常数（260ms），读起来是镜头缓缓绕到
-     新街口，而不是硬切；从全景到聚焦则是同一条 tween 里同时推近 + 绕行，不会
-     先转到某个中间机位再走。
+   v2.17 按实测反馈又修了三处（前两条是「太急」，第三条是渲染 bug）：
+   · 「骰子刚停镜头就飞走，还没看清掷了多少」——v2.16 是 456ms 就起运镜，几乎和骰子
+     停稳同一刻。现在先「读秒」CUE.read=640ms 不动，再起运镜；服务端 DICE_READ_MS 同步
+     加了 1000ms，两边的时间预算写在 CUE 上方的注释里。
+   · 「镜头还没到棋子，棋子已经走了」——两道保险：
+       ① 服务端把 fx move 往后挪（DICE_MS 900 → 真人 1900），镜头 1722ms 到位后还剩
+          178ms 停一拍；② 客户端再加一道闸 camMoveCue，fx move 若早到就**推迟起步**，
+          等镜头 tween 收工 + CUE.beat 才让棋子动（设备慢、tween 被拉长也不会抢跑）。
+   · 「棋子一动模型就消失」——InstancedMesh 的视锥剔除用的是建的时候算的包围球，
+     棋子走起来矩阵变了、球还留在原地，镜头跟上去就把整批实例剔掉。改成不剔除。
+
+   v2.16 的三处（保留说明）：
+   · 「点结束回合，镜头卡一下才动」——旧版是纯指数阻尼，第一帧只走 8%，前面 100ms
+     几乎零位移。现在静止运镜改用**有明确时长的 tween**（easeOutQuad，320~640ms）。
+   · 「聚焦不是正对街道」——按棋子所在边取方位角（南 0 / 东 π/2 / 北 π / 西 -π/2）、
+     俯角压到 50°、注视点往盘内收 0.7，门牌正对镜头。过拐角时方位角走最短路径、
+     用更慢的时间常数（260ms），读起来是缓缓绕到新街口，而不是硬切。
 
    两种推进方式各干各的活：
      · 静止 → 静止（回全景 / 聚焦 / 收镜）：tween，时长按距离与转角算。
-     · 走格跟随：阻尼（位置 90ms、距离俯角 150ms、方位 260ms）——
-       目标每帧都在动，tween 每帧重建反而抖，阻尼天然带一点滞后，像人跟拍。
+     · 走格跟随：阻尼（位置 90ms、距离俯角 150ms、方位 260ms）。
 
    三条硬约束（沿用 v2.14）：
    1. 静止不渲染：位姿收敛后立刻停帧；保持窗口用 setTimeout 唤醒，不常驻 rAF。
@@ -2419,6 +2439,19 @@ function resetView() {
    ⚠ 开发中砍掉的：「点地块把镜头推近」。实测地块详情是模态弹窗 + 背景高斯模糊
      （手机 390×844 时遮掉 85% 高度），推近了根本看不见。要做得先改弹窗形态。
    ============================================================ */
+/* 三拍之间的留白（v2.17）。都在「骰子落定」之后按镜头时钟排：
+   · read：骰子停稳后镜头先不动，留给人读点数。
+   · beat：镜头到位后停一拍，棋子才开始逐格跳（0 就是「镜头还在飞、人已经在走」）。
+   与服务端 src/engine.js 的 DICE_MS + DICE_READ_MS 咬合，那边改这里要一起改：
+     骰子 0~442ms（520ms 翻滚，easeOutCubic 尾段已静止）
+     → 442~1082ms 读秒（read 640）
+     → 1082~1722ms 运镜（tween 上限 640）
+     → 1722~1900ms 停一拍（beat 178；服务端 1900 才发 fx move）
+   read 只决定「什么时候开始飞」；到位时刻按 read + CAM_FLY_MAX 估出来（camFocusAfterDice），
+   tween 真建起来后 camTweenTo 会用实际时长改写 CAM.arriveAt。 */
+const CUE = { read: 640, beat: 180 };
+const CAM_FLY_MAX = 640;                 // camTweenTo 的时长上限，估算到位时刻时用
+
 const CAM = {
   follow: false,        // 宿主开关（顶栏 🎥），默认关；进入 3D 时由宿主打开
   me: null,             // 本地玩家 id（宿主 setMe 注入）；null = 不知道是谁，全程不动镜头
@@ -2433,10 +2466,12 @@ const CAM = {
   raf: 0,
   wake: 0,              // 保持窗口到点后的唤醒定时器
   diceTimer: 0,         // 骰子落定后推近的定时器（与 wake 分开，免得被 camTick 的 hold 唤醒清掉）
+  arriveAt: 0,          // 预估/实测的「运镜收工」绝对时刻（camNow 时间轴），走格闸门看它
   gen: 0,               // 世代号：换手 / 收镜 / 关跟随都会 ++，用来作废「等骰子」回调
   tw: null,             // 正在跑的运镜：{ t0, dur, from, to, azd }
   key: ''               // 当前目标的身份，变了才重新起运镜
 };
+camUp = true;           // 闸门可以读 CAM 了（见 camUp 声明处的说明）
 
 /* 相机时钟：正常就是 performance.now()；headless 验收时 camRun 用 camOff 手动快进 */
 let camOff = 0;
@@ -2498,10 +2533,12 @@ function camPoseFocus(pid) {
 function camGoal(now) {
   if (!CAM.follow) return CAM.backHome ? { key: 'home', pose: camBase() } : null;
   if (now < CAM.pausedUntil) return null;
-  /* 只跟自己的走格。别人走格时镜头留在默认全景 —— 否则每换一个人都要被拽一次 */
-  const mv = TOK.move.keys().next();
-  if (!mv.done && mv.value === CAM.me) {
-    return { key: 'move', pose: camPoseFocus(mv.value) || camBase() };
+  /* 只跟自己的走格。别人走格时镜头留在默认全景 —— 否则每换一个人都要被拽一次。
+     ⚠ 还没起步（TOK.clock < t0，正在等镜头到位）时不算「走格」：这一拍的目标仍是
+       聚焦，否则会把正在飞的 tween 降级成阻尼（阻尼起步慢），镜头会被拽住半拍。 */
+  const mv = CAM.me ? TOK.move.get(CAM.me) : null;
+  if (mv && TOK.clock >= mv.t0) {
+    return { key: 'move', pose: camPoseFocus(CAM.me) || camBase() };
   }
   if (CAM.holdPid && now < CAM.holdUntil) {
     return { key: 'hold:' + CAM.holdPid, pose: camPoseFocus(CAM.holdPid) || camBase() };
@@ -2522,14 +2559,15 @@ function camPoseGap(p) {
 /* 静止运镜：从当前位姿 tween 到目标。
    时长按「推了多远 + 转了多少」算 —— 同一个街区的小推 ~480ms，绕半圈回全景 ~640ms。
    曲线用 easeOutQuad：起步就有速度（点下去立刻有反应），尾部一阶导为 0（停得稳）。
-   ⚠ 时长要和服务端的 fx 节奏咬合：dice → 900ms → move。聚焦从骰子落定（~460ms）起算，
-     500ms 左右收工，正好在棋子踏出第一步前到位；拖到 700ms 就会「镜头还在飞、棋子已在走」。 */
+   ⚠ 时长要和服务端的 fx 节奏咬合：骰子落定后还要读秒 CUE.read，然后才飞；
+     飞完（arriveAt）再加 CUE.beat 才允许棋子起步，见 camMoveCue。 */
 function camTweenTo(to, now) {
   const azd = wrapPi(to.az - view.az);
   const span = Math.hypot(to.tx - view.tx, to.tz - view.tz)
              + Math.abs(to.d - view.d) * 0.9
              + Math.abs(to.el - view.el) * 6;
-  const dur = camClamp(340 + span * 14 + Math.abs(azd) * 90, 320, 640);
+  const dur = camClamp(340 + span * 14 + Math.abs(azd) * 90, 320, CAM_FLY_MAX);
+  CAM.arriveAt = now + dur;                    // 走格闸门按这个时刻放行，轨迹内不加戏
   CAM.tw = {
     t0: now, dur,
     from: { tx: view.tx, ty: view.ty, tz: view.tz, d: view.d, el: view.el, az: view.az },
@@ -2660,23 +2698,43 @@ function camFocus(pid) {
   camKick();
 }
 
-/* 投骰 → 骰子落定 → 才推近。
-   不等的话，骰子翻滚和镜头推近是两股同时进行的运动，画面会「乱」。
-   等 80% 翻滚时长就够：easeOutCubic 尾段骰子已经基本静止，肉眼读作「停了」，
-   再压 40ms 余量，让运镜在服务端 900ms 的 move 广播前收工 —— 顺序才是
-   「骰子停 → 镜头到位 → 棋子起步」。
+/* 投骰 → 骰子落定 → 读秒 → 才推近。
+   不等的话，骰子翻滚和镜头推近是两股同时进行的运动，画面会「乱」；
+   等太早（v2.16 是 456ms，几乎贴着骰子停稳）又变成「还没看清点数镜头就飞走了」。
+   现在：翻滚 85% 时长（尾段 easeOutCubic 已经不动了）+ CUE.read 的静止读秒才起运镜。
    gen 用来作废：等待窗口里玩家点了结束回合 / 换手 / 关掉跟随，就别再推了。 */
 function camFocusAfterDice(pid) {
   if (!CAM.follow || !pid) return;
   if (camNow() < CAM.pausedUntil) return;
   const gen = ++CAM.gen;
-  const ms = Math.round(((DICE && DICE.roll && DICE.roll.ms) || 520) * 0.8) + 40;
+  const ms = Math.round(((DICE && DICE.roll && DICE.roll.ms) || 520) * 0.85) + CUE.read;
+  /* 先把「预估到位时刻」写出来：万一服务端的 fx move 先到（DICE_READ_MS 被调小），
+     走格闸门也能按这条时间线把起步推到运镜之后，不用等 tween 真建起来 */
+  CAM.arriveAt = camNow() + ms + CAM_FLY_MAX;
   if (CAM.diceTimer) { clearTimeout(CAM.diceTimer); CAM.diceTimer = 0; }
   CAM.diceTimer = setTimeout(() => {
     CAM.diceTimer = 0;
     if (gen !== CAM.gen) return;               // 这期间换手 / 收镜了
     camFocus(pid);
   }, ms);
+}
+
+/* 走格闸门（v2.17）：返回这颗棋子最早能起步的时刻（TOK.clock 时间轴），0 = 不拦。
+   只在「镜头正为我而飞」时生效 —— 别的情况下（别人走格、观战、手动静默）一律不拦，
+   否则会把游戏节奏拖成没法玩。
+   ⚠ TOK.clock 与 camNow 是两条独立时间轴（前者按 rAF 累加、后者是 performance.now），
+     必须换算成剩余时长再落到 TOK 轴上，不能直接比大小。 */
+function camMoveCue(pid) {
+  if (!camUp) return 0;                        // CAM 还没初始化（首屏建棋子那一趟）
+  if (!CAM.follow || !CAM.me || pid !== CAM.me) return 0;
+  /* 镜头「正在/即将」为我飞：已经聚焦，或者还在读秒窗口里等定时器 ——
+     DICE_READ_MS 一旦被调小，fx move 会早于 camFocus 到达，那时 focusPid 还没置位，
+     只看它就会漏拦（棋子抢跑、镜头后到）。 */
+  if (CAM.focusPid !== pid && !CAM.diceTimer) return 0;
+  const now = camNow();
+  if (now < CAM.pausedUntil) return 0;         // 玩家自己拖过镜头，别拦
+  const wait = (CAM.arriveAt || 0) + CUE.beat - now;
+  return wait > 0 ? TOK.clock + wait : 0;
 }
 
 /* 第 1 / 3 拍：回默认全景。keep=true 立刻起运镜 */
@@ -2712,6 +2770,7 @@ function camManual() {
   CAM.pausedUntil = camNow() + 6000;
   CAM.holdUntil = 0;
   CAM.tw = null;
+  CAM.arriveAt = 0;                            // 玩家接管镜头，走格闸门别再拦
   if (CAM.wake) { clearTimeout(CAM.wake); CAM.wake = 0; }
   if (CAM.diceTimer) { clearTimeout(CAM.diceTimer); CAM.diceTimer = 0; }
 }
@@ -2900,7 +2959,15 @@ window.__MPB = {
      __MPB.animTick(30)  推进 30ms、渲染一帧，返回 {running, cur}
      __MPB.animTo(1400)  一直推到走完（最多 600 步），返回步数 */
   tokenState: () => ({
+    clock: Math.round(TOK.clock),
     moving: [...TOK.move.keys()],
+    /* v2.17：wait > 0 = 已经在队列里、但还在等镜头（camMoveCue 拦下的那一拍）。
+       验收「镜头到位才起步」看这个，比看位置变化早一帧。 */
+    motions: [...TOK.move.entries()].map(([id, m]) => ({
+      id, mode: m.mode, to: m.to,
+      t0: Math.round(m.t0), dur: Math.round(m.dur),
+      wait: Math.round(m.t0 - TOK.clock), left: Math.round(m.t0 + m.dur - TOK.clock)
+    })),
     cur: [...TOK.cur.entries()].map(([id, p]) => ({ id, x: +p.x.toFixed(3), y: +p.y.toFixed(3), z: +p.z.toFixed(3) })),
     seats: TOK.seats.map(s => s && { pid: s.pid, x: +s.x.toFixed(3), z: +s.z.toFixed(3) })
   }),
@@ -3118,6 +3185,7 @@ const B3D = {
       holdPid: CAM.holdPid, holdLeft: Math.max(0, Math.round(CAM.holdUntil - camNow())),
       running: !!CAM.raf,
       key: CAM.key,
+      arriveIn: Math.round((CAM.arriveAt || 0) - camNow()),
       tween: CAM.tw ? { t: +((camNow() - CAM.tw.t0) / CAM.tw.dur).toFixed(2), dur: Math.round(CAM.tw.dur) } : null,
       gap: +camPoseGap(CAM.tw ? CAM.tw.to : camBase()).toFixed(3),
       side: sideOfPt(view.tx, view.tz),
@@ -3140,6 +3208,7 @@ const B3D = {
       if (!CAM.follow) CAM.backHome = false;
     }
     if (CAM.tw) CAM.tw.t0 -= total;
+    if (CAM.arriveAt) CAM.arriveAt -= total;
     if (CAM.holdUntil) CAM.holdUntil -= total;
     if (CAM.pausedUntil) CAM.pausedUntil -= total;
     camOff = 0;

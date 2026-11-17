@@ -8,7 +8,15 @@ const { drawChance, drawChest, isBusCard, CHEST } = require('./cards');
 const { newDeck, handValue, isBlackjack } = require('./blackjack');
 const PK = require('./poker');
 
-const DICE_MS = Number(process.env.MP_DICE_MS || 900);   // 骰子动画时长
+const DICE_MS = Number(process.env.MP_DICE_MS || 900);   // 骰子翻滚动画时长（两个客户端都是 520ms 收尾）
+/* 骰子落定 → 棋子起步之间的留白（只给真人玩家）。
+   这段空档同时装两件事：① 玩家要时间看清自己掷了多少；② 3D 要把镜头从全景飞到他棋子上。
+   900ms 时只够翻滚动画自己用完，镜头还没飞到棋子、棋子已经起步 —— 用户 2026-11-18 实测反馈
+   「视角还没切到棋子，棋子就已经开始动了」。加到 1000ms 后总窗口 1900ms：
+   骰子 442ms 停稳 → 留 640ms 读点数 → 镜头飞 640ms（1722ms 到位）→ 剩 178ms 停一拍再起步。
+   ⚠️ 3D 侧的对应常量在 view3d.js 的 CUE（read / beat），改这里要一起改，否则两边差拍。 */
+const DICE_READ_MS = Number(process.env.MP_DICE_READ_MS || 1000);
+const diceWait = (p) => DICE_MS + (p && p.isBot ? 0 : DICE_READ_MS);   // 机器人掷骰没人需要读点数
 const HOP_MS = Number(process.env.MP_HOP_MS || 165);     // 棋子每格移动耗时
 const CARD_MS = Number(process.env.MP_CARD_MS || 1500);  // 抽到机会/命运后停留时长（让玩家看清卡面）
 const MAX_PLAYERS = 8;
@@ -2157,7 +2165,7 @@ class Room {
     this.pending = null;
     this.fx({ type: 'dice', values: [d1, d2], playerId: p.id });
     this.log(`${p.name} 在监狱中掷出 ${d1} + ${d2}`, 'dice');
-    await sleep(DICE_MS);
+    await sleep(diceWait(p));
 
     if (d1 === d2) {
       p.jail = false;
@@ -2198,7 +2206,7 @@ class Room {
     this.dice = [d1, d2];
     this.fx({ type: 'dice', values: [d1, d2], playerId: p.id });
     this.log(`🎲 ${p.name} 掷出 ${d1} + ${d2} = ${d1 + d2}`, 'dice');
-    await sleep(DICE_MS);
+    await sleep(diceWait(p));
 
     const isDouble = d1 === d2;
     if (isDouble) this.doublesCount++;
