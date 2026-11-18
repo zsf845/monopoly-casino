@@ -228,15 +228,15 @@ ok('scene：名称卡 / 广场 / 泊位参数全在契约，局部补丁不吞�
   const s0 = M.Models.get('scene');
   assert.strictEqual(s0.band.d, 0.28);
   assert.strictEqual(s0.berth.road.capW, 0.72);
-  assert.strictEqual(s0.nameText.cellW, 512);
+  assert.strictEqual(s0.nameText.cellW, 256);
   M.Models.register('scene', { band: { inset: 0.12 }, nameText: { size: 60 } });
   const s1 = M.Models.get('scene');
   assert.strictEqual(s1.band.inset, 0.12);
   assert.strictEqual(s1.band.w, 0.88, '同层未覆盖字段保留');
   assert.strictEqual(s1.nameText.size, 60);
-  assert.strictEqual(s1.nameText.cellW, 512, '同层未覆盖字段保留');
+  assert.strictEqual(s1.nameText.cellW, 256, '同层未覆盖字段保留');
   assert.strictEqual(s1.plaza.step, 0.75, '其它顶层块不受影响');
-  M.Models.register('scene', { band: { inset: 0.08 }, nameText: { size: 108 } });  // 还原
+  M.Models.register('scene', { band: { inset: 0.08 }, nameText: { size: 54 } });  // 还原
 });
 
 ok('契约默认值满足 1.55 进深预算：路 / 楼 / 门牌零重叠', () => {

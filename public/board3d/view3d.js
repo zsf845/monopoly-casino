@@ -248,40 +248,16 @@ const canvas = (() => {
   c.style.cssText = 'display:block;width:100%;height:100%;touch-action:none';
   return c;
 })();
-const TOUCH = (() => {
-  /* ?touch=1 / ?touch=0 用来强制指定 —— 真机不好验的时候可以在桌面浏览器里
-     模拟「手机档」，也方便对比两档画质差多少。 */
-  if (/[?&]touch=1/.test(location.search)) return true;
-  if (/[?&]touch=0/.test(location.search)) return false;
-  try { return matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0; }
-  catch (_) { return false; }
-})();
-
-/* v2.20：DPR 上限两端统一 2。
-   v2.19 把触屏压到 1.5，理由是「390pt 宽看不出差别，像素少 44%」—— 结论错了：
-   这块棋盘的核心信息是地块名（3D 贴图字），像素一砍字就先糊，用户直接反馈
-   「清晰度降低太多，字都看不清」。1.5 → 2 多 78% 像素，代价从 MSAA 和阴影精度里出，
-   不再动分辨率。真机仍嫌卡时 perfTick 会降到档 2，那里保底 1.5。 */
-const DPR_CAP = 2;
-const DPR_BASE = Math.min(devicePixelRatio || 1, DPR_CAP);
-
 let renderer;
 try {
-  /* v2.20：像素够密时关 MSAA，把省下的带宽还给分辨率。
-     v2.19 反着来的 —— 保 MSAA、砍 DPR 到 1.5，于是几何平滑了、地块名却糊成一团。
-     这块棋盘上最要紧的信息是「字」，2x DPR 下锯齿几乎看不出来，所以顺序必须是
-     先保 DPR、再舍 MSAA。但 DPR<2 的老安卓机没有这个底气：像素本来稀疏，再关 AA
-     就是满屏阶梯边 —— 那类设备保持 MSAA，宁可少留点余量。
-     注意 antialias 只在构造时生效，运行期改不了。 */
-  const AA = !(TOUCH && DPR_BASE >= 2);
-  renderer = new T.WebGLRenderer({ canvas, antialias: AA, alpha: false });
+  renderer = new T.WebGLRenderer({ canvas, antialias: true, alpha: false });
 } catch (err) {
   /* 手机上常见：浏览器禁用 / 不支持 WebGL —— 给人话而不是黑屏 */
   const _h = document.getElementById('hud');
   if (_h) _h.textContent = '此浏览器无法创建 WebGL 画布，请换 Chrome/Safari 或检查「硬件加速」设置';
   throw err;
 }
-renderer.setPixelRatio(DPR_BASE);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = T.PCFSoftShadowMap;
 renderer.shadowMap.autoUpdate = false;          // 静态场景：只烘一次
@@ -306,12 +282,6 @@ dir.shadow.mapSize.set(2048, 2048);
 }
 dir.shadow.bias = -0.0006;
 dir.shadow.normalBias = 0.03;   // v2.11.2：0.02→0.03，给低配 1024² 大面积平面（中央广场）留出深度余量，抑制重烘时的自阴影抖动
-/* 触屏：2048² PCFSoft → 1024² PCF（≈省 75% 影子采样带宽）。阴影只在场景变化时烘一次，
-   所以这里的收益主要不在「烘」而在**主画面每个像素的阴影采样次数**（9 次 → 4 次）。 */
-if (TOUCH) {
-  dir.shadow.mapSize.set(1024, 1024);
-  renderer.shadowMap.type = T.PCFShadowMap;
-}
 scene.add(dir);
 
 const rim = new T.DirectionalLight(0x6f8cff, 0.5);
@@ -418,28 +388,18 @@ layoutTiles();
    默认镜头在北侧（-z），所以近端北边 11 格正读，远端南边倒读、东西两侧侧躺 —— 真实棋盘就是这样。 */
 /* 图集单元尺寸 / 字体 / 字色都在契约 scene.nameText 里，syncScene() 已取出为 CELL_W 等 */
 function nameTexture() {
-  /* 图集尺寸按 GPU 纹理上限收口：契约现在是 512×176 × 8 列 = 4096 宽，
-     只有 maxTextureSize ≥4096 的设备吃得下。WebGL 规范最低只保证 2048，
-     所以低端机整体折半回退到 256×88 —— 宁可字软一点，也不能让 CanvasTexture
-     超限变成黑块。折半是**等比**的（宽高字号边距同时缩 0.5），字不会被拉扁。 */
-  const cap = renderer.capabilities.maxTextureSize || 2048;
-  const k = cap >= CELL_W * COLS ? 1 : 0.5;
-  const CW = Math.floor(CELL_W * k), CH = Math.floor(CELL_H * k);
-  const FS = Math.round(FONT_SIZE * k), FMIN = Math.round(FONT_MIN * k);
-  const FPAD = Math.round(FONT_PAD * k);
-
   const cv = document.createElement('canvas');
-  cv.width = CW * COLS;
-  cv.height = CH * Math.ceil(tiles.length / COLS);
+  cv.width = CELL_W * COLS;
+  cv.height = CELL_H * Math.ceil(tiles.length / COLS);
   const g = cv.getContext('2d');
   const FONT = FONT_NAME;
   const rects = [];
 
-  tiles.forEach((t, k2) => {
-    const x0 = (k2 % COLS) * CW, y0 = Math.floor(k2 / COLS) * CH;
+  tiles.forEach((t, k) => {
+    const x0 = (k % COLS) * CELL_W, y0 = Math.floor(k / COLS) * CELL_H;
     const base = t.data.g ? GROUPS[t.data.g] : BAND_NEUTRAL;
     g.fillStyle = base;
-    g.fillRect(x0, y0, CW, CH);
+    g.fillRect(x0, y0, CELL_W, CELL_H);
 
     const c = new T.Color(base);
     const lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
@@ -451,28 +411,26 @@ function nameTexture() {
     const longLen = Math.max(t.name.w, t.name.d);
     const sx = BAND_W / longLen;
 
-    let fs = FS;
+    let fs = FONT_SIZE;
     g.textAlign = 'center';
     g.textBaseline = 'middle';
     do { fs -= 2; g.font = `700 ${fs}px ${FONT}`; }
-    while (g.measureText(t.data.n).width > CW - FPAD && fs > FMIN);
+    while (g.measureText(t.data.n).width > CELL_W - FONT_PAD && fs > FONT_MIN);
     g.save();
-    g.translate(x0 + CW / 2, y0 + CH / 2 + k);
+    g.translate(x0 + CELL_W / 2, y0 + CELL_H / 2 + 1);
     g.scale(sx, 1);
     g.fillText(t.data.n, 0, 0);
     g.restore();
 
     rects.push({
-      u0: x0 / cv.width, u1: (x0 + CW) / cv.width,
-      v0: 1 - (y0 + CH) / cv.height, v1: 1 - y0 / cv.height
+      u0: x0 / cv.width, u1: (x0 + CELL_W) / cv.width,
+      v0: 1 - (y0 + CELL_H) / cv.height, v1: 1 - y0 / cv.height
     });
   });
 
   const tex = new T.CanvasTexture(cv);
   tex.colorSpace = T.SRGBColorSpace;
-  /* 斜视时字不糊：取设备上限（多数 ≥16），比固定 8 明显更清 ——
-     地块名在倾斜镜头下是主要读字场景。 */
-  tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());   // 斜视时字不糊
   return { tex, rects };
 }
 
@@ -2232,16 +2190,10 @@ function applyCam() {
   scene.fog.far  = view.d * 4.0;
 }
 
-/* ---------- 自适应画质的状态（v2.19） ----------
+/* ---------- 自适应画质的状态 ----------
    声明放在 draw 之前：draw 在初始化阶段（resize / stat / 首帧）就会被调用，
-   而 perfTick 要读这两个对象 —— 放在文件后段会撞 TDZ。详见 perfTick。 */
-const QUALITY = {
-  level: TOUCH ? 1 : 0,                       // 触屏从「档 1」起步（满 DPR + 1024 影子，清晰度不打折）
-  base: DPR_BASE,
-  ratio: DPR_BASE,
-  gap: 0
-};
-const PERF = { on: true, win: [], cool: 0 };
+   首帧就要读 QUALITY.ratio。 */
+const QUALITY = { level: 0, base: Math.min(devicePixelRatio, 2), ratio: Math.min(devicePixelRatio, 2), gap: 0 };
 
 let raf = 0;
 /* 本帧已经画过的时间戳。rAF 的每个回调都拿到**同一个** timestamp，
@@ -2262,10 +2214,6 @@ function draw(ts) {
   applyCam();
   renderer.render(scene, cam);
   if (window.__FPS_MARK) window.__FPS_MARK();     // ?fps=1 时统计真正画出的帧
-  /* 帧率采样：只认 rAF 来的时间戳。同步绘制（resize / rebuildAll / setQuality 里那些
-     不带参数的 draw）是同一时刻连着画几帧，间隔是 0.x ms —— 混进来会把中位数拉低，
-     监测就永远判不出「慢了」。既然静止时不画，rAF 帧本身就是「动画期间」的样本。 */
-  if (ts != null) perfTick(ts);
 }
 function requestRender() {
   if (!raf) raf = requestAnimationFrame((ts) => { raf = 0; draw(ts); });
@@ -3053,36 +3001,27 @@ addEventListener('resize', () => {
   draw();
 });
 
-/* ---------- 自适应画质 ----------
-   同页不同机器帧率差很多，而本页**没有锁帧**（按需渲染：只有状态变化、拖动、
-   动画时才画帧），掉帧来自像素量 —— 绘制缓冲 = 舞台 CSS 尺寸 × pixelRatio。
+/* ---------- 自适应画质（v2.8.2） ----------
+   同页不同机器帧率差很多：独显台式机 60fps，集显 / 4K 大窗口可能 20~30fps。
+   本页**没有锁帧**（按需渲染：只有状态变化、拖动、动画时才画帧），掉帧来自像素量
+   —— 绘制缓冲 = 舞台 CSS 尺寸 × pixelRatio，像素数是平方级增长。
+   首屏后先跑 70 帧真渲染量实际帧间隔（被 vsync 卡住时丢帧会直接体现在间隔上）：
+     · 中位 > 34ms（<30fps）→ 降档 2：DPR 1 + 1024 阴影 + PCF
+     · 中位 > 21ms（<48fps）→ 降档 1：DPR ≤1.5
+     · 否则不动
+   手动指定：?q=high 保持原样 / ?q=low 直接降到档 2。
+   调试口：__MPB.quality() 看当前档位与实测帧间隔。
 
-   v2.19 把定档方式从「挂载后测 70 帧，定完就再也不管」改成**持续监测**：
-   旧做法有两个坑 —— 测的那 70 帧正赶上编译 shader、建场景，数不可靠；而且定完
-   就锁死了，进入对局真掉帧也不会自己降（用户实测「手机上一直卡、它却不降档」）。
-   现在：
-     · 在 draw() 里采真实帧时间戳（静止不画 = 没帧 = 没样本，天然只统计动画期间）；
-     · 窗口跨度 ≥1.2s 且样本 ≥3 个才评估一次中位间隔（样本少本身就是慢的证据）；
-     · 中位 > 30ms（<33fps）降一档，降完冷却 4s，避免一路连降到最低档；
-     · 只降不升 —— 帧率回升往往只是「这一刻画面里没东西在动」，升档会来回抖。
-   降档顺序（v2.20 调整）：先砍阴影采样，最后才动 DPR，且 DPR 保底 1.5。
-   手动指定：?q=high 不监测 / ?q=low 直接降到档 2。
-   调试口：__MPB.quality() 看当前档位与最近一次实测帧间隔。 */
-
+   ⚠️ 2026-11-18 撤回记录：v2.19 把它换成「持续监测 + 触屏 DPR 压到 1.5」，
+   v2.20 又改成「DPR 永不退让 + 名称图集翻倍」，两次都没解决「拉远读不清」，
+   用户要求撤回今天所有清晰度改动 —— 这里整段恢复到 v2.18 行为，不要再动。
+   「全景读不清字」是**构图问题**（一格约占屏 40px、字高 8px），不是分辨率问题，
+   提高 DPR / 贴图只会增加成本而不改变可读性。 */
 function setQuality(level) {
-  level = Math.min(2, Math.max(0, level));
-  if (level === QUALITY.level) return;         // 同档重复调用不用重编材质
   QUALITY.level = level;
-  /* v2.20 档位语义重排 —— 分辨率是最后才动的旋钮：
-       档 0  满 DPR + 2048² PCFSoft      （桌面默认）
-       档 1  满 DPR + 1024² PCF          （触屏默认：清晰度不变，省阴影采样）
-       档 2  DPR 保底 1.5 + 1024² PCF    （真卡时兜底；v2.19 这里砍到 1.0，像素只剩 1/4）
-     每档只降一档，冷却 4s，且只降不升。 */
-  QUALITY.ratio = level >= 2
-    ? Math.min(QUALITY.base, Math.max(1.5, QUALITY.base * 0.75))
-    : QUALITY.base;
+  QUALITY.ratio = level >= 2 ? 1 : (level === 1 ? Math.min(1.5, QUALITY.base) : QUALITY.base);
   renderer.setPixelRatio(QUALITY.ratio);
-  if (level >= 1) {                            // 任一降档都先把影子降下来（每像素 9 采样 → 4）
+  if (level >= 2) {
     dir.shadow.mapSize.set(1024, 1024);
     if (dir.shadow.map) { dir.shadow.map.dispose(); dir.shadow.map = null; }
     renderer.shadowMap.type = T.PCFShadowMap;
@@ -3096,35 +3035,26 @@ function setQuality(level) {
   draw();
 }
 
-function perfInit() {
-  if (/[?&]q=high/.test(location.search)) { PERF.on = false; return; }
-  if (/[?&]q=low/.test(location.search)) { PERF.on = false; setQuality(2); }
+function autoQuality() {
+  if (/[?&]q=high/.test(location.search)) return;
+  if (/[?&]q=low/.test(location.search)) { setQuality(2); return; }
+  if (typeof requestAnimationFrame !== 'function') return;
+  const gaps = []; let last = 0, n = 0;
+  const step = () => {
+    n++;
+    const now = performance.now();
+    if (last) gaps.push(now - last);
+    last = now;
+    renderer.shadowMap.needsUpdate = true;
+    applyCam(); renderer.render(scene, cam);
+    if (n < 70) { requestAnimationFrame(step); return; }
+    gaps.sort((a, b) => a - b);
+    QUALITY.gap = +(gaps[gaps.length >> 1] || 16.7).toFixed(1);
+    if (QUALITY.gap > 34) setQuality(2);
+    else if (QUALITY.gap > 21) setQuality(1);
+  };
+  requestAnimationFrame(step);
 }
-
-/* 每次真画一帧就喂一个时间戳进来。窗口按**时间跨度**收口（1.2s），不按样本数 ——
-   如果按「攒够 18 帧」，10fps 的设备 1.2s 只有 12 帧，永远攒不满，于是「越卡越不降档」，
-   正好卡死最需要它工作的场面。样本少本身就是慢的证据，所以只要求 ≥3 个。 */
-function perfTick(now) {
-  if (!PERF.on || QUALITY.level >= 2) return;
-  if (now < PERF.cool) return;
-  PERF.win.push(now);
-  /* 保留窗口 1.6s、评估门槛 1.2s —— 两个阈值必须错开。写成同一个值会死锁：
-     裁剪先把跨度压回 ≤1.2s，「跨度够了吗」就永远不成立，于是永远不评估
-     （正好是「越卡越不降档」的另一种形态，踩过一次）。 */
-  while (PERF.win.length && now - PERF.win[0] > 1600) PERF.win.shift();
-  if (PERF.win.length < 3) return;
-  if (now - PERF.win[0] < 1200) return;
-  const gaps = [];
-  for (let i = 1; i < PERF.win.length; i++) gaps.push(PERF.win[i] - PERF.win[i - 1]);
-  gaps.sort((a, b) => a - b);
-  const med = gaps[gaps.length >> 1];
-  PERF.win.length = 0;
-  QUALITY.gap = +med.toFixed(1);
-  if (med > 30) { PERF.cool = now + 4000; setQuality(QUALITY.level + 1); }
-}
-
-/* v2.19：旧的 autoQuality（挂载后跑 70 帧定档）已被 perfTick 的持续监测取代。
-   保留这个名字作为空壳没有意义 —— 调用点已全改为 perfInit()。 */
 
 /* ?fps=1：右下角实时帧率徽标。只统计**真正画了的帧** —— 静止时显示 0/静止是正常的，
    因为这个页面按需渲染，没有动画就不画帧（这正是省电的原因，不是卡）。 */
@@ -3162,15 +3092,6 @@ window.__MPB = {
   scene, renderer, cam, models: M,
   view: () => view, resetView, requestRender,
   quality: () => Object.assign({}, QUALITY), setQuality,
-  /* 帧率监测的验收口：headless 里 rAF 被压到 1fps，没法靠真实帧测降档逻辑，
-     所以直接把一串「帧间隔」喂进去，看它会不会按预期降档 / 不降档。 */
-  perf: () => ({ on: PERF.on, win: PERF.win.length, gap: QUALITY.gap, level: QUALITY.level }),
-  perfFeed: (gaps) => {
-    let t = performance.now() + 1e6;          // 抬到冷却之外，避免受上一条影响
-    PERF.cool = 0; PERF.win.length = 0;
-    gaps.forEach((g) => { t += g; perfTick(t); });
-    return { gap: QUALITY.gap, level: QUALITY.level };
-  },
   renderNow: () => { applyCam(); renderer.render(scene, cam); stat(); },
 
   /* ---- 走格动画（S3）验收口：headless 没有 rAF，手动推时钟 ----
@@ -3343,7 +3264,7 @@ function mount(el) {
   resize();
   renderer.shadowMap.needsUpdate = true;
   draw();
-  if (!mounted) { mounted = true; perfInit(); }   // 解析 ?q= 开关；之后由 draw 里的 perfTick 持续监测
+  if (!mounted) { mounted = true; autoQuality(); }   // 首屏后自测 70 帧，掉帧自动降档
   return canvas;
 }
 
