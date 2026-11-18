@@ -257,7 +257,22 @@ try {
   if (_h) _h.textContent = '此浏览器无法创建 WebGL 画布，请换 Chrome/Safari 或检查「硬件加速」设置';
   throw err;
 }
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+/* 触屏设备：DPR 上限压到 1.5，阴影初始就降到 1024 + PCF。
+   为什么按设备分档而不是一刀切：这个场景的瓶颈**只在每像素**（几何 39 drawcall / 9.7k 面、
+   JS 每帧 0.2ms 都不是问题），而像素成本在桌面上完全测不出来 —— 桌面单帧 1.0ms、
+   连 PCFSoft 换 Basic 都只省 0.2ms。到了手机上 2x DPR + 2048² PCFSoft 正好把中端机
+   压到 30fps 以下。1.5x 在 390pt 宽的屏幕上看不出差别，像素量直接少 44%。
+   想要桌面画质：链接加 `?q=high`。 */
+const TOUCH = (() => {
+  /* ?touch=1 / ?touch=0 用来强制指定 —— 真机不好验的时候可以在桌面浏览器里
+     模拟「手机档」，也方便对比两档画质差多少。 */
+  if (/[?&]touch=1/.test(location.search)) return true;
+  if (/[?&]touch=0/.test(location.search)) return false;
+  try { return matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0; }
+  catch (_) { return false; }
+})();
+const DPR_CAP = TOUCH ? 1.5 : 2;
+renderer.setPixelRatio(Math.min(devicePixelRatio, DPR_CAP));
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = T.PCFSoftShadowMap;
 renderer.shadowMap.autoUpdate = false;          // 静态场景：只烘一次
@@ -282,6 +297,12 @@ dir.shadow.mapSize.set(2048, 2048);
 }
 dir.shadow.bias = -0.0006;
 dir.shadow.normalBias = 0.03;   // v2.11.2：0.02→0.03，给低配 1024² 大面积平面（中央广场）留出深度余量，抑制重烘时的自阴影抖动
+/* 触屏：2048² PCFSoft → 1024² PCF（≈省 75% 影子采样带宽）。阴影只在场景变化时烘一次，
+   所以这里的收益主要不在「烘」而在**主画面每个像素的阴影采样次数**（9 次 → 4 次）。 */
+if (TOUCH) {
+  dir.shadow.mapSize.set(1024, 1024);
+  renderer.shadowMap.type = T.PCFShadowMap;
+}
 scene.add(dir);
 
 const rim = new T.DirectionalLight(0x6f8cff, 0.5);
@@ -1302,13 +1323,55 @@ const TOK = {
      这里同样 165ms 一格，格内前 hopAir 走抛物线、余下落定，形成逐格顿挫。 */
   cfg: {
     hopStep: 206,           // 每格时长（2D HOP_MS=165 ÷ 0.8 —— 用户要求速度降到 80%）
-    hopAir: 0.72,           // 格内空中占比，剩下 28% 落定（约 58ms 的「哒」）
+    /* v2.19：0.72 → 0.88。旧值让每格有 28%（≈58ms）位置完全不动，走 6 格就是 6 次硬停顿，
+       连续落在 30fps 的设备上被读成「棋子走起来一顿一顿」。0.88 把落定窗口压到 25ms ——
+       仍然是逐格跳（落格那一下还在），但不再是一格一「刹车」。 */
+    hopAir: 0.88,
     hopLift: 0.26,          // 跳跃抬升（棋子总高 0.57，一格 1.0）
     delay: 240,             // 收到快照到起跳的缓冲
     maxStep: 12,            // 位移超过它按传送处理（骰子最大 12）
     settle: 170             // 同格重排的近距归位
-  }
+  },
+  blob: null,             // 棋子贴地圆斑（替代 shadow map，见 BLOB_TEX）
+  blobR: 0.3
 };
+
+/* ============================================================
+   5.3b 棋子的「假影子」：贴地径向渐变圆斑（v2.19）
+
+   为什么换掉 shadow map：棋子一走动，`shadowMap.needsUpdate = true` 就要把整张
+   2048² 影子贴图重烘一遍 —— 每帧 4.2M 像素的深度写入 + 全场景 39 个 drawcall 再走
+   一次，等于「每帧画两遍」。桌面 GPU 上这是 0.1ms（所以我一直在本地验不出问题），
+   手机 GPU 上却是压垮 30fps 的主要那一笔：量级上比主画面本身的片元着色还贵。
+
+   圆斑的成本是 1 个 drawcall + 几枚实例矩阵，走格时影子贴图完全不用动（静态阴影仍由
+   autoUpdate=false 保证「只在场景变化时烘一次」）。视觉上反而更可控：跳得越高，
+   圆斑越小 —— 这一层「离地感」以前是靠重烘真影子顺带给的。
+   ============================================================ */
+const BLOB_TEX = (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d');
+  const rg = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  rg.addColorStop(0, 'rgba(0,0,0,0.74)');
+  rg.addColorStop(0.38, 'rgba(0,0,0,0.46)');
+  rg.addColorStop(0.70, 'rgba(0,0,0,0.16)');
+  rg.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = rg;
+  g.fillRect(0, 0, 64, 64);
+  const tex = new T.CanvasTexture(c);
+  tex.colorSpace = T.SRGBColorSpace;
+  return tex;
+})();
+/* 几何先转成水平面：实例矩阵里就只剩平移 + 缩放，省掉每帧拼四元数 */
+const BLOB_GEO = new T.PlaneGeometry(1, 1);
+BLOB_GEO.rotateX(-Math.PI / 2);
+const BLOB_MAT = new T.MeshBasicMaterial({
+  map: BLOB_TEX, transparent: true, depthWrite: false,
+  /* 影子贴在路面 / 地块面上，只差几毫米 —— 用 polygonOffset 拉到深度前面，
+     免得和地面抢 z（手机上深度精度更低，这个偏移是必须的） */
+  polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4
+});
 
 const easeInOut = (u) => (u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2);
 
@@ -1382,20 +1445,33 @@ function evalMotion(m) {
   const f = Math.min(1, (u - i) / TOK.cfg.hopAir); // 格内空中进度
   const e = 1 - (1 - f) * (1 - f);                 // easeOutQuad
   const a = m.pts[i], b = m.pts[i + 1];
+  /* lift 单独回传：贴地圆斑要落在「脚下地面」而不是跟着棋子飞起来。
+     跳得越高圆斑越小（writeSeat 里用它算缩放），这是 blob 表达离地感的方式。 */
+  const lift = TOK.cfg.hopLift * Math.sin(Math.PI * f);
   return {
     x: a.x + (b.x - a.x) * e,
-    y: a.y + (b.y - a.y) * e + TOK.cfg.hopLift * Math.sin(Math.PI * f),
-    z: a.z + (b.z - a.z) * e
+    y: a.y + (b.y - a.y) * e + lift,
+    z: a.z + (b.z - a.z) * e,
+    lift
   };
 }
 
 /* 只改位置：每个部件各一个 InstancedMesh，同一实例下标共用同一个座位坐标 */
 function writeSeat(k, pos) {
+  const lift = pos.lift || 0;
   for (const { mesh, part } of TOK.parts) {
     mtx.compose(
       vp.set(pos.x + part.pos[0], pos.y + part.pos[1], pos.z + part.pos[2]),
       qt.identity(), vs.set(1, 1, 1));
     mesh.setMatrixAt(k, mtx);
+  }
+  if (TOK.blob) {
+    /* 圆斑贴地面（当前 y 减去离地高度），跳得越高越小 */
+    const f = Math.min(1, lift / TOK.cfg.hopLift);
+    const s = TOK.blobR * (1 - 0.45 * f);
+    mtx.compose(vp.set(pos.x, pos.y - lift + 0.004, pos.z), qt.identity(), vs.set(s, 1, s));
+    TOK.blob.setMatrixAt(k, mtx);
+    TOK.blob.instanceMatrix.needsUpdate = true;
   }
 }
 
@@ -1416,10 +1492,10 @@ function tokenTick(ts) {
   });
   for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
   placeTurnRing();                       // 光环跟着行动的棋子走（v2.13）
-  /* v2.11.2：走格期间每帧烘阴影。旧的隔帧方案（v2.8.2 省 GPU）让影子只有 30Hz，
-     而棋子每帧都在动 —— 影子相对模型滞后半拍、逐帧跳变，表现为内圈道路上的
-     「频闪」（用户 2026-11-17 实测）。走格只持续几百 ms，每帧重烘的成本可接受。 */
-  renderer.shadowMap.needsUpdate = true;
+  /* v2.11.2 曾在这里每帧 `shadowMap.needsUpdate = true`，为的是让棋子的真影子跟着动
+     （否则影子滞后半拍、逐帧跳变 = 内圈路面的「频闪」）。v2.19 棋子改用贴地圆斑后，
+     影子不再进 shadow map —— 这笔「每帧重烘 2048² ≈ 4.2M 深度像素」的开销被彻底去掉，
+     静态阴影继续由 autoUpdate=false 保证「只在场景变化时烘一次」。 */
   draw(ts);
   if (!running) {
     if (TOK.watch) { clearTimeout(TOK.watch); TOK.watch = 0; }
@@ -1448,8 +1524,7 @@ function tokenFinish() {
   TOK.move.clear();
   if (TOK.watch) { clearTimeout(TOK.watch); TOK.watch = 0; }
   for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
-  renderer.shadowMap.needsUpdate = true;
-  draw();
+  draw();                                     // 棋子不进 shadow map 了，不需要重烘（v2.19）
   camKick();                                  // 兜底落位后镜头也可能还在半路
 }
 
@@ -1515,7 +1590,6 @@ function applyFx(p) {
     if (path.length) TOK.prevPos.set(pid, path[path.length - 1]);
     for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
     placeTurnRing();                   // 传送后光环也要跟着挪
-    renderer.shadowMap.needsUpdate = true;
     requestRender();
     if (pid === CAM.me) camFocus(pid);   // 传送（入狱 / 回起点）是瞬移：自己就聚焦过去，别人不动镜头
     camKick();
@@ -1550,6 +1624,9 @@ function applyFx(p) {
 function buildTokens() {
   for (const m of tokenMeshes) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }
   tokenMeshes.length = 0;
+  /* 圆斑的几何与材质是**模块级共享**的（只生成一张纹理、一个平面），
+     所以这里只摘掉实例、不能 dispose —— 否则下一次重建会拿着已释放的资源渲染。 */
+  if (TOK.blob) { scene.remove(TOK.blob); TOK.blob.dispose(); TOK.blob = null; }
   TOK.parts.length = 0;
   TOK.seats.length = 0;
   /* 出局 / 离场的棋子不下场（与 2D 的 display:none 一致）。 */
@@ -1607,7 +1684,9 @@ function buildTokens() {
     const mesh = new T.InstancedMesh(partGeo(part),
       new T.MeshStandardMaterial({ color: 0xffffff, roughness: .42, metalness: .12 }),
       seats.length);
-    mesh.castShadow = !!desc.castShadow;
+    /* v2.19：棋子不再进 shadow map —— 影子改由贴地圆斑承担（见 BLOB_TEX）。
+       这是「走格时每帧重烘 2048² 影子贴图」能被彻底去掉的前提。 */
+    mesh.castShadow = false;
     mesh.instanceMatrix.setUsage(T.DynamicDrawUsage);   // 每帧改矩阵
     /* v2.17「棋子一动就消失」的根因：InstancedMesh 的视锥剔除用的是**建的时候**算出的
        包围球（Frustum.intersectsObject 读 object.boundingSphere，只有 computeBoundingSphere()
@@ -1624,6 +1703,21 @@ function buildTokens() {
     tokenMeshes.push(mesh);
     TOK.parts.push({ mesh, part });
   }
+
+  /* 贴地圆斑：每枚棋子一个实例，座位下标与棋子一致（writeSeat 同时写两边）。
+     直径取棋子包围盒宽的 1.75 倍 —— 比底座和脚下光环都大一圈，
+     影子在环外侧还能露出来，读起来才是「落在地上的影子」而不是「环的描边」。 */
+  TOK.blobR = (desc.size[0] || 0.2) * 1.75;
+  const blob = new T.InstancedMesh(BLOB_GEO, BLOB_MAT, seats.length);
+  blob.instanceMatrix.setUsage(T.DynamicDrawUsage);
+  blob.frustumCulled = false;
+  blob.renderOrder = 2;
+  seats.forEach((s, k) => {
+    mtx.compose(vp.set(s.x, s.y + 0.004, s.z), qt.identity(), vs.set(TOK.blobR, 1, TOK.blobR));
+    blob.setMatrixAt(k, mtx);
+  });
+  scene.add(blob);
+  TOK.blob = blob;
 
   /* ---- 决定每个座位「是直接落位还是走过去」 ---- */
   const seen = new Set();
@@ -2117,6 +2211,17 @@ function applyCam() {
   scene.fog.far  = view.d * 4.0;
 }
 
+/* ---------- 自适应画质的状态（v2.19） ----------
+   声明放在 draw 之前：draw 在初始化阶段（resize / stat / 首帧）就会被调用，
+   而 perfTick 要读这两个对象 —— 放在文件后段会撞 TDZ。详见 perfTick。 */
+const QUALITY = {
+  level: TOUCH ? 1 : 0,                       // 触屏从「档 1」起步（1024 影子 + DPR ≤1.5）
+  base: Math.min(devicePixelRatio, DPR_CAP),
+  ratio: Math.min(devicePixelRatio, DPR_CAP),
+  gap: 0
+};
+const PERF = { on: true, win: [], cool: 0 };
+
 let raf = 0;
 /* 本帧已经画过的时间戳。rAF 的每个回调都拿到**同一个** timestamp，
    所以它天然是一个「帧号」—— 用它去重，一帧最多画一次。
@@ -2136,6 +2241,10 @@ function draw(ts) {
   applyCam();
   renderer.render(scene, cam);
   if (window.__FPS_MARK) window.__FPS_MARK();     // ?fps=1 时统计真正画出的帧
+  /* 帧率采样：只认 rAF 来的时间戳。同步绘制（resize / rebuildAll / setQuality 里那些
+     不带参数的 draw）是同一时刻连着画几帧，间隔是 0.x ms —— 混进来会把中位数拉低，
+     监测就永远判不出「慢了」。既然静止时不画，rAF 帧本身就是「动画期间」的样本。 */
+  if (ts != null) perfTick(ts);
 }
 function requestRender() {
   if (!raf) raf = requestAnimationFrame((ts) => { raf = 0; draw(ts); });
@@ -2609,7 +2718,10 @@ function camTweenTo(to, now) {
 /* 跟走格：分轴阻尼。方位角单独放慢（260ms）—— 过拐角时是「缓缓绕到新街口」，
    跟位置一样快会甩头。 */
 function camDamp(want, dt) {
-  const kp = 1 - Math.exp(-dt / 90);
+  /* v2.19：位置时间常数 90 → 62ms。走格是每 206ms 跳一格，90ms 意味着一格只追到六成
+     就要换目标 —— 永远是「追一下、停一下」。压到 62ms 能在换格前追到八成五，
+     读起来是连续跟拍而不是追着格子打点。距离/俯角与方位角不动（它们负责转场的「缓」）。 */
+  const kp = 1 - Math.exp(-dt / 62);
   const kd = 1 - Math.exp(-dt / 150);
   const ka = 1 - Math.exp(-dt / 260);
   let far = 0;
@@ -2920,19 +3032,24 @@ addEventListener('resize', () => {
   draw();
 });
 
-/* ---------- 自适应画质（v2.8.2） ----------
-   同页不同机器帧率差很多：独显台式机 60fps，集显 / 4K 大窗口可能 20~30fps。
-   本页**没有锁帧**（按需渲染：只有状态变化、拖动、动画时才画帧），掉帧来自像素量
-   —— 绘制缓冲 = 舞台 CSS 尺寸 × pixelRatio，像素数是平方级增长。
-   首屏后先跑 70 帧真渲染量实际帧间隔（被 vsync 卡住时丢帧会直接体现在间隔上）：
-     · 中位 > 34ms（<30fps）→ 降档 2：DPR 1 + 1024 阴影 + PCF
-     · 中位 > 21ms（<48fps）→ 降档 1：DPR ≤1.5
-     · 否则不动
-   手动指定：?q=high 保持原样 / ?q=low 直接降到档 2。
-   调试口：__MPB.quality() 看当前档位与实测帧间隔。 */
-const QUALITY = { level: 0, base: Math.min(devicePixelRatio, 2), ratio: Math.min(devicePixelRatio, 2), gap: 0 };
+/* ---------- 自适应画质 ----------
+   同页不同机器帧率差很多，而本页**没有锁帧**（按需渲染：只有状态变化、拖动、
+   动画时才画帧），掉帧来自像素量 —— 绘制缓冲 = 舞台 CSS 尺寸 × pixelRatio。
+
+   v2.19 把定档方式从「挂载后测 70 帧，定完就再也不管」改成**持续监测**：
+   旧做法有两个坑 —— 测的那 70 帧正赶上编译 shader、建场景，数不可靠；而且定完
+   就锁死了，进入对局真掉帧也不会自己降（用户实测「手机上一直卡、它却不降档」）。
+   现在：
+     · 在 draw() 里采真实帧时间戳（静止不画 = 没帧 = 没样本，天然只统计动画期间）；
+     · 攒够 18 个样本且跨度 ≥1.2s 才评估一次中位间隔；
+     · 中位 > 30ms（<33fps）降一档，降完冷却 4s，避免一路连降到最低档；
+     · 只降不升 —— 帧率回升往往只是「这一刻画面里没东西在动」，升档会来回抖。
+   手动指定：?q=high 不监测 / ?q=low 直接降到档 2。
+   调试口：__MPB.quality() 看当前档位与最近一次实测帧间隔。 */
 
 function setQuality(level) {
+  level = Math.min(2, Math.max(0, level));
+  if (level === QUALITY.level) return;         // 同档重复调用不用重编材质
   QUALITY.level = level;
   QUALITY.ratio = level >= 2 ? 1 : (level === 1 ? Math.min(1.5, QUALITY.base) : QUALITY.base);
   renderer.setPixelRatio(QUALITY.ratio);
@@ -2950,26 +3067,35 @@ function setQuality(level) {
   draw();
 }
 
-function autoQuality() {
-  if (/[?&]q=high/.test(location.search)) return;
-  if (/[?&]q=low/.test(location.search)) { setQuality(2); return; }
-  if (typeof requestAnimationFrame !== 'function') return;
-  const gaps = []; let last = 0, n = 0;
-  const step = () => {
-    n++;
-    const now = performance.now();
-    if (last) gaps.push(now - last);
-    last = now;
-    renderer.shadowMap.needsUpdate = true;
-    applyCam(); renderer.render(scene, cam);
-    if (n < 70) { requestAnimationFrame(step); return; }
-    gaps.sort((a, b) => a - b);
-    QUALITY.gap = +(gaps[gaps.length >> 1] || 16.7).toFixed(1);
-    if (QUALITY.gap > 34) setQuality(2);
-    else if (QUALITY.gap > 21) setQuality(1);
-  };
-  requestAnimationFrame(step);
+function perfInit() {
+  if (/[?&]q=high/.test(location.search)) { PERF.on = false; return; }
+  if (/[?&]q=low/.test(location.search)) { PERF.on = false; setQuality(2); }
 }
+
+/* 每次真画一帧就喂一个时间戳进来。窗口按**时间跨度**收口（1.2s），不按样本数 ——
+   如果按「攒够 18 帧」，10fps 的设备 1.2s 只有 12 帧，永远攒不满，于是「越卡越不降档」，
+   正好卡死最需要它工作的场面。样本少本身就是慢的证据，所以只要求 ≥3 个。 */
+function perfTick(now) {
+  if (!PERF.on || QUALITY.level >= 2) return;
+  if (now < PERF.cool) return;
+  PERF.win.push(now);
+  /* 保留窗口 1.6s、评估门槛 1.2s —— 两个阈值必须错开。写成同一个值会死锁：
+     裁剪先把跨度压回 ≤1.2s，「跨度够了吗」就永远不成立，于是永远不评估
+     （正好是「越卡越不降档」的另一种形态，踩过一次）。 */
+  while (PERF.win.length && now - PERF.win[0] > 1600) PERF.win.shift();
+  if (PERF.win.length < 3) return;
+  if (now - PERF.win[0] < 1200) return;
+  const gaps = [];
+  for (let i = 1; i < PERF.win.length; i++) gaps.push(PERF.win[i] - PERF.win[i - 1]);
+  gaps.sort((a, b) => a - b);
+  const med = gaps[gaps.length >> 1];
+  PERF.win.length = 0;
+  QUALITY.gap = +med.toFixed(1);
+  if (med > 30) { PERF.cool = now + 4000; setQuality(QUALITY.level + 1); }
+}
+
+/* v2.19：旧的 autoQuality（挂载后跑 70 帧定档）已被 perfTick 的持续监测取代。
+   保留这个名字作为空壳没有意义 —— 调用点已全改为 perfInit()。 */
 
 /* ?fps=1：右下角实时帧率徽标。只统计**真正画了的帧** —— 静止时显示 0/静止是正常的，
    因为这个页面按需渲染，没有动画就不画帧（这正是省电的原因，不是卡）。 */
@@ -3007,6 +3133,15 @@ window.__MPB = {
   scene, renderer, cam, models: M,
   view: () => view, resetView, requestRender,
   quality: () => Object.assign({}, QUALITY), setQuality,
+  /* 帧率监测的验收口：headless 里 rAF 被压到 1fps，没法靠真实帧测降档逻辑，
+     所以直接把一串「帧间隔」喂进去，看它会不会按预期降档 / 不降档。 */
+  perf: () => ({ on: PERF.on, win: PERF.win.length, gap: QUALITY.gap, level: QUALITY.level }),
+  perfFeed: (gaps) => {
+    let t = performance.now() + 1e6;          // 抬到冷却之外，避免受上一条影响
+    PERF.cool = 0; PERF.win.length = 0;
+    gaps.forEach((g) => { t += g; perfTick(t); });
+    return { gap: QUALITY.gap, level: QUALITY.level };
+  },
   renderNow: () => { applyCam(); renderer.render(scene, cam); stat(); },
 
   /* ---- 走格动画（S3）验收口：headless 没有 rAF，手动推时钟 ----
@@ -3179,7 +3314,7 @@ function mount(el) {
   resize();
   renderer.shadowMap.needsUpdate = true;
   draw();
-  if (!mounted) { mounted = true; autoQuality(); }   // 首屏后自测 70 帧，掉帧自动降档
+  if (!mounted) { mounted = true; perfInit(); }   // 解析 ?q= 开关；之后由 draw 里的 perfTick 持续监测
   return canvas;
 }
 
