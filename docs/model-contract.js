@@ -252,10 +252,15 @@
       neutral: '#22314c',         // 铁路/公用/机会/命运/税收/角落格的中性底色
       quadLift: 0.0018            // 名称 quad 盖在色带顶面上方 1.8mm
     },
+    /* v2.20：单元 256×88 → 512×176（2× 等比放大，字号 / 边距同倍）。
+       旧值在聚焦镜头下被放大近 2 倍 —— 一块 0.88 世界的牌面约占 490 物理像素，
+       而贴图单元只有 256px，字天生就是软的。放大后 1:1，2x DPR 下正合身。
+       图集从 2048×440 变 4096×880（显存 ~19MB）；GPU 上限不足 4096 的设备由
+       view3d 的 nameTexture() 整体折半回退，契约值不变。 */
     nameText: {
-      cellW: 256, cellH: 88, cols: 8,
+      cellW: 512, cellH: 176, cols: 8,
       font: '"PingFang SC","Microsoft YaHei",system-ui,sans-serif',
-      size: 54, minSize: 24, pad: 28,
+      size: 108, minSize: 48, pad: 56,
       light: '#f4f8ff', dark: '#0b1220', lumThreshold: 0.55
     },
     tile: { shrink: 0.065 },      // 格板四周留缝

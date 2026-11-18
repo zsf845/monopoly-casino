@@ -248,21 +248,6 @@ const canvas = (() => {
   c.style.cssText = 'display:block;width:100%;height:100%;touch-action:none';
   return c;
 })();
-let renderer;
-try {
-  renderer = new T.WebGLRenderer({ canvas, antialias: true, alpha: false });
-} catch (err) {
-  /* 手机上常见：浏览器禁用 / 不支持 WebGL —— 给人话而不是黑屏 */
-  const _h = document.getElementById('hud');
-  if (_h) _h.textContent = '此浏览器无法创建 WebGL 画布，请换 Chrome/Safari 或检查「硬件加速」设置';
-  throw err;
-}
-/* 触屏设备：DPR 上限压到 1.5，阴影初始就降到 1024 + PCF。
-   为什么按设备分档而不是一刀切：这个场景的瓶颈**只在每像素**（几何 39 drawcall / 9.7k 面、
-   JS 每帧 0.2ms 都不是问题），而像素成本在桌面上完全测不出来 —— 桌面单帧 1.0ms、
-   连 PCFSoft 换 Basic 都只省 0.2ms。到了手机上 2x DPR + 2048² PCFSoft 正好把中端机
-   压到 30fps 以下。1.5x 在 390pt 宽的屏幕上看不出差别，像素量直接少 44%。
-   想要桌面画质：链接加 `?q=high`。 */
 const TOUCH = (() => {
   /* ?touch=1 / ?touch=0 用来强制指定 —— 真机不好验的时候可以在桌面浏览器里
      模拟「手机档」，也方便对比两档画质差多少。 */
@@ -271,8 +256,32 @@ const TOUCH = (() => {
   try { return matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0; }
   catch (_) { return false; }
 })();
-const DPR_CAP = TOUCH ? 1.5 : 2;
-renderer.setPixelRatio(Math.min(devicePixelRatio, DPR_CAP));
+
+/* v2.20：DPR 上限两端统一 2。
+   v2.19 把触屏压到 1.5，理由是「390pt 宽看不出差别，像素少 44%」—— 结论错了：
+   这块棋盘的核心信息是地块名（3D 贴图字），像素一砍字就先糊，用户直接反馈
+   「清晰度降低太多，字都看不清」。1.5 → 2 多 78% 像素，代价从 MSAA 和阴影精度里出，
+   不再动分辨率。真机仍嫌卡时 perfTick 会降到档 2，那里保底 1.5。 */
+const DPR_CAP = 2;
+const DPR_BASE = Math.min(devicePixelRatio || 1, DPR_CAP);
+
+let renderer;
+try {
+  /* v2.20：像素够密时关 MSAA，把省下的带宽还给分辨率。
+     v2.19 反着来的 —— 保 MSAA、砍 DPR 到 1.5，于是几何平滑了、地块名却糊成一团。
+     这块棋盘上最要紧的信息是「字」，2x DPR 下锯齿几乎看不出来，所以顺序必须是
+     先保 DPR、再舍 MSAA。但 DPR<2 的老安卓机没有这个底气：像素本来稀疏，再关 AA
+     就是满屏阶梯边 —— 那类设备保持 MSAA，宁可少留点余量。
+     注意 antialias 只在构造时生效，运行期改不了。 */
+  const AA = !(TOUCH && DPR_BASE >= 2);
+  renderer = new T.WebGLRenderer({ canvas, antialias: AA, alpha: false });
+} catch (err) {
+  /* 手机上常见：浏览器禁用 / 不支持 WebGL —— 给人话而不是黑屏 */
+  const _h = document.getElementById('hud');
+  if (_h) _h.textContent = '此浏览器无法创建 WebGL 画布，请换 Chrome/Safari 或检查「硬件加速」设置';
+  throw err;
+}
+renderer.setPixelRatio(DPR_BASE);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = T.PCFSoftShadowMap;
 renderer.shadowMap.autoUpdate = false;          // 静态场景：只烘一次
@@ -409,18 +418,28 @@ layoutTiles();
    默认镜头在北侧（-z），所以近端北边 11 格正读，远端南边倒读、东西两侧侧躺 —— 真实棋盘就是这样。 */
 /* 图集单元尺寸 / 字体 / 字色都在契约 scene.nameText 里，syncScene() 已取出为 CELL_W 等 */
 function nameTexture() {
+  /* 图集尺寸按 GPU 纹理上限收口：契约现在是 512×176 × 8 列 = 4096 宽，
+     只有 maxTextureSize ≥4096 的设备吃得下。WebGL 规范最低只保证 2048，
+     所以低端机整体折半回退到 256×88 —— 宁可字软一点，也不能让 CanvasTexture
+     超限变成黑块。折半是**等比**的（宽高字号边距同时缩 0.5），字不会被拉扁。 */
+  const cap = renderer.capabilities.maxTextureSize || 2048;
+  const k = cap >= CELL_W * COLS ? 1 : 0.5;
+  const CW = Math.floor(CELL_W * k), CH = Math.floor(CELL_H * k);
+  const FS = Math.round(FONT_SIZE * k), FMIN = Math.round(FONT_MIN * k);
+  const FPAD = Math.round(FONT_PAD * k);
+
   const cv = document.createElement('canvas');
-  cv.width = CELL_W * COLS;
-  cv.height = CELL_H * Math.ceil(tiles.length / COLS);
+  cv.width = CW * COLS;
+  cv.height = CH * Math.ceil(tiles.length / COLS);
   const g = cv.getContext('2d');
   const FONT = FONT_NAME;
   const rects = [];
 
-  tiles.forEach((t, k) => {
-    const x0 = (k % COLS) * CELL_W, y0 = Math.floor(k / COLS) * CELL_H;
+  tiles.forEach((t, k2) => {
+    const x0 = (k2 % COLS) * CW, y0 = Math.floor(k2 / COLS) * CH;
     const base = t.data.g ? GROUPS[t.data.g] : BAND_NEUTRAL;
     g.fillStyle = base;
-    g.fillRect(x0, y0, CELL_W, CELL_H);
+    g.fillRect(x0, y0, CW, CH);
 
     const c = new T.Color(base);
     const lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
@@ -432,26 +451,28 @@ function nameTexture() {
     const longLen = Math.max(t.name.w, t.name.d);
     const sx = BAND_W / longLen;
 
-    let fs = FONT_SIZE;
+    let fs = FS;
     g.textAlign = 'center';
     g.textBaseline = 'middle';
     do { fs -= 2; g.font = `700 ${fs}px ${FONT}`; }
-    while (g.measureText(t.data.n).width > CELL_W - FONT_PAD && fs > FONT_MIN);
+    while (g.measureText(t.data.n).width > CW - FPAD && fs > FMIN);
     g.save();
-    g.translate(x0 + CELL_W / 2, y0 + CELL_H / 2 + 1);
+    g.translate(x0 + CW / 2, y0 + CH / 2 + k);
     g.scale(sx, 1);
     g.fillText(t.data.n, 0, 0);
     g.restore();
 
     rects.push({
-      u0: x0 / cv.width, u1: (x0 + CELL_W) / cv.width,
-      v0: 1 - (y0 + CELL_H) / cv.height, v1: 1 - y0 / cv.height
+      u0: x0 / cv.width, u1: (x0 + CW) / cv.width,
+      v0: 1 - (y0 + CH) / cv.height, v1: 1 - y0 / cv.height
     });
   });
 
   const tex = new T.CanvasTexture(cv);
   tex.colorSpace = T.SRGBColorSpace;
-  tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());   // 斜视时字不糊
+  /* 斜视时字不糊：取设备上限（多数 ≥16），比固定 8 明显更清 ——
+     地块名在倾斜镜头下是主要读字场景。 */
+  tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
   return { tex, rects };
 }
 
@@ -2215,9 +2236,9 @@ function applyCam() {
    声明放在 draw 之前：draw 在初始化阶段（resize / stat / 首帧）就会被调用，
    而 perfTick 要读这两个对象 —— 放在文件后段会撞 TDZ。详见 perfTick。 */
 const QUALITY = {
-  level: TOUCH ? 1 : 0,                       // 触屏从「档 1」起步（1024 影子 + DPR ≤1.5）
-  base: Math.min(devicePixelRatio, DPR_CAP),
-  ratio: Math.min(devicePixelRatio, DPR_CAP),
+  level: TOUCH ? 1 : 0,                       // 触屏从「档 1」起步（满 DPR + 1024 影子，清晰度不打折）
+  base: DPR_BASE,
+  ratio: DPR_BASE,
   gap: 0
 };
 const PERF = { on: true, win: [], cool: 0 };
@@ -3041,9 +3062,10 @@ addEventListener('resize', () => {
    就锁死了，进入对局真掉帧也不会自己降（用户实测「手机上一直卡、它却不降档」）。
    现在：
      · 在 draw() 里采真实帧时间戳（静止不画 = 没帧 = 没样本，天然只统计动画期间）；
-     · 攒够 18 个样本且跨度 ≥1.2s 才评估一次中位间隔；
+     · 窗口跨度 ≥1.2s 且样本 ≥3 个才评估一次中位间隔（样本少本身就是慢的证据）；
      · 中位 > 30ms（<33fps）降一档，降完冷却 4s，避免一路连降到最低档；
      · 只降不升 —— 帧率回升往往只是「这一刻画面里没东西在动」，升档会来回抖。
+   降档顺序（v2.20 调整）：先砍阴影采样，最后才动 DPR，且 DPR 保底 1.5。
    手动指定：?q=high 不监测 / ?q=low 直接降到档 2。
    调试口：__MPB.quality() 看当前档位与最近一次实测帧间隔。 */
 
@@ -3051,9 +3073,16 @@ function setQuality(level) {
   level = Math.min(2, Math.max(0, level));
   if (level === QUALITY.level) return;         // 同档重复调用不用重编材质
   QUALITY.level = level;
-  QUALITY.ratio = level >= 2 ? 1 : (level === 1 ? Math.min(1.5, QUALITY.base) : QUALITY.base);
+  /* v2.20 档位语义重排 —— 分辨率是最后才动的旋钮：
+       档 0  满 DPR + 2048² PCFSoft      （桌面默认）
+       档 1  满 DPR + 1024² PCF          （触屏默认：清晰度不变，省阴影采样）
+       档 2  DPR 保底 1.5 + 1024² PCF    （真卡时兜底；v2.19 这里砍到 1.0，像素只剩 1/4）
+     每档只降一档，冷却 4s，且只降不升。 */
+  QUALITY.ratio = level >= 2
+    ? Math.min(QUALITY.base, Math.max(1.5, QUALITY.base * 0.75))
+    : QUALITY.base;
   renderer.setPixelRatio(QUALITY.ratio);
-  if (level >= 2) {
+  if (level >= 1) {                            // 任一降档都先把影子降下来（每像素 9 采样 → 4）
     dir.shadow.mapSize.set(1024, 1024);
     if (dir.shadow.map) { dir.shadow.map.dispose(); dir.shadow.map = null; }
     renderer.shadowMap.type = T.PCFShadowMap;
