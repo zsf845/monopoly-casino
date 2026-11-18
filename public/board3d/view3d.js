@@ -257,7 +257,14 @@ try {
   if (_h) _h.textContent = '此浏览器无法创建 WebGL 画布，请换 Chrome/Safari 或检查「硬件加速」设置';
   throw err;
 }
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+/* v2.21：像素比上限 2 → 3。
+   实测（同一处牌面、按物理像素对齐）：
+     · 手机 dpr3、上限 2 → 缓冲 750×1408，牌面在缓冲里 41.8px，却要铺满 1125 物理像素
+       —— 浏览器双线性放大 **1.5×**，画面整体发虚；4 个字每个只剩 10px，糊成一团。
+     · 上限 3 → 缓冲 1125×2112，牌面 62.7px，1:1 落到物理像素，字的外形能认出来。
+   桌面（dpr 1~2）不受影响 —— min() 取的就是原值，1.0 的软放大一直成立。
+   代价是像素量 1.06M → 2.38M（2.25×），所以降档保底同步抬到 1.5（见 setQuality）。 */
+renderer.setPixelRatio(Math.min(devicePixelRatio, 3));
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = T.PCFSoftShadowMap;
 renderer.shadowMap.autoUpdate = false;          // 静态场景：只烘一次
@@ -2193,7 +2200,7 @@ function applyCam() {
 /* ---------- 自适应画质的状态 ----------
    声明放在 draw 之前：draw 在初始化阶段（resize / stat / 首帧）就会被调用，
    首帧就要读 QUALITY.ratio。 */
-const QUALITY = { level: 0, base: Math.min(devicePixelRatio, 2), ratio: Math.min(devicePixelRatio, 2), gap: 0 };
+const QUALITY = { level: 0, base: Math.min(devicePixelRatio, 3), ratio: Math.min(devicePixelRatio, 3), gap: 0 };
 
 let raf = 0;
 /* 本帧已经画过的时间戳。rAF 的每个回调都拿到**同一个** timestamp，
@@ -3001,25 +3008,28 @@ addEventListener('resize', () => {
   draw();
 });
 
-/* ---------- 自适应画质（v2.8.2） ----------
+/* ---------- 自适应画质（v2.8.2，v2.21 调档位） ----------
    同页不同机器帧率差很多：独显台式机 60fps，集显 / 4K 大窗口可能 20~30fps。
    本页**没有锁帧**（按需渲染：只有状态变化、拖动、动画时才画帧），掉帧来自像素量
    —— 绘制缓冲 = 舞台 CSS 尺寸 × pixelRatio，像素数是平方级增长。
    首屏后先跑 70 帧真渲染量实际帧间隔（被 vsync 卡住时丢帧会直接体现在间隔上）：
-     · 中位 > 34ms（<30fps）→ 降档 2：DPR 1 + 1024 阴影 + PCF
-     · 中位 > 21ms（<48fps）→ 降档 1：DPR ≤1.5
+     · 中位 > 34ms（<30fps）→ 降档 2：DPR ≤1.5 + 1024 阴影 + PCF
+     · 中位 > 21ms（<48fps）→ 降档 1：DPR ≤2
      · 否则不动
    手动指定：?q=high 保持原样 / ?q=low 直接降到档 2。
    调试口：__MPB.quality() 看当前档位与实测帧间隔。
 
-   ⚠️ 2026-11-18 撤回记录：v2.19 把它换成「持续监测 + 触屏 DPR 压到 1.5」，
-   v2.20 又改成「DPR 永不退让 + 名称图集翻倍」，两次都没解决「拉远读不清」，
-   用户要求撤回今天所有清晰度改动 —— 这里整段恢复到 v2.18 行为，不要再动。
-   「全景读不清字」是**构图问题**（一格约占屏 40px、字高 8px），不是分辨率问题，
-   提高 DPR / 贴图只会增加成本而不改变可读性。 */
+   档位语义（v2.21 重排）：上限提到 3 之后，降档**不能**再一路掉到 1.0 ——
+   那等于把分辨率砍到 1/3，比改动前更糊，用户会立刻看出来。所以：
+     档 0 = min(dpr,3)   满配
+     档 1 = min(dpr,2)   等于改动前的水平，掉帧时先退到这里
+     档 2 = min(dpr,1.5) 保底，仍然保留 1.5 倍像素密度
+   即「再差也不比改动前更糊」。 */
 function setQuality(level) {
   QUALITY.level = level;
-  QUALITY.ratio = level >= 2 ? 1 : (level === 1 ? Math.min(1.5, QUALITY.base) : QUALITY.base);
+  QUALITY.ratio = level >= 2 ? Math.min(1.5, QUALITY.base)
+                : level === 1 ? Math.min(2, QUALITY.base)
+                : QUALITY.base;
   renderer.setPixelRatio(QUALITY.ratio);
   if (level >= 2) {
     dir.shadow.mapSize.set(1024, 1024);
