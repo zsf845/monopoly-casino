@@ -32,6 +32,8 @@
   .mini-btn{padding:6px 11px;border-radius:9px;border:1px solid var(--line);background:var(--panel-2);
     color:#cfe0f5;font-size:12px;cursor:pointer;white-space:nowrap}
   .mini-btn:active{background:rgba(40,70,110,.9)}
+  /* 自由视角点亮态：用的是「正在这个模式里」的语义，不是按下态 */
+  .mini-btn.on{background:rgba(56,120,190,.34);border-color:rgba(96,165,250,.6);color:#eaf3ff}
 
   #layout{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:268px minmax(0,1fr);
     gap:12px;padding:12px}
@@ -148,7 +150,7 @@
     </div>
     <div class="tb-right">
       <span id="tbLog"></span>
-      <button id="btnReset" class="mini-btn">复位视角</button>
+      <button id="btnFree" class="mini-btn" title="镜头跟随中 · 点击切到自由视角">自由视角</button>
     </div>
   </header>
 
@@ -209,11 +211,50 @@ window.__MPB_START = true;               // 自诊断标记：模块脚本已开
 
 /* 渲染层全部在 view3d.js 里，与 2D 对局页共用同一份代码；
    本页只保留观战 UI（顶栏 / 玩家面板 / 操作栏提示）与 socket 订阅。 */
-import { B3D, tiles, BOARD, GROUPS } from './view3d.js?v=23';
+import { B3D, tiles, BOARD, GROUPS } from './view3d.js?v=24';
 
 const __MPB = window.__MPB;                    // 引擎调试口（本页 UI 也靠它取状态）
 const hud = document.getElementById('hud');
 B3D.mount(document.getElementById('stage'));   // 观战页用自己布局里的 #stage 当画布容器
+
+/* ============================================================
+   10.0 镜头：默认跟随当前行动玩家（v2.22）
+   观战页原先从不调 setFollow —— 镜头永远停在全景不动，看对局像「画面卡死」。
+   现在：进场就开跟随，并把「我是谁」设成**当前行动玩家** —— 观战者没有自己的
+   棋子，镜头要跟的是这一刻在动的那个人。换手时收镜、投骰后推到棋子、走格逐格
+   跟拍，三拍叙事与对局页完全一致（引擎本来就按 CAM.me 走这套逻辑）。
+   顶栏「自由视角」= 退出跟随后自己拖着看，再点一下恢复跟随。
+   ============================================================ */
+let freeView = false;
+const btnFree = document.getElementById('btnFree');
+function paintFree() {
+  if (!btnFree) return;
+  btnFree.classList.toggle('on', freeView);
+  btnFree.title = freeView ? '自由视角 · 点击恢复镜头跟随' : '镜头跟随中 · 点击切到自由视角';
+}
+if (btnFree) {
+  btnFree.onclick = () => {
+    freeView = !freeView;
+    /* keepPose：退出跟随时**不要**顺手把镜头拽回全景 —— 玩家要在当前机位接着看。
+       恢复跟随时走引擎默认（没在聚焦就平滑回全景等下一次投骰）。 */
+    B3D.setFollow(!freeView, { keepPose: true });
+    paintFree();
+  };
+}
+B3D.setFollow(true);            // 观战页默认跟随
+paintFree();
+
+/* 跟随谁：当前行动玩家。拿不到（大厅 / 已结束 / 全员出局）就把我设为 null，
+   镜头自己停在原地 —— 不要留一个已经不在场上的人当焦点。 */
+let watchPid = null;
+function setWatch(s) {
+  const live = s && s.phase && s.phase !== 'lobby' && s.phase !== 'ended';
+  const p = (live && s.players && s.turnIndex >= 0) ? s.players[s.turnIndex] : null;
+  const pid = (p && !p.out && !p.bankrupt) ? p.id : null;
+  if (pid === watchPid) return;
+  watchPid = pid;
+  B3D.setMe(pid);
+}
 
 /* ============================================================
    10.1 顶栏（照搬 2D #topbar 的 tb-logo / tb-chip）
@@ -394,6 +435,7 @@ if (ROOM_ID) {
     });
   });
   sock.on('state', (s) => {
+    setWatch(s);                                    // 换手就换跟随目标（镜头三拍在引擎里）
     __MPB.setState(s);
     window.__B3.lastRaw = s;                        // 验证用：收到的服务端原快照
     window.__B3.lastStateAt = Date.now();

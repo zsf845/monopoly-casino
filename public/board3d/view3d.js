@@ -2558,7 +2558,9 @@ const CUE = { read: 640, beat: 180 };
 const CAM_FLY_MAX = 640;                 // camTweenTo 的时长上限，估算到位时刻时用
 
 const CAM = {
-  follow: false,        // 宿主开关（顶栏 🎥），默认关；进入 3D 时由宿主打开
+  follow: false,        // 宿主开关，默认关；进 3D 时由宿主打开
+                        //   · 2D 对局页：🌐 进入 3D 就开（顶栏 🎥 可关）
+                        //   · 观战页（v2.22）：进来就开，跟当前行动玩家；顶栏「自由视角」可关
   me: null,             // 本地玩家 id（宿主 setMe 注入）；null = 不知道是谁，全程不动镜头
   focusPid: null,       // 正在聚焦的玩家：投骰落定后设成自己，交回合清掉
   extraRoll: false,     // 本轮掷出双数、还能再掷一次 → 落格后回默认等下一次投骰
@@ -2905,8 +2907,13 @@ function camManual() {
   if (CAM.diceTimer) { clearTimeout(CAM.diceTimer); CAM.diceTimer = 0; }
 }
 
-function setFollow(on) {
+/* 跟随开关。opts.keepPose（v2.22）：
+   默认行为是「关掉时平滑回全景」（宿主切回 2D / 关跟随都该收镜）；
+   但玩家点「自由视角」时不该顺手把镜头拽回全景 —— 他要在**当前机位**接着看，
+   所以那边传 { keepPose: true }：只停自动运镜，位姿原地不动。 */
+function setFollow(on, opts) {
   const v = !!on;
+  const keepPose = !!(opts && opts.keepPose);
   if (v === CAM.follow) return;
   CAM.follow = v;
   CAM.key = '';
@@ -2914,9 +2921,11 @@ function setFollow(on) {
     CAM.gen++;
     CAM.focusPid = null;
     CAM.extraRoll = false;
+    CAM.holdPid = null;
     CAM.holdUntil = 0;
     CAM.tw = null;
-    CAM.backHome = true;                     // 关掉时平滑回全景，别把镜头丢在半路
+    CAM.arriveAt = 0;                        // 不跟了就别再拦棋子的起步
+    CAM.backHome = !keepPose;                // keepPose：停在原地，把方向盘交给玩家
   } else {
     CAM.backHome = false;
     CAM.pausedUntil = 0;
