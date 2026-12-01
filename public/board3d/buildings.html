@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101621">
+<link rel="icon" href="data:,">
+<title>地产大亨 · 建筑全盘预览</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;color:#f3f1eb;background:#101621;font-variant-numeric:tabular-nums}
+html,body{height:100%;margin:0}
+body{height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr) auto;overflow:hidden}
+header,footer{z-index:1;background:#111923}
+.wrap{width:min(100%,850px);margin:auto;padding-inline:max(16px,env(safe-area-inset-left)) max(16px,env(safe-area-inset-right))}
+header{border-bottom:1px solid #2b3543}
+header .wrap{display:flex;justify-content:space-between;align-items:center;gap:10px;padding-block:calc(11px + env(safe-area-inset-top)) 11px}
+h1{font-size:clamp(16px,2.2vw,20px);font-weight:650;letter-spacing:.035em;margin:0}
+h1 span{color:#a9b3c0;font-size:.76em;font-weight:450;letter-spacing:.03em;margin-left:8px}
+#loaded{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:#cfdae4;white-space:nowrap}
+#loaded::before{content:"";width:6px;height:6px;border-radius:50%;background:#b99d71}
+#loaded[data-ready=true]::before{background:#6dc8b4}
+#stage{position:relative;overflow:hidden;min-width:0;min-height:0;background:#111823}
+#cv{display:block;width:100%;height:100%;touch-action:none}
+.tools{position:absolute;right:max(12px,env(safe-area-inset-right));top:10px;display:flex;align-items:center;gap:7px}
+button{appearance:none;touch-action:manipulation;cursor:pointer;font:inherit;font-weight:550;color:#e0e5e8;border:1px solid #3e4a59;background:#202a36;border-radius:9px;min-height:44px;padding:0 13px}
+button:focus-visible{outline:2px solid #f2cf94;outline-offset:2px}
+button:disabled{cursor:default;opacity:.53}
+.tools button{background:#16202de8;color:#d4dce4;font-size:13px}
+#focus{position:absolute;left:max(14px,env(safe-area-inset-left));top:12px;pointer-events:none;background:#14202ee8;border-left:3px solid var(--swatch,#dcb578);border-radius:4px;padding:7px 11px;line-height:1.5;font-size:12px;max-width:65%;color:#e8e5df}
+footer{border-top:1px solid #34404d}
+footer .wrap{padding-block:12px max(12px,env(safe-area-inset-bottom));display:grid;gap:9px}
+.caption,.readout{display:flex;align-items:baseline;justify-content:space-between;gap:9px}
+.caption strong{font-size:14px;letter-spacing:.05em}.caption span{font-size:12px;color:#bcad96}
+.levels{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px}
+.levels button{font-size:15px;min-width:0;white-space:nowrap}
+.levels button[aria-pressed=true]{background:#e9c48b;color:#272118;border-color:#ebce9e}
+.readout{align-items:center;min-height:44px}.readout p{margin:0;font-size:12px;color:#d7dfe7;line-height:1.55}
+#metrics{color:#99aaba;display:flex;gap:0 5px;flex-wrap:wrap}#metrics span{white-space:nowrap}#metrics span+span::before{content:"· ";color:#728392}.readout button{font-size:13px;flex:none}
+@media(max-width:420px){.readout{min-height:58px}}@media(max-width:360px){.readout{min-height:75px}}
+[hidden]{display:none!important}
+@media(min-width:760px) and (min-height:620px){footer .wrap{grid-template-columns:1fr 1fr;column-gap:34px;padding-block:14px}.caption{grid-column:1}.levels{grid-row:2}.readout{grid-column:2;grid-row:1/3}}
+@media(orientation:landscape) and (max-height:600px){
+body{grid-template-rows:minmax(0,1fr) auto}header{position:absolute;left:0;top:0;border:0;background:#111923de;border-radius:0 0 9px 0}header .wrap{padding-block:6px;gap:16px}h1{font-size:14px}h1 span{display:none}
+footer .wrap{display:grid;grid-template-columns:minmax(230px,.9fr) minmax(215px,1fr);align-items:center;gap:0 16px;padding-block:4px max(4px,env(safe-area-inset-bottom))}.caption{display:none}.levels{gap:4px}.levels button{font-size:13px;padding:0 4px}.readout p{font-size:11px}.readout button{font-size:12px;padding:0 8px}.tools{top:5px}.tools button{min-height:44px}#focus{top:35px}}
+</style>
+</head>
+<body data-building-preview>
+<header><div class="wrap"><h1>地产大亨<span>建筑全盘预览</span></h1><output id="loaded">正在准备棋盘</output></div></header>
+<main id="stage" aria-label="可旋转的三维棋盘">
+  <canvas id="cv" aria-label="八地段地产棋盘"></canvas>
+  <output id="focus" hidden></output>
+  <div class="tools"><button id="reset" type="button">全盘复位</button></div>
+</main>
+<footer><div class="wrap">
+  <div class="caption"><strong>建筑等级</strong><span id="level-name">单栋低宅</span></div>
+  <div class="levels" role="group" aria-label="全盘建筑等级">
+    <button data-level="1" aria-pressed="true">1 级</button><button data-level="2" aria-pressed="false">2 级</button>
+    <button data-level="3" aria-pressed="false">3 级</button><button data-level="4" aria-pressed="false">4 级</button>
+    <button data-level="5" aria-pressed="false">5 级</button>
+  </div>
+  <div class="readout"><div><p id="result" role="status">正在载入建筑…</p><p id="metrics"><span></span><span></span><span></span><span></span></p></div>
+    <button id="retry" hidden>重试加载</button><button id="run" disabled>测 10 秒</button></div>
+</div></footer>
+<noscript>请在启用 JavaScript 的浏览器中打开。</noscript>
+<script src="./model-contract.js?v=31"></script>
+<script type="module" src="./building-preview.js"></script>
+</body></html>

@@ -151,6 +151,7 @@
     </div>
     <div class="tb-right">
       <span id="tbLog"></span>
+      <a id="buildingPreviewLink" class="mini-btn" href="./buildings.html" style="text-decoration:none" hidden>建筑预览</a>
       <button id="btnFree" class="mini-btn" title="镜头跟随中 · 点击切到自由视角">自由视角</button>
     </div>
   </header>
@@ -174,7 +175,7 @@
 </div>
 
 <!-- 模型契约：普通 script，挂到 globalThis.MP3DModels -->
-<script src="./model-contract.js?v=30"></script>
+<script src="./model-contract.js?v=31"></script>
 <!-- 客户端探针：把启动/崩溃信息上报到 /api/clientlog（手机排查用） -->
 <script src="./probe.js"></script>
 <!-- socket.io 客户端由本服务（server.js）自动提供；无 room 参数时页面保持 demo 预览 -->
@@ -212,7 +213,7 @@ window.__MPB_START = true;               // 自诊断标记：模块脚本已开
 
 /* 渲染层全部在 view3d.js 里，与 2D 对局页共用同一份代码；
    本页只保留观战 UI（顶栏 / 玩家面板 / 操作栏提示）与 socket 订阅。 */
-import { B3D, tiles, BOARD, GROUPS } from './view3d.js?v=25';
+import { B3D, tiles, BOARD, GROUPS } from './view3d.js?v=26';
 
 const __MPB = window.__MPB;                    // 引擎调试口（本页 UI 也靠它取状态）
 const hud = document.getElementById('hud');
@@ -421,6 +422,7 @@ function renderUI(s) {
 }
 
 const ROOM_ID = new URLSearchParams(location.search).get('room');
+document.getElementById('buildingPreviewLink').hidden = !!ROOM_ID;
 /* 测试钩子：paintInfo 是旧名，保留为 renderUI 的别名，老脚本还能用 */
 window.__B3 = { socket: null, lastRaw: null, lastStateAt: 0, renderUI, paintInfo: renderUI };
 

@@ -77,9 +77,28 @@
     color: '#c98f5a', castShadow: true,
     replaceWith: '精致小屋 / 8 街区基调变体'
   });
-  define('district.brown.1', {
-    label: '老城一级 · 石巷小院', src: './assets/old-town-l1.glb',
-    size: [0.750, 0.358, 0.54375], crownHeight: 0.346, castShadow: true
+  // Signed-off district art, in level order. Twin houses and towers share a single footprint.
+  var districts = [
+    ['brown', '老城', '01', [['石巷小院', 0.357784], ['双院连宅', 0.325994], ['挑廊街楼', 0.611080], ['对巷阁楼', 0.579631], ['天井旅馆', 0.536797]]],
+    ['lightblue', '丝路', '02', [['砂岩小舍', 0.285938], ['双坊合院', 0.269744], ['风廊街楼', 0.545881], ['双庭叠楼', 0.520312], ['驿庭旅馆', 0.546733]]],
+    ['pink', '东北', '03', [['红砖工舍', 0.366279], ['并排工坊', 0.333986], ['高窗公寓', 0.626187], ['双座厂楼', 0.582306], ['厂庭旅馆', 0.627051]]],
+    ['orange', '中原', '04', [['柱廊小宅', 0.271960], ['双门街坊', 0.255767], ['方窗街楼', 0.531903], ['双楼连廊', 0.506335], ['叠檐宾馆', 0.532756]]],
+    ['red', '西南', '05', [['架脚坡屋', 0.359543], ['错台双宅', 0.335903], ['山阶叠楼', 0.610127], ['坡桥双楼', 0.585210], ['层台山居旅馆', 0.573899]]],
+    ['yellow', '江城', '06', [['曲檐水舍', 0.301120], ['双榭水院', 0.284823], ['弧檐水楼', 0.561017], ['双楼水廊', 0.535390], ['水庭旅馆', 0.561893]]],
+    ['green', '湾区', '07', [['海玻小筑', 0.265653], ['双翼花园宅', 0.249460], ['遮阳台楼', 0.525597], ['双座光庭', 0.500028], ['海湾花园酒店', 0.526449]]],
+    ['darkblue', '一线', '08', [['竖纹石邸', 0.278864], ['双门联邸', 0.262670], ['束柱公寓', 0.538807], ['双座都会楼', 0.513239], ['退台都会酒店', 0.539659]]],
+  ];
+  districts.forEach(function (district) {
+    district[3].forEach(function (asset, index) {
+      var level = index + 1;
+      var originalTown = district[0] === 'brown' && level === 1;
+      define('district.' + district[0] + '.' + level, {
+        label: district[1] + ' · ' + asset[0],
+        src: originalTown ? './assets/old-town-l1.glb' : './assets/districts/' + district[2] + '-l' + level + '.glb',
+        size: [0.750, asset[1], 0.54375],
+        crownHeight: originalTown ? 0.346 : asset[1], castShadow: true
+      });
+    });
   });
   define('house.mid', {
     label: '中高层楼',

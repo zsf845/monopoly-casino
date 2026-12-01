@@ -14,7 +14,7 @@
    调试口沿用 window.__MPB（headless 验收脚本都靠它）。
    ============================================================ */
 import * as T from './vendor/three.module.min.js';
-import { districtAsset } from './district-assets.js';
+import { districtAsset, retainDistrictAssets } from './district-assets.js';
 
 const M = globalThis.MP3DModels;
 if (!M) throw new Error('model-contract.js 未加载（view3d.js 之前要先引 model-contract.js）');
@@ -160,6 +160,11 @@ function seedState(seed) {
 // 对局及指定房间的观战页等待首份快照，避免预先显示演示建筑、下载用不到的地区模型。
 const liveBoard = !!document.getElementById('board3dView') || !!new URLSearchParams(location.search).get('room');
 let ST = liveBoard ? normalizeState(null) : seedState(DEMO_SEED);
+if (!liveBoard && document.body.hasAttribute('data-building-preview')) {
+  BOARD.forEach((tile, i) => {
+    if (tile.g) ST.board[i] = { ...EMPTY_CELL, houses: 1 };
+  });
+}
 const cellOf = (i) => ST.board[i] || EMPTY_CELL;
 /* 格子类型决定 houses 的语义：property 是房子，railroad/utility 是扩能/扩容 */
 const tileKind = (t) => t.data.k || (t.data.g ? 'property' : 'other');
@@ -624,8 +629,13 @@ function visibleBuilding(st) {
     ? M.Models.get('house', st.tier) : desc;
 }
 
+let pendingDistrictFrame = 0;
 function refreshDistrictArt() {
-  if (GROW.raf) { requestAnimationFrame(refreshDistrictArt); return; }
+  if (!pendingDistrictFrame) pendingDistrictFrame = requestAnimationFrame(refreshLoadedDistricts);
+}
+function refreshLoadedDistricts() {
+  if (GROW.raf) { pendingDistrictFrame = requestAnimationFrame(refreshLoadedDistricts); return; }
+  pendingDistrictFrame = 0;
   // Resolve against the latest state: the plot may have upgraded while loading.
   growMark();
   buildHouses();
@@ -643,6 +653,14 @@ function buildHouses() {
     if (!m.userData.sharedDistrictArt) { m.geometry.dispose(); m.material.dispose(); }
   }
   houseMeshes.length = 0;
+
+  const requested = new Set();
+  for (const t of tiles) {
+    const key = buildingState(t).key;
+    const src = key && M.Models.get(key).src;
+    if (src) requested.add(src);
+  }
+  retainDistrictAssets(requested);
 
   const buckets = new Map();                     // 同款地区模型跨地块合批
   for (const t of tiles) {

@@ -36,24 +36,33 @@ ok('模型资源只有 3 个房子档位，不随 houses 增加', () => {
   assert.strictEqual(M.TIERS.length, 3);
 });
 
-ok('桂林与丽江只在老城一级共用小院，抵达二级时恢复双屋规则', () => {
+ok('22 个地产格按八地段和五级共享 40 个单地块模型', () => {
+  const fs = require('fs');
+  const path = require('path');
   const { BOARD } = require('../src/board');
   const live = require('../public/board3d/model-contract');
   for (const contract of [M, live]) {
-    const town = BOARD.filter(t => t.group === 'brown');
-    assert.deepStrictEqual(town.map(t => t.name), ['桂林', '丽江']);
-    for (const tile of town) {
-      const first = contract.modelsFor(1, 2, tile.type, tile.group);
-      assert.strictEqual(first.key, 'district.brown.1');
-      assert.strictEqual(first.count, 1);
-      assert.strictEqual(first.crown, 2);
-      assert.ok(contract.Models.get(first.key).src.endsWith('.glb'));
-      for (const level of [0, 2, 3, 4, 5]) {
-        assert.deepStrictEqual(contract.modelsFor(level, 0, tile.type, tile.group), contract.modelsFor(level));
+    const lots = BOARD.filter(t => t.type === 'property');
+    const sources = new Set();
+    assert.strictEqual(lots.length, 22);
+    for (const tile of lots) {
+      assert.deepStrictEqual(contract.modelsFor(0, 2, tile.type, tile.group), contract.modelsFor(0, 2));
+      for (let level = 1; level <= 5; level++) {
+        const state = contract.modelsFor(level, 2, tile.type, tile.group);
+        assert.strictEqual(state.key, 'district.' + tile.group + '.' + level);
+        assert.strictEqual(state.count, 1);
+        assert.strictEqual(state.crown, 2);
+        const desc = contract.Models.get(state.key);
+        assert.strictEqual(desc.size[0], .75);
+        assert.strictEqual(desc.size[2], .54375);
+        assert.ok(fs.existsSync(path.resolve(__dirname, '../public/board3d', desc.src)), desc.src);
+        sources.add(desc.src);
       }
     }
-    assert.strictEqual(contract.modelsFor(1, 0, 'property', 'lightblue').key, 'house.low');
+    assert.strictEqual(sources.size, 40);
+    assert.strictEqual(contract.modelsFor(1, 0, 'property', 'unknown').key, 'house.low');
     assert.strictEqual(contract.modelsFor(1, 0, 'railroad', 'brown').key, 'station');
+    assert.strictEqual(contract.modelsFor(2, 0, 'utility', 'green').count, 2);
   }
 });
 
