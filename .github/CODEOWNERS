@@ -1,0 +1,5 @@
+# 全仓库默认由 @zsf845 审核
+* @zsf845
+
+# 本文件自己也由 @zsf845 把关，防止被改掉 owner
+/.github/CODEOWNERS @zsf845
