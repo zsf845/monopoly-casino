@@ -588,7 +588,7 @@ async function ensure3D() {
   if (!v3Loading) {
     v3Loading = (async () => {
       await loadScriptOnce('/board3d/model-contract.js?v=31');
-      V3 = await import('/board3d/view3d.js?v=28');
+      V3 = await import('/board3d/view3d.js?v=29');
       V3.B3D.mount(document.getElementById('board3dView'));
       V3.B3D.setMe(myId);        // 镜头只服务本地玩家：别人回合不切视角
       /* 3D 里点地块 → 直接走 2D 的 clickTile：买地 / 盖房 / 抵押 / 游乐场进桌

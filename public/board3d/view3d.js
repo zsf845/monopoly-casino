@@ -164,8 +164,9 @@ const liveBoard = !!document.getElementById('board3dView') || !!new URLSearchPar
 const buildingPreview = document.body.hasAttribute('data-building-preview');
 let ST = liveBoard || buildingPreview ? normalizeState(null) : seedState(DEMO_SEED);
 if (!liveBoard && buildingPreview) {
+  const level = new URLSearchParams(location.search).get('level') === '0' ? 0 : 1;
   BOARD.forEach((tile, i) => {
-    if (tile.g) ST.board[i] = { ...EMPTY_CELL, houses: 1 };
+    if (tile.g) ST.board[i] = { ...EMPTY_CELL, houses: level };
   });
 }
 const cellOf = (i) => ST.board[i] || EMPTY_CELL;
@@ -1355,6 +1356,7 @@ function rebuildRoads() {
 }
 
 /* ---------- 5.4 棋子：位置直接读 state.players[].pos，停在自家门口的路上 ---------- */
+const parkWalkway = .604; // 西北角园内步道中心到格心的距离
 
 /* 路网锚点：直路中心线（4.79）上的落点。四边是直角，拐角点 = (±4.79, ±4.79)。
    S3 的走格动画沿这条直角环插值；关掉泊位时棋子也退回这里。 */
@@ -1363,6 +1365,7 @@ function trackAnchor(i) {
   const c = ROAD_C();
   const s = outSign(t);
   if (t.data.t === 'corner') {
+    if (i === 20 && !legacyBody.visible) return { x: t.cx + parkWalkway, z: t.cz + parkWalkway, tx: 1, tz: 0 };
     const sx = t.cx > 0 ? 1 : -1, sz = t.cz > 0 ? 1 : -1;
     return { x: sx * c, z: sz * c, tx: 1, tz: 0 };
   }
@@ -1384,6 +1387,12 @@ function berthPoint(i) {
   const c = ROAD_C();
   const s = outSign(t);
   if (t.data.t === 'corner') {
+    if (i === 20 && !legacyBody.visible) {
+      // 两列棋子沿乐园东、南两侧的步道停靠，转角留空接通两条街。
+      const slots = [-.608,-.278,.052,.382].map(dz => ({ dx:parkWalkway, dz }))
+        .concat([-.603,-.283,.037,.357].map(dx => ({ dx, dz:parkWalkway })));
+      return { x:t.cx, z:t.cz, y:TILE_TOP + SC.berth.yOffset, slots, on:'tile' };
+    }
     /* v2.8 角格：格心立拐角小景（0.76²），棋子站「内偏带」——
        先沿内 x 边排 standPerRow 枚，满了换内 z 边（L 形），最多 8 个座位，
        全部落在 1.55² 格内（standOff 0.58 + 棋子半径 0.15 < 0.775）。 */
@@ -2376,7 +2385,7 @@ let drag = null;
    全部合成 1 个 InstancedMesh，**不进 scene**：0 drawcall、不参与渲染与阴影，
    只喂给 Raycaster；取最近的命中 = 视觉上最靠前的物体，遮挡关系天然正确。
    ⚠ 地物柱必须按真实占地铺，不能铺满整格：铺满会让楼旁空地「抢」走后面那格的点击。 */
-const PICK_CAP = tiles.length * 2 + 7;         // 正式设施的地标冠层另占较窄的一盒
+const PICK_CAP = tiles.length * 2 + 8;         // 七处设施的冠层及乐园入口
 const PICK_RC = new T.Raycaster();
 const PICK_NDC = new T.Vector2();
 const pickMesh = new T.InstancedMesh(new T.BoxGeometry(1, 1, 1), new T.MeshBasicMaterial(), PICK_CAP);
@@ -2425,16 +2434,17 @@ function occupiedBox(t) {
 }
 
 function pushFacilityPick(site) {
-  const { min, max } = site.art.bounds;
-  pushPickBox((min.x + max.x) / 2, (min.z + max.z) / 2,
-    max.x - min.x, max.y - min.y, max.z - min.z, min.y, site.index);
+  for (const { min, max } of site.art.pickBounds) {
+    pushPickBox((min.x + max.x) / 2, (min.z + max.z) / 2,
+      max.x - min.x, max.y - min.y, max.z - min.z, min.y, site.index);
+  }
   const levels = M.crownLayers(cellOf(site.index).landmark, { base: false });
   if (!levels.length) return;
   const low = Math.min(...levels.map(l => l.y - l.size[1] / 2));
   const high = Math.max(...levels.map(l => l.y + l.size[1] / 2));
   const width = Math.max(...levels.map(l => l.size[0]));
   const depth = Math.max(...levels.map(l => l.size[2]));
-  pushPickBox(site.anchor[0], site.anchor[2], width, high - low, depth, max.y + low, site.index);
+  pushPickBox(site.anchor[0], site.anchor[2], width, high - low, depth, site.art.bounds.max.y + low, site.index);
 }
 
 function buildPick() {

@@ -1,4 +1,4 @@
-import { Box3, Group } from './vendor/three.module.min.js';
+import { Box3, Group, Vector3 } from './vendor/three.module.min.js';
 import { embeddedGlb, loadGlb } from './glb-assets.js';
 
 // M02 installation coordinates in Three.js. The approved models face local +Z.
@@ -9,7 +9,7 @@ const sites = [
     sourceHash: 'a622482846ce1a525593acd48106c65d56fd7fc84254c998d7f9e20d1d998028' },
   { index: 15, id: 'JH-B', name: '晶筒月台', anchor: [-5.391875, .629, 0], yaw: Math.PI / 2, height: .322,
     sourceHash: '970fe3e985224a8af3a8949e3f0484c34a86d3fe83958fb37cbed0b69627d061' },
-  { index: 20, id: 'P1', name: '海月摩天轮', anchor: [-5.275, .610, -5.275], yaw: 0, height: .837,
+  { index: 20, id: 'P1', name: '海月摩天轮', anchor: [-5.275, .610, -5.275], yaw: 0, height: 1.1996,
     sourceHash: '069ab3105d9722e2c604403edf933258e17bc50e46423f5696d4f420427f886f' },
   { index: 25, id: 'LH-C', name: '信号塔月台', anchor: [0, .629, -5.391875], yaw: 0, height: .519,
     sourceHash: 'f590363f57c90dc02a21a218bb0daa1ba27b2442b795186eb0eff07c39db347c' },
@@ -33,6 +33,10 @@ async function readFacility(site, anisotropy) {
   root.rotation.y = site.yaw;
   const bounds = new Box3().setFromObject(root, true);
   if (bounds.isEmpty()) throw Error('公共设施缺少几何 · ' + site.id);
+  // The full-tile promenade is handled by the ordinary tile hit. Only the
+  // wheel and its entrance furnishings project above it.
+  const pickBounds = root.userData.pickVolumes?.map(([min, max]) =>
+    new Box3(new Vector3(...min), new Vector3(...max)).applyMatrix4(root.matrixWorld)) || [bounds];
   const tones = new Map();
   root.traverse(node => {
     if (!node.isMesh) return;
@@ -45,7 +49,7 @@ async function readFacility(site, anisotropy) {
       if (material.map) material.map.anisotropy = Math.min(anisotropy, 8);
     }
   });
-  return { root, bounds, tones, mortgaged: false };
+  return { root, bounds, pickBounds, tones, mortgaged: false };
 }
 
 export function shadeFacility(site, mortgaged) {
