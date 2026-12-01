@@ -37,7 +37,7 @@ footer .wrap{padding-block:12px max(12px,env(safe-area-inset-bottom));display:gr
 .levels button[aria-pressed=true]{background:#85e0e5;color:#10242e;border-color:#b8f0f0}
 .readout{align-items:center;min-height:44px}.readout p{margin:0;font-size:12px;color:#d7dfe7;line-height:1.55}
 #metrics{color:#99aaba;display:flex;gap:0 5px;flex-wrap:wrap}#metrics span{white-space:nowrap}#metrics span+span::before{content:"· ";color:#728392}.readout button{font-size:13px;flex:none}
-@media(max-width:420px){.readout{min-height:58px}}@media(max-width:360px){.readout{min-height:75px}}
+@media(max-width:420px){.readout{min-height:58px}}@media(max-width:360px){.readout{min-height:75px}h1 span{display:none}}
 [hidden]{display:none!important}
 @media(min-width:760px) and (min-height:620px){footer .wrap{grid-template-columns:1fr 1fr;column-gap:34px;padding-block:14px}.caption{grid-column:1}.levels{grid-row:2}.readout{grid-column:2;grid-row:1/3}}
 @media(orientation:landscape) and (max-height:600px){
@@ -48,7 +48,7 @@ footer .wrap{display:grid;grid-template-columns:minmax(230px,.9fr) minmax(215px,
 <body data-building-preview>
 <header><div class="wrap"><h1>湾区光城<span>地产大亨 · 全盘预览</span></h1><output id="loaded">正在准备棋盘</output></div></header>
 <main id="stage" aria-label="可旋转的三维棋盘">
-  <canvas id="cv" aria-label="八地段地产棋盘"></canvas>
+  <canvas id="cv" aria-label="八地段地产与七项公共设施的三维棋盘"></canvas>
   <output id="focus" hidden></output>
   <div class="tools"><button id="reset" type="button">全盘复位</button></div>
 </main>

@@ -16,6 +16,7 @@
 import * as T from './vendor/three.module.min.js';
 import { districtAsset, retainDistrictAssets } from './district-assets.js';
 import { loadBoardBody } from './board-body.js';
+import { createFacilityLayer, shadeFacility } from './facility-assets.js';
 
 const M = globalThis.MP3DModels;
 if (!M) throw new Error('model-contract.js 未加载（view3d.js 之前要先引 model-contract.js）');
@@ -519,6 +520,13 @@ const houseMeshes = [];
 const houseUp = new T.Vector3(0, 1, 0);
 const facadeYaw = { S: 0, N: Math.PI, E: Math.PI / 2, W: -Math.PI / 2 };
 const districtAnisotropy = renderer.capabilities.getMaxAnisotropy();
+const facilities = createFacilityLayer(districtAnisotropy);
+const capacityMesh = new T.InstancedMesh(new T.BoxGeometry(.15, .032, .048),
+  new T.MeshBasicMaterial({ color: 0xffffff }), 6 * 3);
+capacityMesh.name = 'civic-capacity';
+capacityMesh.frustumCulled = false;
+capacityMesh.count = 0;
+layer.add(capacityMesh);
 /* 冠层按「形状」分批：同形状共用 1 个 InstancedMesh（默认全 cyl → 仍是 1 drawcall），
    换形状（torus / sphere / box…）只是多一批，层数再多也不涨。 */
 const crownMesh = { cur: null, list: [] };
@@ -595,11 +603,11 @@ function growMark() {
 }
 
 /* 收集一个待生长实例：e=1 时的矩阵参数（中心点 + 尺寸）*/
-function growAdd(mesh, k, x, y1, z, sx, sy, sz, yaw = 0) {
-  GROW.items.push({ mesh, k, x, y1, z, sx, sy, sz, yaw });
+function growAdd(mesh, k, x, y1, z, sx, sy, sz, yaw = 0, base = TILE_TOP) {
+  GROW.items.push({ mesh, k, x, y1, z, sx, sy, sz, yaw, base });
 }
 function growWrite(it, e) {
-  mtx.compose(vp.set(it.x, TILE_TOP + (it.y1 - TILE_TOP) * e, it.z),
+  mtx.compose(vp.set(it.x, it.base + (it.y1 - it.base) * e, it.z),
     qt.setFromAxisAngle(houseUp, it.yaw), vs.set(it.sx * e, it.sy * e, it.sz * e));
   it.mesh.setMatrixAt(it.k, mtx);
 }
@@ -634,25 +642,51 @@ function buildingState(t) {
 function visibleBuilding(st) {
   if (!st.key) return null;
   const desc = M.Models.get(st.key);
-  return desc.src && !districtAsset(desc, refreshDistrictArt, districtAnisotropy)
+  return desc.src && !districtAsset(desc, refreshBoardArt, districtAnisotropy)
     ? M.Models.get('house', st.tier) : desc;
 }
 
-let pendingDistrictFrame = 0;
-function refreshDistrictArt() {
-  if (!pendingDistrictFrame) pendingDistrictFrame = requestAnimationFrame(refreshLoadedDistricts);
+let pendingArtRefresh = null;
+function refreshBoardArt() {
+  if (pendingArtRefresh) return pendingArtRefresh;
+  pendingArtRefresh = new Promise(resolve => {
+    function apply() {
+      if (GROW.raf) { requestAnimationFrame(apply); return; }
+      // Use the latest snapshot and install the permanent art in the same frame
+      // that replaces its temporary upgrades, crowns and picking geometry.
+      facilities.installPending();
+      growMark();
+      buildHouses();
+      buildCrown();
+      buildPick();
+      growRun();
+      renderer.shadowMap.needsUpdate = true;
+      requestRender();
+      pendingArtRefresh = null;
+      resolve();
+    }
+    requestAnimationFrame(apply);
+  });
+  return pendingArtRefresh;
 }
-function refreshLoadedDistricts() {
-  if (GROW.raf) { pendingDistrictFrame = requestAnimationFrame(refreshLoadedDistricts); return; }
-  pendingDistrictFrame = 0;
-  // Resolve against the latest state: the plot may have upgraded while loading.
-  growMark();
-  buildHouses();
-  buildCrown();
-  buildPick();
-  growRun();
-  renderer.shadowMap.needsUpdate = true;
-  requestRender();
+
+function writeCapacity(t, site, count, first) {
+  // Local +Z points to the road. The clear strip between it and the installed
+  // model is 0.101875 wide. The marks stand on the original 0.610 tile panel.
+  const c = Math.cos(site.yaw), s = Math.sin(site.yaw);
+  const bottom = .610, y = bottom + .016;
+  col.set(t.data.k === 'railroad' ? '#ffce83' : '#70ded3');
+  if (cellOf(t.i).mortgaged) col.multiplyScalar(.62);
+  for (let k = 0; k < count; k++) {
+    const along = (k - (count - 1) / 2) * .188;
+    const x = site.anchor[0] + along * c + .290 * s;
+    const z = site.anchor[2] - along * s + .290 * c;
+    mtx.compose(vp.set(x, y, z), qt.setFromAxisAngle(houseUp, site.yaw), vs.set(1, 1, 1));
+    capacityMesh.setMatrixAt(first + k, mtx);
+    capacityMesh.setColorAt(first + k, col);
+    if (GROW.changed.has(t.i)) growAdd(capacityMesh, first + k, x, y, z, 1, 1, 1, site.yaw, bottom);
+  }
+  return first + count;
 }
 
 function buildHouses() {
@@ -672,8 +706,15 @@ function buildHouses() {
   retainDistrictAssets(requested);
 
   const buckets = new Map();                     // 同款地区模型跨地块合批
+  let capacities = 0;
   for (const t of tiles) {
     const st = buildingState(t);
+    const site = facilities.at(t.i);
+    if (site) {
+      shadeFacility(site, cellOf(t.i).mortgaged);
+      if (t.data.k && st.count) capacities = writeCapacity(t, site, st.count, capacities);
+      continue;
+    }
     if (!st.count) continue;
     const desc = visibleBuilding(st);
     const horiz = (t.side === 'N' || t.side === 'S');        // 南北边：长边沿 x
@@ -688,8 +729,13 @@ function buildHouses() {
     }
   }
 
+  capacityMesh.count = capacities;
+  capacityMesh.visible = capacities > 0;
+  capacityMesh.instanceMatrix.needsUpdate = true;
+  if (capacityMesh.instanceColor) capacityMesh.instanceColor.needsUpdate = true;
+
   for (const [desc, slots] of buckets) {
-    const art = desc.src && districtAsset(desc, refreshDistrictArt, districtAnisotropy);
+    const art = desc.src && districtAsset(desc, refreshBoardArt, districtAnisotropy);
     const parts = art ? [{ pos: [0, 0, 0], color: '#ffffff' }] : M.Models.partsOf(desc);
     for (const part of parts) {
       const mesh = new T.InstancedMesh(art ? art.geometry : partGeo(part), art ? art.material : instMat(), slots.length);
@@ -729,6 +775,19 @@ function buildHouses() {
   }
 }
 
+function crownFooting(t, st) {
+  const site = facilities.at(t.i);
+  if (site) {
+    const top = site.art.bounds.max.y;
+    return { x: site.anchor[0], z: site.anchor[2], top, growFrom: top, base: false };
+  }
+  const desc = visibleBuilding(st);
+  const sh = houseShift(t, desc ? desc.size[2] : .34);
+  return { x: t.cx + sh.dx, z: t.cz + sh.dz,
+    top: TILE_TOP + (desc ? (desc.crownHeight ?? desc.size[1]) : 0),
+    growFrom: TILE_TOP, base: st.crownBase };
+}
+
 /* 地标冠层：全部层级合成**一个** InstancedMesh（1 drawcall）。
    几何用一个单位柱（直径 1、高 1），每层的粗细/高度全靠实例缩放 ——
    所以「加一层」不增加 drawcall，层数上限 30 也不会炸。 */
@@ -740,14 +799,12 @@ function buildCrown() {
   for (const t of tiles) {
     const st = buildingState(t);
     if (!st.crown) continue;
-    const desc = visibleBuilding(st);
-    const dep = desc ? desc.size[2] : 0.34;                  // 空地只有基座（0.34 见方）
-    const top = TILE_TOP + (desc ? (desc.crownHeight ?? desc.size[1]) : 0);
-    const sh = houseShift(t, dep);                           // 楼移了，冠层必须跟着移
-    for (const L of M.crownLayers(st.crown, { base: st.crownBase })) {
+    const footing = crownFooting(t, st);
+    for (const L of M.crownLayers(st.crown, { base: footing.base })) {
       const key = `${L.geo}|${L.topRatio}|${L.seg}`;
       if (!groups.has(key)) groups.set(key, { geo: L.geo, tr: L.topRatio, seg: L.seg, items: [] });
-      groups.get(key).items.push({ ti: t.i, x: t.cx + sh.dx, z: t.cz + sh.dz, y: top + L.y, size: L.size, color: L.color });
+      groups.get(key).items.push({ ti: t.i, x: footing.x, z: footing.z,
+        y: footing.top + L.y, size: L.size, color: L.color, growFrom: footing.growFrom });
     }
   }
 
@@ -758,10 +815,10 @@ function buildCrown() {
     g.items.forEach((it, k) => {
       const grow = GROW.changed.has(it.ti);
       const e = grow ? 0.001 : 1;
-      mtx.compose(vp.set(it.x, TILE_TOP + (it.y - TILE_TOP) * e, it.z),
+      mtx.compose(vp.set(it.x, it.growFrom + (it.y - it.growFrom) * e, it.z),
         qt.identity(), vs.set(it.size[0] * e, it.size[1] * e, it.size[2] * e));
       mesh.setMatrixAt(k, mtx);
-      if (grow) growAdd(mesh, k, it.x, it.y, it.z, it.size[0], it.size[1], it.size[2]);
+      if (grow) growAdd(mesh, k, it.x, it.y, it.z, it.size[0], it.size[1], it.size[2], 0, it.growFrom);
       mesh.setColorAt(k, col.set(it.color));
     });
     mesh.instanceColor.needsUpdate = true;
@@ -2319,7 +2376,7 @@ let drag = null;
    全部合成 1 个 InstancedMesh，**不进 scene**：0 drawcall、不参与渲染与阴影，
    只喂给 Raycaster；取最近的命中 = 视觉上最靠前的物体，遮挡关系天然正确。
    ⚠ 地物柱必须按真实占地铺，不能铺满整格：铺满会让楼旁空地「抢」走后面那格的点击。 */
-const PICK_CAP = tiles.length * 2;
+const PICK_CAP = tiles.length * 2 + 7;         // 正式设施的地标冠层另占较窄的一盒
 const PICK_RC = new T.Raycaster();
 const PICK_NDC = new T.Vector2();
 const pickMesh = new T.InstancedMesh(new T.BoxGeometry(1, 1, 1), new T.MeshBasicMaterial(), PICK_CAP);
@@ -2367,10 +2424,25 @@ function occupiedBox(t) {
   };
 }
 
+function pushFacilityPick(site) {
+  const { min, max } = site.art.bounds;
+  pushPickBox((min.x + max.x) / 2, (min.z + max.z) / 2,
+    max.x - min.x, max.y - min.y, max.z - min.z, min.y, site.index);
+  const levels = M.crownLayers(cellOf(site.index).landmark, { base: false });
+  if (!levels.length) return;
+  const low = Math.min(...levels.map(l => l.y - l.size[1] / 2));
+  const high = Math.max(...levels.map(l => l.y + l.size[1] / 2));
+  const width = Math.max(...levels.map(l => l.size[0]));
+  const depth = Math.max(...levels.map(l => l.size[2]));
+  pushPickBox(site.anchor[0], site.anchor[2], width, high - low, depth, max.y + low, site.index);
+}
+
 function buildPick() {
   pickN = 0;
   for (const t of tiles) {
     pushPickBox(t.cx, t.cz, t.w - 0.02, TH, t.d - 0.02, Y0, t.i);   // 地块本体
+    const site = facilities.at(t.i);
+    if (site) { pushFacilityPick(site); continue; }
     const b = occupiedBox(t);
     if (b) pushPickBox(b.x, b.z, b.w, b.h, b.d, TILE_TOP - 0.02, t.i);
   }
@@ -2453,7 +2525,6 @@ function panBy(dx, dy) {
    双指捏合会另外把 tap 作废（否则松开时会把刚缩放到的那一格当成点击）。 */
 const TAP_SLOP = 9, TAP_MS = 450;
 let tap = null;
-let pinchAt = 0;
 
 /* 触屏没有「悬停」这个概念：手指不按在屏幕上就不会有 pointermove，所以悬停预览只在
    有鼠标（hover + 精细指针）的设备上开。手机上若也走这条路，会变成「手指滑到哪就
@@ -2465,12 +2536,10 @@ const HOVER_OK = matchMedia('(hover: hover) and (pointer: fine)').matches;
    UI 上（底部动作栏、顶栏），el 收不到它，pinch 也就不成立，于是先落的那根手指被当成
    一次正常点击 → 弹出地块详情；被手势打断时 drag 会被清空，后续 pointermove 又走悬停分支，
    手指滑到哪格就点亮哪格，看起来像「一下高亮了好多地块」。
-   解法：只在 window 上看「有没有非主指针落下」（不用计数器 —— 漏一次 pointerup 就永久失衡），
-   记下时刻，抬起时按时间窗作废。 */
-let multiAt = 0;                       // 最近一次出现第二根手指的时刻
+   第二根手指在任意位置落下时，使当前轻点失效。新的独立轻点从下一次按下重新判断。 */
 let cancelAt = 0;                      // 最近一次被手势打断的时刻（打断后 500ms 内不做悬停）
 addEventListener('pointerdown', e => {
-  if (!e.isPrimary) { multiAt = performance.now(); tap = null; }   // 多指手势：本次一律不算点击
+  if (!e.isPrimary) tap = null;
 }, true);
 
 el.addEventListener('pointerdown', e => {
@@ -2496,11 +2565,11 @@ el.addEventListener('pointermove', e => {
 });
 addEventListener('pointerup', e => {
   const t = tap;
-  tap = null; drag = null;
-  if (!t || t.id !== e.pointerId || e.button !== 0) return;              // 右键是平移，不算点击
-  if (performance.now() - multiAt < 400) return;                        // 刚有多指落下 → 手势，不是点击
+  drag = null;
+  if (!t || t.id !== e.pointerId) return;
+  tap = null;
+  if (e.button !== 0) return;                                           // 右键是平移，不算点击
   if (t.moved > TAP_SLOP || performance.now() - t.t > TAP_MS) return;   // 这是拖动，不是点击
-  if (performance.now() - pinchAt < 350) return;                        // 刚捏合完，别误触
   if (typeof onTileClick !== 'function') return;                        // 观战页没注入 → 保持只读
   const i = pickTile(e.clientX, e.clientY);
   if (i < 0) return;
@@ -2549,7 +2618,9 @@ el.addEventListener('touchmove', e => {
   pinch = { d, mx, my };
   requestRender();
 }, { passive: false });
-addEventListener('touchend', () => { pinch = null; pinchAt = performance.now(); });
+function endPinch(e) { if (e.touches.length < 2) pinch = null; }
+addEventListener('touchend', endPinch);
+addEventListener('touchcancel', endPinch);
 el.addEventListener('dblclick', e => { e.preventDefault(); resetView(); });
 /* 复位按钮是 3D 调试页的 DOM；2D 对局页里没有，缺省跳过 */
 {
@@ -3332,7 +3403,7 @@ window.__MPB = {
              houses: c.houses, landmark: c.landmark, mortgaged: c.mortgaged,
              cx: t.cx, cz: t.cz, side: t.side, w: t.w, d: t.d,
              tier: st.tier, count: st.count, crown: st.crown,
-             crownUnits: st.crown ? M.crownLayers(st.crown, { base: st.crownBase }).length : 0 };
+             crownUnits: st.crown ? M.crownLayers(st.crown, { base: !facilities.at(t.i) && st.crownBase }).length : 0 };
   })
 };
 
@@ -3391,6 +3462,7 @@ let lastStateJson = '';
 const B3D = {
   mount, unmount, resize, syncDice, applyFx,
   bodyStatus: () => bodyStatus, retryBody: ensureBoardBody, calibrate: autoQuality,
+  facilitiesInfo: facilities.info, retryFacilities,
   setState: (s) => {
     let key = '';
     try { key = s ? JSON.stringify(s) : ''; } catch (e) { key = ''; }
@@ -3560,20 +3632,34 @@ function useEditableLayout() {
   showProceduralBody();
 }
 
+function loadFacilityModels() {
+  return facilities.load(() => {
+    if (!editingLayout) return refreshBoardArt();
+    facilities.installPending();                 // 可编辑棋盘仍显示其自己的角景与扩能件
+  });
+}
+
+function retryFacilities() {
+  if (authoredBody) return loadFacilityModels();
+  return ensureBoardBody().then(() => authoredBody && loadFacilityModels());
+}
+
 function ensureBoardBody() {
   if (bodyRequest) return bodyRequest;
   bodyStatus = 'loading';
   bodyRequest = loadBoardBody(tiles,districtAnisotropy).then(({board,anchors}) => {
     authoredBody = board;
+    board.add(facilities.group);
     scene.add(board);
     board.visible = !editingLayout;
     if (!editingLayout) {
       legacyBody.visible = false;
       mountingPoints = anchors;
       buildDiceSet();
-      refreshDistrictArt();
+      refreshBoardArt();
     }
     bodyStatus = 'ready';
+    loadFacilityModels();
     requestRender();
   }).catch(error => {
     bodyStatus = 'error'; bodyRequest = null;
