@@ -1,4 +1,5 @@
 import { Float32BufferAttribute } from './vendor/three.module.min.js';
+import { loadGlb } from './glb-assets.js';
 
 // A city borrows one shared mesh and atlas. Keep the current snapshot pinned,
 // then keep a small, byte-limited cache for players going back an upgrade.
@@ -12,13 +13,8 @@ let clock = 0;
 export function setDistrictSourceReader(reader) { readEmbedded = reader; }
 
 async function loadDistrict(desc, anisotropy) {
-  const [{ GLTFLoader }, { MeshoptDecoder }] = await Promise.all([
-    import('./vendor/gltf-loader.min.js'), import('./vendor/meshopt_decoder.module.js')
-  ]);
-  const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
   const bytes = readEmbedded && readEmbedded(desc.key);
-  const { scene } = bytes ? await loader.parseAsync(bytes, '') :
-    await loader.loadAsync(new URL(desc.src, import.meta.url).href);
+  const { scene } = await loadGlb(bytes ? null : new URL(desc.src, import.meta.url).href, bytes);
   scene.updateMatrixWorld(true);
   const meshes = [];
   scene.traverse(child => { if (child.isMesh) meshes.push(child); });

@@ -1,19 +1,16 @@
 import { setDistrictSourceReader, districtStatus, retryDistrictAssets } from './district-assets.js';
+import { embeddedGlb } from './glb-assets.js';
 
 const el = id => document.getElementById(id);
 if (document.querySelector('script[data-district]')) {
   setDistrictSourceReader(key => {
-    const asset = el(key);
-    if (!asset) throw new Error('缺少内嵌建筑 ' + key);
-    const text = asset.textContent;
-    if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(text).buffer;
-    const raw = atob(text), bytes = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-    return bytes.buffer;
+    const bytes = embeddedGlb(key);
+    if (!bytes) throw new Error('缺少内嵌建筑 ' + key);
+    return bytes;
   });
 }
 
-import('./view3d.js?v=26').then(start).catch(error => {
+import('./view3d.js?v=27').then(start).catch(error => {
   el('loaded').textContent = '棋盘未启动';
   el('result').textContent = '请用支持 WebGL 2 的浏览器打开此文件。';
   console.error('[board3d] 建筑预览启动失败', error);
@@ -29,7 +26,7 @@ function start({ B3D: board, tiles, GROUPS, renderer }) {
   const buttons = [...document.querySelectorAll('[data-level]')];
   const hint = '轻点地产看近景 · 单指旋转，双指缩放';
   let level = 1, selected = null, benchmark = null, animation = 0, message = '';
-  let lastFrame = -1, recent = [], calibrated = false;
+  let lastFrame = -1, recent = [], calibrated = false, calibrationStarted = false;
 
   board.mount(stage);
   board.camFreeze();
@@ -37,7 +34,7 @@ function start({ B3D: board, tiles, GROUPS, renderer }) {
     board.cam.fov = degrees;
     board.cam.updateProjectionMatrix();
   }
-  const overviewYaw = .27;
+  const overviewYaw = .41;
   function overview(az = overviewYaw) {
     const aspect = stage.clientWidth / Math.max(1,stage.clientHeight);
     const elv = aspect < 1 ? 1.00 : aspect > 2 ? .70 : .77;
@@ -114,7 +111,10 @@ function start({ B3D: board, tiles, GROUPS, renderer }) {
     if (!tiles[index]?.data.g) return;
     stop(); selected = tiles[index]; reframe(); update();
   };
-  retry.onclick = () => { retryDistrictAssets(); update(); };
+  retry.onclick = () => {
+    if (board.bodyStatus()==='error') board.retryBody();
+    retryDistrictAssets(); update();
+  };
 
   window.__FPS_MARK = () => {
     const id = document.timeline?.currentTime ?? performance.now();
@@ -167,15 +167,21 @@ function start({ B3D: board, tiles, GROUPS, renderer }) {
       return n + (mesh?.userData.sharedDistrictArt ? mesh.count : 0);
     },0);
     const errors = keys.filter(k => districtStatus(models.get(k)) === 'error').length;
-    const ready = count === lotTiles.length;
+    const body = board.bodyStatus();
+    const ready = body === 'ready' && count === lotTiles.length;
+    if (ready && !calibrationStarted) {
+      calibrationStarted = true;
+      board.calibrate();
+    }
     const quality = window.__MPB.quality();
     calibrated ||= quality.gap > 0 || /[?&]q=(high|low)/.test(location.search);
     loaded.textContent = count+' / '+lotTiles.length+' 地产';
     loaded.dataset.ready = String(ready);
-    retry.hidden = errors === 0;
-    run.hidden = !!errors; run.disabled = !ready || !calibrated;
+    retry.hidden = !errors && body !== 'error';
+    run.hidden = !retry.hidden; run.disabled = !ready || !calibrated;
     if (benchmark) result.textContent = level+' 级全盘转动测试 · 剩余 '+Math.max(1,Math.ceil((benchmark.end-now)/1000))+' 秒';
-    else result.textContent = errors ? errors+' 款建筑加载失败' : !ready ? '正在载入 '+level+' 级建筑…' :
+    else result.textContent = body === 'error' ? '棋盘本体加载失败' : body === 'loading' ? '正在载入湾区光城棋盘…' :
+      errors ? errors+' 款建筑加载失败' : !ready ? '正在载入 '+level+' 级建筑…' :
       !calibrated ? '正在校准设备画质…' : message || (selected ? '单指旋转看四面 · 双指缩放' : hint);
     recent = recent.filter(t => t > now-1000);
     const activity = recent.length && now-recent.at(-1)<440 ? recent.length+' FPS' : '静止';

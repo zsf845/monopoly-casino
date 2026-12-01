@@ -15,6 +15,7 @@
    ============================================================ */
 import * as T from './vendor/three.module.min.js';
 import { districtAsset, retainDistrictAssets } from './district-assets.js';
+import { loadBoardBody } from './board-body.js';
 
 const M = globalThis.MP3DModels;
 if (!M) throw new Error('model-contract.js 未加载（view3d.js 之前要先引 model-contract.js）');
@@ -159,8 +160,9 @@ function seedState(seed) {
 
 // 对局及指定房间的观战页等待首份快照，避免预先显示演示建筑、下载用不到的地区模型。
 const liveBoard = !!document.getElementById('board3dView') || !!new URLSearchParams(location.search).get('room');
-let ST = liveBoard ? normalizeState(null) : seedState(DEMO_SEED);
-if (!liveBoard && document.body.hasAttribute('data-building-preview')) {
+const buildingPreview = document.body.hasAttribute('data-building-preview');
+let ST = liveBoard || buildingPreview ? normalizeState(null) : seedState(DEMO_SEED);
+if (!liveBoard && buildingPreview) {
   BOARD.forEach((tile, i) => {
     if (tile.g) ST.board[i] = { ...EMPTY_CELL, houses: 1 };
   });
@@ -282,6 +284,10 @@ const BG = '#070b12';
 const scene = new T.Scene();
 scene.background = new T.Color(BG);
 scene.fog = new T.Fog(BG, 30, 70);
+const legacyBody = new T.Group();
+legacyBody.visible = false;
+scene.add(legacyBody);
+let bodyStatus = 'loading', bodyRequest, mountingPoints, authoredBody, editingLayout = false;
 
 scene.add(new T.HemisphereLight(0xbcd4ff, 0x0d1420, 0.85));
 
@@ -316,13 +322,13 @@ const table = new T.Mesh(new T.PlaneGeometry(80, 80),
 table.rotation.x = -Math.PI / 2;
 table.position.y = -0.012;
 table.receiveShadow = true;
-scene.add(table);
+legacyBody.add(table);
 
 const base = new T.Mesh(new T.BoxGeometry(W + 0.55, Y0, W + 0.55),
   [mEdge, mEdge, mBase, mBase, mEdge, mEdge]);
 base.position.y = Y0 / 2;          /* 顶面 = Y0：地块底面正好落在 Y0，不再悬空出一道缝 */
 base.receiveShadow = true;
-scene.add(base);
+legacyBody.add(base);
 
 /* 中央区：三层。人行道（浅）→ 环形跑道（深）→ 中央广场（中）
    跑道为什么必须在中央空地：房子建在格心（地标可独占整格），棋子若也站格心必然穿模。
@@ -332,7 +338,7 @@ const inner = new T.Mesh(new T.PlaneGeometry(10.2, 10.2),
 inner.rotation.x = -Math.PI / 2;
 inner.position.y = Y0 + SC.plaza.innerLift;
 inner.receiveShadow = true;
-scene.add(inner);
+legacyBody.add(inner);
 
 /* ============================================================
    5. 40 格 + 建筑 / 地标冠层 / 归属条（桶式实例化合批）
@@ -357,12 +363,12 @@ const tiles = BOARD.map((d, i) => ({ ...tileRect(i), data: d, i }));
    从内到外是「沥青 → 建筑 → 门牌」，卡片像挂在街尾的招牌，不再被楼挡住。 */
 const bodies = new T.InstancedMesh(new T.BoxGeometry(1, TH, 1), TILE_MAT, 40);
 bodies.castShadow = bodies.receiveShadow = true;
-layer.add(bodies);
+legacyBody.add(bodies);
 
 const BAND_MAT = new T.MeshStandardMaterial({ color: '#ffffff', roughness: .6, metalness: .04 });
 const bands = new T.InstancedMesh(new T.BoxGeometry(1, 1, 1), BAND_MAT, tiles.length);
 bands.receiveShadow = true;
-layer.add(bands);
+legacyBody.add(bands);
 
 /* 名称卡矩形：长边贴地块长边，短边贴**棋盘外沿**（中心半径 5.83，外沿 5.97）。
    角落格（1.55²）比普通格宽，卡片跟着放长，否则四个角看起来像贴了张小标签；
@@ -452,8 +458,9 @@ function nameTexture() {
 let nameMesh = null;
 
 function buildNames() {
+  if (!legacyBody.visible) return;
   if (nameMesh) {
-    layer.remove(nameMesh);
+    legacyBody.remove(nameMesh);
     nameMesh.geometry.dispose();
     nameMesh.material.map.dispose();
     nameMesh.material.dispose();
@@ -497,7 +504,7 @@ function buildNames() {
 
   /* 不透明：底色已经烧进图集，和色带盒的顶面完全重合 → 不做透明排序，也不吃光照 */
   nameMesh = new T.Mesh(geo, new T.MeshBasicMaterial({ map: tex }));
-  layer.add(nameMesh);
+  legacyBody.add(nameMesh);
 }
 buildNames();
 
@@ -555,6 +562,8 @@ function unitGeo(geo, topRatio, seg) {
    所以不能统一按格心位移 —— 按「前脸对齐」反推中心，靠路那一面才是一条整齐的街。
    冠层必须用同一档进深跟着移，否则会飘在楼顶外沿。 */
 function houseShift(t, depth) {
+  const anchor = mountingPoints?.get(t.i);
+  if (anchor && Math.abs(depth-.54375)<.0001) return {dx:anchor[0]-t.cx,dz:anchor[2]-t.cz};
   const d = (FRONT() + depth / 2) - (HALF - depthOf(t) / 2);
   const s = outSign(t);
   const horiz = (t.side === 'N' || t.side === 'S');
@@ -705,6 +714,11 @@ function buildHouses() {
         /* 抵押格的建筑一起压暗：只铺地面封条、楼还是锃亮的，会读成「地上有灰」而不是
            「这块被查封了」。乘系数而不是换色，楼的高光/阴影层次还在。 */
         col.set(part.color === 'self' ? '#ffffff' : part.color);
+        if (art) {
+          const light = Math.max(0,Math.min(1,.5+.060*gx-.023*gz));
+          col.r *= .80+.16*light;
+          col.g *= .96-.15*light;
+        }
         if (cellOf(s.t.i).mortgaged) col.multiplyScalar(0.62);
         mesh.setColorAt(k, col);
       });
@@ -1077,7 +1091,8 @@ function cornerUnitGeo(geo, seg) {
 }
 
 function buildCorners() {
-  for (const m of cornerMeshes) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }
+  if (!legacyBody.visible) return;
+  for (const m of cornerMeshes) { legacyBody.remove(m); m.geometry.dispose(); m.material.dispose(); }
   cornerMeshes.length = 0;
 
   const yBase = TILE_TOP + SC.berth.yOffset;
@@ -1115,7 +1130,7 @@ function buildCorners() {
     });
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-    scene.add(mesh);
+    legacyBody.add(mesh);
     cornerMeshes.push(mesh);
   }
 }
@@ -1220,7 +1235,8 @@ const roadMeshes = [];
 let plazaMesh = null;
 
 function rebuildRoads() {
-  for (const m of roadMeshes) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }
+  if (!legacyBody.visible) return;
+  for (const m of roadMeshes) { legacyBody.remove(m); m.geometry.dispose(); m.material.dispose(); }
   roadMeshes.length = 0;
 
   const L = ROAD.straightTiles * U;      // 9.00；半长 4.50 == INNER，正好止于角格内侧面
@@ -1258,13 +1274,13 @@ function rebuildRoads() {
     mesh.setColorAt(k, col.set(it.color));
   });
   mesh.instanceColor.needsUpdate = true;
-  scene.add(mesh);
+  legacyBody.add(mesh);
   roadMeshes.push(mesh);
 
   /* 中央广场：铺满 ±4.50（与地块内侧面严丝合缝），只比地块顶面低 14mm ——
      两者齐平之后，「路穿过地块 → 到拐角中断 → 中央广场」才是同一块地坪。 */
   if (plazaMesh) {
-    scene.remove(plazaMesh);
+    legacyBody.remove(plazaMesh);
     plazaMesh.geometry.dispose();
     if (plazaMesh.material.map) plazaMesh.material.map.dispose();
     plazaMesh.material.dispose();
@@ -1276,7 +1292,7 @@ function rebuildRoads() {
   plazaMesh.rotation.x = -Math.PI / 2;
   plazaMesh.position.y = TILE_TOP + SC.plaza.yOffset;   // 与地块顶面几乎齐平，只差 5mm
   plazaMesh.receiveShadow = true;
-  scene.add(plazaMesh);
+  legacyBody.add(plazaMesh);
 
   renderer.shadowMap.needsUpdate = true;
 }
@@ -2040,11 +2056,12 @@ function dieMaterial(v, d) {
 const DIE_FACE_ORDER = [3, 4, 1, 6, 2, 5];
 
 const diceGroup = new T.Group();
+diceGroup.name = 'Gameplay dice';
 scene.add(diceGroup);
 const dieObjs = [];
 let DICE = null, TRAY = null, diceSig = '';
 
-const plazaFaceY = () => TILE_TOP + SC.plaza.yOffset;   // 广场铺装面 = 骰盘落地基准
+const plazaFaceY = () => legacyBody.visible ? TILE_TOP + SC.plaza.yOffset : .767 - TRAY.yOffset - TRAY.deckY;
 
 function clearDiceGroup() {
   for (const c of [...diceGroup.children]) {
@@ -2070,9 +2087,10 @@ function layoutDice() {
 }
 
 function buildDiceSet() {
+  if (buildingPreview) return;
   DICE = M.Models.get('dice');
   TRAY = M.Models.get('diceTray');
-  const sig = JSON.stringify([DICE, TRAY, TILE_TOP, SC.plaza.yOffset]);
+  const sig = JSON.stringify([DICE, TRAY, TILE_TOP, SC.plaza.yOffset, legacyBody.visible]);
   if (sig === diceSig && dieObjs.length) { layoutDice(); return; }
 
   const keepQ = dieObjs.map((d) => d.quaternion.clone());   // 重建不重置上一掷的朝向
@@ -2082,7 +2100,7 @@ function buildDiceSet() {
   const base = plazaFaceY();
 
   /* ---- 骰盘：按 parts 逐个摆；rot 由 part 自带（torus 要横放） ---- */
-  for (const part of M.Models.partsOf(TRAY)) {
+  for (const part of (legacyBody.visible ? M.Models.partsOf(TRAY) : [])) {
     const mesh = new T.Mesh(partGeo(part), new T.MeshStandardMaterial({
       color: part.color || '#ffffff',
       roughness: part.roughness == null ? TRAY.roughness : part.roughness,
@@ -2321,6 +2339,7 @@ function pushPickBox(x, z, w, h, d, yBot, tileIdx) {
 function occupiedBox(t) {
   const ck = CORNER_MODEL[t.i];
   if (ck) {
+    if (!legacyBody.visible) return null;
     const m = M.Models.get(ck);
     return { x: t.cx, z: t.cz, w: m.size[0], d: m.size[2], h: m.size[1] };
   }
@@ -3116,7 +3135,8 @@ function autoQuality() {
     const now = performance.now();
     if (last) gaps.push(now - last);
     last = now;
-    renderer.shadowMap.needsUpdate = true;
+    // Static lighting and cached shadows are what the phone draws while orbiting.
+    if (!buildingPreview) renderer.shadowMap.needsUpdate = true;
     applyCam(); renderer.render(scene, cam);
     if (n < 70) { requestAnimationFrame(step); return; }
     gaps.sort((a, b) => a - b);
@@ -3223,6 +3243,7 @@ window.__MPB = {
      __MPB.setRoad({width:.62,color:'#2f3a49'}) / __MPB.setScene({band:{inset:.12}})
      旧口 setRoad({bandInset}) 仍可用，内部映射到 scene.band.inset。 */
   setRoad: (patch) => {
+    useEditableLayout();
     const p = { ...(patch || {}) };
     if (p.bandInset != null) {
       M.Models.register('scene', { band: { inset: p.bandInset } });
@@ -3235,13 +3256,14 @@ window.__MPB = {
   road: () => ({ ...ROAD, bandInset: SC.band.inset,
                  inR: +ROAD_IN().toFixed(3), outR: +ROAD_OUT().toFixed(3),
                  bandR: +BAND_C().toFixed(3), front: +FRONT().toFixed(3) }),
-  setScene: (patch) => { M.Models.register('scene', patch || {}); relayout(); return { ...M.Models.get('scene') }; },
+  setScene: (patch) => { useEditableLayout(); M.Models.register('scene', patch || {}); relayout(); return { ...M.Models.get('scene') }; },
   /* 注意别叫 scene —— 上面 __MPB.scene 是 Three.js 场景对象，同名会把它覆盖掉 */
   sceneCfg: () => JSON.parse(JSON.stringify(M.Models.get('scene'))),
   trackCfg: () => ({ ...M.Models.get('track') }),
   /* 换模型验收：setModel('crown', {ring:{...}}) 只重建模型；
      setModel('track'|'scene', ...) 是场景参数，必须整盘重排。 */
   setModel: (key, patch) => {
+    if (key === 'track' || key === 'scene' || key === 'diceTray' || key.startsWith('corner.')) useEditableLayout();
     M.Models.register(key, patch);
     (key === 'track' || key === 'scene') ? relayout() : rebuildAll();
   },
@@ -3335,7 +3357,7 @@ function mount(el) {
   resize();
   renderer.shadowMap.needsUpdate = true;
   draw();
-  if (!mounted) { mounted = true; autoQuality(); }   // 首屏后自测 70 帧，掉帧自动降档
+  if (!mounted) { mounted = true; if (!buildingPreview) autoQuality(); }
   return canvas;
 }
 
@@ -3368,6 +3390,7 @@ let lastStateJson = '';
 
 const B3D = {
   mount, unmount, resize, syncDice, applyFx,
+  bodyStatus: () => bodyStatus, retryBody: ensureBoardBody, calibrate: autoQuality,
   setState: (s) => {
     let key = '';
     try { key = s ? JSON.stringify(s) : ''; } catch (e) { key = ''; }
@@ -3522,6 +3545,45 @@ const B3D = {
   set onTileClick(fn) { onTileClick = typeof fn === 'function' ? fn : null; if (!onTileClick) highlight(-1); }
 };
 
+function showProceduralBody() {
+  legacyBody.visible = true;
+  if (authoredBody) authoredBody.visible = false;
+  mountingPoints = null;
+  buildNames(); rebuildRoads(); buildCorners(); buildDiceSet(); buildPick();
+  requestRender();
+}
+
+// The existing developer controls can still author a different road or corner layout.
+function useEditableLayout() {
+  if (editingLayout) return;
+  editingLayout = true;
+  showProceduralBody();
+}
+
+function ensureBoardBody() {
+  if (bodyRequest) return bodyRequest;
+  bodyStatus = 'loading';
+  bodyRequest = loadBoardBody(tiles,districtAnisotropy).then(({board,anchors}) => {
+    authoredBody = board;
+    scene.add(board);
+    board.visible = !editingLayout;
+    if (!editingLayout) {
+      legacyBody.visible = false;
+      mountingPoints = anchors;
+      buildDiceSet();
+      refreshDistrictArt();
+    }
+    bodyStatus = 'ready';
+    requestRender();
+  }).catch(error => {
+    bodyStatus = 'error'; bodyRequest = null;
+    if (!buildingPreview) showProceduralBody();
+    console.warn('[board3d] 棋盘本体加载失败',error);
+  });
+  return bodyRequest;
+}
+
+ensureBoardBody();
 window.B3D = B3D;
 export { B3D, tiles, BOARD, GROUPS, scene, cam, renderer, canvas, normalizeState };
 export default B3D;
