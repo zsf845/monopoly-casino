@@ -41,8 +41,7 @@
  *   底色更白、坑点更大更深、清漆更亮。渲染层按 face.red.values 识别红点面，
  *   契约只添字段，不动结构。
  *
- * 未覆盖：真正的 GLB / GLTF 资源（partGeo / unitGeo 里没有 `src` 分支，也没有 loader）。
- *         要上美术模型时，加一个 loader 分支即可，契约结构不用动。
+ * 地区美术按街区和精确房屋等级选取。src 使用相对 board3d 目录的 GLB 路径。
  *
  * 边界：本文件不碰 three.js / 世界坐标计算 / 材质实例 / 合批桶 / state。
  *       只给「参数与规则」，位置怎么算、实例怎么合批仍归渲染层。
@@ -77,6 +76,10 @@
     geo: 'box', size: [0.30, 0.32, 0.30],
     color: '#c98f5a', castShadow: true,
     replaceWith: '精致小屋 / 8 街区基调变体'
+  });
+  define('district.brown.1', {
+    label: '老城一级 · 石巷小院', src: './assets/old-town-l1.glb',
+    size: [0.750, 0.358, 0.54375], crownHeight: 0.346, castShadow: true
   });
   define('house.mid', {
     label: '中高层楼',
@@ -477,7 +480,7 @@
   function int(v) { return Math.trunc(Number(v) || 0); }
 
   // houses 0~5 → { tier, count, key }（v1 单参调用保持可用，landmark 默认 0）
-  function modelsFor(houses, landmark, kind) {
+  function modelsFor(houses, landmark, kind, district) {
     var k = kind || 'property';
     var maxH = LEVEL_MAX[k] == null ? 5 : LEVEL_MAX[k];
     var h = Math.max(0, Math.min(maxH, int(houses)));
@@ -489,6 +492,11 @@
         out.tier = TIERS[Math.ceil(h / 2) - 1];          // 1,2→low  3,4→mid  5→hotel
         out.count = h % 2 === 1 ? 1 : 2;                 // 奇数→1 个，偶数→2 个（hotel 只有 5 → 1 个）
         out.key = 'house.' + out.tier;
+        var localKey = 'district.' + district + '.' + h;
+        if (district && REGISTRY[localKey]) {
+          out.key = localKey;
+          out.count = 1;
+        }
       }
     } else if (h > 0) {
       /* 铁路 / 公用事业：等级 = 单元数量（扩能 / 扩容），不套房子三档 */

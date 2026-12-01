@@ -36,6 +36,27 @@ ok('模型资源只有 3 个房子档位，不随 houses 增加', () => {
   assert.strictEqual(M.TIERS.length, 3);
 });
 
+ok('桂林与丽江只在老城一级共用小院，抵达二级时恢复双屋规则', () => {
+  const { BOARD } = require('../src/board');
+  const live = require('../public/board3d/model-contract');
+  for (const contract of [M, live]) {
+    const town = BOARD.filter(t => t.group === 'brown');
+    assert.deepStrictEqual(town.map(t => t.name), ['桂林', '丽江']);
+    for (const tile of town) {
+      const first = contract.modelsFor(1, 2, tile.type, tile.group);
+      assert.strictEqual(first.key, 'district.brown.1');
+      assert.strictEqual(first.count, 1);
+      assert.strictEqual(first.crown, 2);
+      assert.ok(contract.Models.get(first.key).src.endsWith('.glb'));
+      for (const level of [0, 2, 3, 4, 5]) {
+        assert.deepStrictEqual(contract.modelsFor(level, 0, tile.type, tile.group), contract.modelsFor(level));
+      }
+    }
+    assert.strictEqual(contract.modelsFor(1, 0, 'property', 'lightblue').key, 'house.low');
+    assert.strictEqual(contract.modelsFor(1, 0, 'railroad', 'brown').key, 'station');
+  }
+});
+
 ok('越界 / 非法输入收敛到 0~5', () => {
   assert.deepStrictEqual(M.modelsFor(-3), {
     tier: 'empty', count: 0, key: null, crown: 0, crownBase: false, crownKey: null

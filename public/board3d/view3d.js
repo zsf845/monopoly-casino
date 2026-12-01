@@ -14,6 +14,7 @@
    调试口沿用 window.__MPB（headless 验收脚本都靠它）。
    ============================================================ */
 import * as T from './vendor/three.module.min.js';
+import { districtAsset } from './district-assets.js';
 
 const M = globalThis.MP3DModels;
 if (!M) throw new Error('model-contract.js 未加载（view3d.js 之前要先引 model-contract.js）');
@@ -64,7 +65,7 @@ const EMPTY_CELL = { owner: null, houses: 0, landmark: 0, mortgaged: false };
 
 const DEMO_SEED = {
   players: [
-    { id: 'p1', name: '小林', emoji: '🦊', color: '#e24b4a', pos: 1 },
+    { id: 'p1', name: '小林', emoji: '🦊', color: '#e24b4a', pos: 2 },
     { id: 'p2', name: '阿岚', emoji: '🐨', color: '#378add', pos: 9 },
     { id: 'p3', name: '老周', emoji: '🐰', color: '#1d9e75', pos: 24 },
     { id: 'p4', name: 'Yuki', emoji: '🦁', color: '#ef9f27', pos: 5 },
@@ -73,8 +74,8 @@ const DEMO_SEED = {
   ],
   /* 只写有主的格子：o=owner h=houses l=landmark m=mortgaged */
   cells: {
-    1:  { o: 'p1', h: 5 },            // 桂林 旅馆
-    3:  { o: 'p1', h: 5, l: 3 },       // 丽江 旅馆 + 3 层地标
+    1:  { o: 'p1', h: 1 },            // 桂林、丽江共用老城一级小院
+    3:  { o: 'p1', h: 1 },
     5:  { o: 'p2', h: 2 },             // 京广铁路 扩能 2 级
     6:  { o: 'p2', h: 3 },
     8:  { o: 'p2', h: 4 },
@@ -156,7 +157,9 @@ function seedState(seed) {
   return normalizeState({ board, players: seed.players });
 }
 
-let ST = seedState(DEMO_SEED);
+// 对局及指定房间的观战页等待首份快照，避免预先显示演示建筑、下载用不到的地区模型。
+const liveBoard = !!document.getElementById('board3dView') || !!new URLSearchParams(location.search).get('room');
+let ST = liveBoard ? normalizeState(null) : seedState(DEMO_SEED);
 const cellOf = (i) => ST.board[i] || EMPTY_CELL;
 /* 格子类型决定 houses 的语义：property 是房子，railroad/utility 是扩能/扩容 */
 const tileKind = (t) => t.data.k || (t.data.g ? 'property' : 'other');
@@ -501,6 +504,9 @@ buildNames();
    三者互不影响：加盖会把 landmark 清零（引擎规则），所以「旅馆 + 地标」与
    「4 栋房 + 地标」必须能同时正确显示。尺寸 / 颜色 / 环数一律从契约读。 */
 const houseMeshes = [];
+const houseUp = new T.Vector3(0, 1, 0);
+const facadeYaw = { S: 0, N: Math.PI, E: Math.PI / 2, W: -Math.PI / 2 };
+const districtAnisotropy = renderer.capabilities.getMaxAnisotropy();
 /* 冠层按「形状」分批：同形状共用 1 个 InstancedMesh（默认全 cyl → 仍是 1 drawcall），
    换形状（torus / sphere / box…）只是多一批，层数再多也不涨。 */
 const crownMesh = { cur: null, list: [] };
@@ -575,12 +581,12 @@ function growMark() {
 }
 
 /* 收集一个待生长实例：e=1 时的矩阵参数（中心点 + 尺寸）*/
-function growAdd(mesh, k, x, y1, z, sx, sy, sz) {
-  GROW.items.push({ mesh, k, x, y1, z, sx, sy, sz });
+function growAdd(mesh, k, x, y1, z, sx, sy, sz, yaw = 0) {
+  GROW.items.push({ mesh, k, x, y1, z, sx, sy, sz, yaw });
 }
 function growWrite(it, e) {
   mtx.compose(vp.set(it.x, TILE_TOP + (it.y1 - TILE_TOP) * e, it.z),
-    qt.identity(), vs.set(it.sx * e, it.sy * e, it.sz * e));
+    qt.setFromAxisAngle(houseUp, it.yaw), vs.set(it.sx * e, it.sy * e, it.sz * e));
   it.mesh.setMatrixAt(it.k, mtx);
 }
 function growRun() {
@@ -606,31 +612,62 @@ function growRun() {
   GROW.raf = requestAnimationFrame(step);
 }
 
+function buildingState(t) {
+  const c = cellOf(t.i);
+  return M.modelsFor(c.houses, c.landmark, tileKind(t), t.data.g);
+}
+
+function visibleBuilding(st) {
+  if (!st.key) return null;
+  const desc = M.Models.get(st.key);
+  return desc.src && !districtAsset(desc, refreshDistrictArt, districtAnisotropy)
+    ? M.Models.get('house', st.tier) : desc;
+}
+
+function refreshDistrictArt() {
+  if (GROW.raf) { requestAnimationFrame(refreshDistrictArt); return; }
+  // Resolve against the latest state: the plot may have upgraded while loading.
+  growMark();
+  buildHouses();
+  buildCrown();
+  buildPick();
+  growRun();
+  renderer.shadowMap.needsUpdate = true;
+  requestRender();
+}
+
 function buildHouses() {
-  for (const m of houseMeshes) { layer.remove(m); m.geometry.dispose(); m.material.dispose(); }
+  for (const m of houseMeshes) {
+    layer.remove(m);
+    m.dispose();
+    if (!m.userData.sharedDistrictArt) { m.geometry.dispose(); m.material.dispose(); }
+  }
   houseMeshes.length = 0;
 
-  const buckets = new Map();                     // tier → [{t, off}]，位移等拿到该档进深后再算
+  const buckets = new Map();                     // 同款地区模型跨地块合批
   for (const t of tiles) {
-    const cell = cellOf(t.i);
-    const st = M.modelsFor(cell.houses, cell.landmark, tileKind(t));
+    const st = buildingState(t);
     if (!st.count) continue;
+    const desc = visibleBuilding(st);
     const horiz = (t.side === 'N' || t.side === 'S');        // 南北边：长边沿 x
     const half = (horiz ? t.w : t.d) / 2 - 0.12;
     /* 1 个居中；2 个 ±0.55half；3 个（铁路扩能满级）±0.85half。间距按格宽推，不写死 */
     const spread = half * (st.count >= 3 ? 0.85 : 0.55);
-    if (!buckets.has(st.tier)) buckets.set(st.tier, []);
-    const arr = buckets.get(st.tier);
+    if (!buckets.has(desc)) buckets.set(desc, []);
+    const arr = buckets.get(desc);
     for (let k = 0; k < st.count; k++) {
       const off = st.count === 1 ? 0 : -spread + 2 * spread * k / (st.count - 1);
       arr.push({ t, off });
     }
   }
 
-  for (const [tier, slots] of buckets) {
-    const desc = tier === 'station' ? M.Models.get('station') : M.Models.get('house', tier);
-    for (const part of M.Models.partsOf(desc)) {
-      const mesh = new T.InstancedMesh(partGeo(part), instMat(), slots.length);
+  for (const [desc, slots] of buckets) {
+    const art = desc.src && districtAsset(desc, refreshDistrictArt, districtAnisotropy);
+    const parts = art ? [{ pos: [0, 0, 0], color: '#ffffff' }] : M.Models.partsOf(desc);
+    for (const part of parts) {
+      const mesh = new T.InstancedMesh(art ? art.geometry : partGeo(part), art ? art.material : instMat(), slots.length);
+      mesh.name = desc.key;
+      mesh.userData.sharedDistrictArt = !!art;
       mesh.castShadow = !!desc.castShadow;
       mesh.receiveShadow = true;
       slots.forEach((s, k) => {
@@ -642,10 +679,11 @@ function buildHouses() {
         const y1 = TILE_TOP + part.pos[1];
         const grow = GROW.changed.has(s.t.i);
         const e = grow ? 0.001 : 1;
+        const yaw = art ? facadeYaw[s.t.side] : 0;     // 门面朝本街区的名称卡
         mtx.compose(vp.set(gx, TILE_TOP + (y1 - TILE_TOP) * e, gz),
-          qt.identity(), vs.set(e, e, e));
+          qt.setFromAxisAngle(houseUp, yaw), vs.set(e, e, e));
         mesh.setMatrixAt(k, mtx);
-        if (grow) growAdd(mesh, k, gx, y1, gz, 1, 1, 1);
+        if (grow) growAdd(mesh, k, gx, y1, gz, 1, 1, 1, yaw);
         /* 抵押格的建筑一起压暗：只铺地面封条、楼还是锃亮的，会读成「地上有灰」而不是
            「这块被查封了」。乘系数而不是换色，楼的高光/阴影层次还在。 */
         col.set(part.color === 'self' ? '#ffffff' : part.color);
@@ -668,13 +706,11 @@ function buildCrown() {
      默认三部分都是 cyl/0.84/10 → 只有 1 个桶 → 仍是 1 drawcall。 */
   const groups = new Map();
   for (const t of tiles) {
-    const cell = cellOf(t.i);
-    const st = M.modelsFor(cell.houses, cell.landmark, tileKind(t));
+    const st = buildingState(t);
     if (!st.crown) continue;
-    const desc = st.tier === 'empty' ? null
-      : (st.tier === 'station' ? M.Models.get('station') : M.Models.get('house', st.tier));
+    const desc = visibleBuilding(st);
     const dep = desc ? desc.size[2] : 0.34;                  // 空地只有基座（0.34 见方）
-    const top = TILE_TOP + (desc ? desc.size[1] : 0);        // 踩在建筑包围盒顶上
+    const top = TILE_TOP + (desc ? (desc.crownHeight ?? desc.size[1]) : 0);
     const sh = houseShift(t, dep);                           // 楼移了，冠层必须跟着移
     for (const L of M.crownLayers(st.crown, { base: st.crownBase })) {
       const key = `${L.geo}|${L.topRatio}|${L.seg}`;
@@ -2270,11 +2306,9 @@ function occupiedBox(t) {
     const m = M.Models.get(ck);
     return { x: t.cx, z: t.cz, w: m.size[0], d: m.size[2], h: m.size[1] };
   }
-  const cell = cellOf(t.i);
-  const st = M.modelsFor(cell.houses, cell.landmark, tileKind(t));
+  const st = buildingState(t);
   if (!st.count && !st.crown) return null;                      // 空地：只留地面板
-  const desc = st.tier === 'empty' ? null
-    : (st.tier === 'station' ? M.Models.get('station') : M.Models.get('house', st.tier));
+  const desc = visibleBuilding(st);
   const dep = desc ? desc.size[2] : 0.34;
   const horiz = (t.side === 'N' || t.side === 'S');
   const half = (horiz ? t.w : t.d) / 2 - 0.12;                  // 与 buildHouses 同口径
@@ -2284,7 +2318,7 @@ function occupiedBox(t) {
   if (st.crown) {
     /* 冠层踩在建筑顶面上，层高 = 建筑高 + L.y + 半层 */
     for (const L of M.crownLayers(st.crown, { base: st.crownBase })) {
-      h = Math.max(h, (desc ? desc.size[1] : 0) + L.y + L.size[1] / 2);
+      h = Math.max(h, (desc ? (desc.crownHeight ?? desc.size[1]) : 0) + L.y + L.size[1] / 2);
     }
   }
   const rad = desc ? desc.size[2] : dep;
@@ -3253,7 +3287,7 @@ window.__MPB = {
   /* 当前每个有主格子的渲染判定（验收用，不必截图也能对） */
   audit: () => tiles.map((t) => {
     const c = cellOf(t.i);
-    const st = M.modelsFor(c.houses, c.landmark, tileKind(t));
+    const st = buildingState(t);
     return { i: t.i, name: t.data.n, kind: tileKind(t), owner: c.owner,
              houses: c.houses, landmark: c.landmark, mortgaged: c.mortgaged,
              cx: t.cx, cz: t.cz, side: t.side, w: t.w, d: t.d,
