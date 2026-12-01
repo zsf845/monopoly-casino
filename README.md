@@ -127,8 +127,9 @@ PORT=8080 node server.js
 │   └── engine.js      # 游戏引擎：房间状态机、回合、买卖、建筑、借贷、互动、机器人 AI
 └── public/
     ├── index.html     # 单页应用骨架（大厅 / 牌桌 / 弹窗）
-    ├── app.js         # 前端逻辑：渲染、交互、Socket 通信
-    └── style.css      # 全部样式（含移动端适配与动画）
+    ├── app.js         # 前端逻辑：渲染、交互、Socket 通信（含把 3D 棋盘挂进同一局的接入代码）
+    ├── style.css      # 全部样式（含移动端适配与动画）
+    └── board3d/       # 3D 棋盘：观战页 index.html、渲染引擎 view3d.js、模型契约 model-contract.js、three.js
 ```
 
 **架构约定**：所有游戏规则判定都在 `src/engine.js`（服务端权威），前端只负责渲染与收发事件，避免客户端作弊或状态不一致。
@@ -140,6 +141,7 @@ PORT=8080 node server.js
 - **运行时**：Node.js（CommonJS）
 - **服务端**：Express 4 + Socket.IO 4
 - **前端**：原生 HTML / CSS / JavaScript，无构建步骤
+- **3D**：three.js，文件直接放在 `public/board3d/vendor/`，不需要另外安装
 - **状态**：内存态房间对象（进程内），无需数据库
 
 ---
@@ -183,10 +185,12 @@ PORT=8080 node server.js
 
 | 分支 | 内容 |
 |---|---|
-| `main` | **经典版**：标准大富翁玩法（本 README 描述的就是这一版） |
-| `feature/amusement-park-21` | **游乐场版**：把第 20 格「免费停车」改造成**游乐场**，叠加 21 点下注 + 奖池玩法，另含发财车、车票等扩展 |
+| `main` | **稳定版**：标准大富翁玩法（本 README 描述的就是这一版） |
+| `feat/3d-board` | **3D 版**：玩法与 `main` 一致，另加了可选的 3D 棋盘（Three.js，模型与贴图全部由代码生成）。3D 功能在这条线上开发，代码怎么改见 [`docs/3d-dev-guide.md`](docs/3d-dev-guide.md) |
 
-两条分支共享大部分代码；经典版上线后仍会从游乐场分支回合并**与游乐场无关**的通用修复与新功能。
+分支规则、PR 流程和提交格式见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+
+两条分支共享大部分代码。
 
 线上链接指向的是**最近一次部署**的分支，切换玩法需要重新部署对应分支。
 
