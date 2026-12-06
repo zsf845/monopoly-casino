@@ -298,23 +298,27 @@ ok('token：复合造型可整体替换，调用点与 partsOf 形态不变', ()
   M.Models.register('token', { geo: origTok.geo, parts: origTok.parts });  // 还原
 });
 
-ok('token GLB + pedestal：外部模型路径、玩家底座环与占位回退契约完整且支持深合并', () => {
+ok('token GLB + 骨骼动画 + 贴地光晕：契约完整（无立体底座）且支持深合并', () => {
   const t = M.Models.get('token');
   assert.strictEqual(t.src, 'assets/tokens/doujie.glb');
   assert.ok(t.scale > 0, '展示缩放必须为正');
-  assert.ok(t.pedestal && t.pedestal.radius > 0 && t.pedestal.height > 0 && t.pedestal.ringTube > 0,
-    '玩家颜色底座环参数完整');
-  assert.strictEqual(t.pedestal.rimColor, 'self', '底座圆环吃玩家专属色');
+  assert.ok(Array.isArray(t.animations) && t.animations.includes('idle') && t.animations.includes('run'),
+    '契约须声明 idle 与 run 骨骼动画片段');
+  assert.strictEqual(t.pedestal, undefined, '已去掉立体棋子圆盘底座');
+  assert.ok(t.aura && t.aura.radius > 0 && t.aura.opacity > 0 && t.aura.opacity <= 1,
+    '贴地光晕半径与透明度合法');
+  assert.ok(t.aura.yLift >= 0.001 && t.aura.yLift <= 0.005, '贴地微抬 0.001~0.005 防 z-fighting');
+  assert.strictEqual(t.aura.color, 'self', '贴地光晕吃玩家专属色');
   assert.ok(t.size[0] <= 0.34 + 1e-9, '棋子包围盒宽不得超过角格 standStep=0.34');
   assert.strictEqual(M.Models.partsOf(t).length, 3, '保留 parts 作为加载中/失败占位兜底');
 
-  const origH = t.pedestal.height;
-  M.Models.register('token', { pedestal: { height: 0.07 } });
+  const origOp = t.aura.opacity;
+  M.Models.register('token', { aura: { opacity: 0.5 } });
   const t2 = M.Models.get('token');
-  assert.strictEqual(t2.pedestal.height, 0.07);
-  assert.strictEqual(t2.pedestal.radius, t.pedestal.radius, '深合并保留 pedestal.radius');
+  assert.strictEqual(t2.aura.opacity, 0.5);
+  assert.strictEqual(t2.aura.radius, t.aura.radius, '深合并保留 aura.radius');
   assert.strictEqual(t2.src, 'assets/tokens/doujie.glb', '深合并保留 src');
-  M.Models.register('token', { pedestal: { height: origH } });  // 还原
+  M.Models.register('token', { aura: { opacity: origOp } });  // 还原
 });
 
 // 5) 骰子 + 骰盘（v2.3）：造型在契约，落点是规则

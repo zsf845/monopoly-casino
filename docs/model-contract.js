@@ -41,10 +41,13 @@
  *   底色更白、坑点更大更深、清漆更亮。渲染层按 face.red.values 识别红点面，
  *   契约只添字段，不动结构。
  *
- * v2.8（2026-12-06）：**棋子接入外部 GLB + 玩家颜色底座环**。
+ * v2.8（2026-12-06）：**棋子接入外部 GLB**。
  *   `token` 新增 `src`（`'assets/tokens/doujie.glb'`，Draco 压缩 GLB）、`scale`、
- *   `facingOffset` 与 `pedestal`（玩家专属颜色圆环底座），同时保留 `parts`
- *   作为加载中 / 加载失败时的零阻塞占位兜底。
+ *   `facingOffset`，同时保留 `parts` 作为加载中 / 加载失败时的零阻塞占位兜底。
+ *
+ * v2.9（2026-12-06）：**骨骼动画（idle/run）+ 去掉立体圆盘改用极淡贴地光晕**。
+ *   `token` 去掉 `pedestal` 立体圆盘底座，新增 `animations: ['idle', 'run']` 与
+ *   `aura`（极淡半透明贴地玩家色光晕，双靴直接稳踩路面）。
  *
  * 边界：本文件不碰 three.js / 世界坐标计算 / 材质实例 / 合批桶 / state。
  *       只给「参数与规则」，位置怎么算、实例怎么合批仍归渲染层。
@@ -109,22 +112,19 @@
 
   /* 复合造型：parts 每项 = 一个基本体，渲染层按 part 各出一个 InstancedMesh（单部件仍走同一函数）。
      color: 'self' 表示吃实例色（玩家色），十六进制串表示固定色。
-     外部 GLB 棋子走 src + scale + pedestal（玩家颜色底座环），parts 保留作加载中/失败兜底。 */
+     外部 GLB 棋子走 src + scale + animations + aura（极淡贴地光晕），parts 保留作加载中/失败兜底。 */
   define('token', {
-    label: '棋子（豆姐 3D 模型 + 玩家颜色底座环，加载中回退 Q 版占位）',
+    label: '棋子（豆姐骨骼动画 GLB + 极淡贴地玩家色光晕，加载中回退 Q 版占位）',
     geo: 'composite',
-    src: 'assets/tokens/doujie.glb',       // 外部 GLB（Draco，Y-Up，minY=0，正面 +Z，高 0.57）
+    src: 'assets/tokens/doujie.glb',       // 外部 GLB（Draco，22 骨，idle/run，Y-Up，minY=0，正面 +Z，高 0.57）
     scale: 1.05,                           // 展示缩放：角色高 ~0.60，宽 ~0.327 (< 角格步距 0.34)
     facingOffset: 0,                       // 模型正面严格朝 +Z
-    pedestal: {                            // 玩家颜色底座环（GLB 不带底座，渲染层统一托底）
-      radius: 0.16,                        // 底座外径 0.32（< 0.34 角格步距，且小于当前回合光环内径 0.358）
-      height: 0.052,                       // 底座总厚（角色脚底稳立 y = pedestal.height 顶面）
-      ringTube: 0.018,                     // 外圈玩家色立体圆环管径
-      glowInner: 0.115,                    // 顶面高亮玩家色细环内径
-      glowOuter: 0.146,                    // 顶面高亮玩家色细环外径
-      rimColor: 'self',                    // 吃玩家专属色
-      coreColor: '#1a2538',                // 深色托盘衬底
-      seg: 28                              // 圆盘/圆环分段数
+    animations: ['idle', 'run'],           // 内置骨骼动画片段名
+    aura: {                                // 极淡半透明贴地玩家色光晕（去掉立体圆盘，双靴直接稳踩路面）
+      radius: 0.21,                        // 软光晕外半径（外缘羽化至透明，无硬边圆盘感）
+      opacity: 0.68,                       // 整体淡透明度
+      yLift: 0.002,                        // 相对落脚基准面微抬防 z-fighting
+      color: 'self'                        // 吃玩家专属色
     },
     /* 兜底占位部件（GLB 加载中/加载失败时自动回退） */
     parts: [
@@ -132,9 +132,9 @@
       { name: 'body', geo: 'cone',   size: [0.24, 0.33, 0.24],  pos: [0, 0.24,   0], color: 'self'    },
       { name: 'head', geo: 'sphere', size: [0.165, 0.165, 0.165], pos: [0, 0.495, 0], color: 'self'  }
     ],
-    size: [0.32, 0.65, 0.32],              // 整体包围盒：宽 0.32、总高 0.052 + 0.57×1.05 ≈ 0.65
+    size: [0.32, 0.60, 0.32],              // 整体包围盒：宽 0.32、总高 0.57×1.05 ≈ 0.60（无立体底座）
     castShadow: true,
-    replaceWith: '更多角色 GLB 变体（按 src 替换，pedestal 复用）'
+    replaceWith: '更多带骨骼动画的角色 GLB 变体（按 src 替换，aura 复用）'
   });
 
   /* 骰子（v2.3）：两枚，摆在中央骰盘上。原来是页面里的 DIE_SIZE / DIE_Y / DIE_FACE_ORDER

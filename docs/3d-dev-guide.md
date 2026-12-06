@@ -4,18 +4,18 @@
 
 ## 1. 三条硬要求
 
-1. **棋盘主体程序化生成 + 生产级角色走自托管 GLB/Draco 管线**：棋盘/建筑/贴图继续零构建、零外部 CDN；外部 `.glb` 美术棋子通过本地自托管 `GLTFLoader + DRACOLoader` 加载。
-2. **普通笔记本和手机上要流畅**，外部模型异步加载时显示进度条并用契约 `parts` 先占位，不阻塞进房。
-3. **主要物体做成独立组件**，方便单独修改与替换（`model-contract.js` 声明 `src`、`scale`、`pedestal` 与兜底 `parts`）。
+1. **棋盘主体程序化生成 + 生产级角色走自托管 GLB/Draco 管线**：棋盘/建筑/贴图继续零构建、零外部 CDN；外部 `.glb` 美术棋子通过本地自托管 `GLTFLoader + DRACOLoader + SkeletonUtils` 加载并克隆骨架。
+2. **普通笔记本和手机上要流畅**，外部模型异步加载时显示进度条并用契约 `parts` 先占位，不阻塞进房；静止回到 `idle` 后按需休眠停 rAF。
+3. **主要物体做成独立组件**，方便单独修改与替换（`model-contract.js` 声明 `src`、`scale`、`animations`、`aura` 与兜底 `parts`）。
 
 ### 现状对照
 
 | 要求 | 现状 | 说明 |
 |---|---|---|
-| 1 零构建/零 CDN | 已满足 | 棋盘与建筑贴图继续用 `CanvasTexture` 与基础几何；棋子使用自托管 `vendor/GLTFLoader.js`、`vendor/DRACOLoader.js` 与 `vendor/draco/`（WASM+JS 兜底）加载 `assets/tokens/*.glb`，全局只加载解析一次并缓存共享 `BufferGeometry` 与 `Material` |
-| 2 流畅 | 已有基础 | 实例化合批（GLB 棋子与玩家颜色底座环全部 `InstancedMesh` 合批，走棋仅更新外层 `Group` 位姿/缩放矩阵）、按帧率自动降画质、静止时不渲染，见第 4 节 |
-| 2 加载进度 | 已接入 | 异步加载 `.glb` 期间先渲染契约 `parts` 占位棋子并在舞台底部显示轻量进度条，加载完成后热替换并唤醒重绘 |
-| 3 独立组件 | 部分满足 | 模型在契约表里按名字注册，支持 `src` + `pedestal` + 兜底 `parts` 独立替换；渲染层按章节分段 |
+| 1 零构建/零 CDN | 已满足 | 棋盘与建筑贴图继续用 `CanvasTexture` 与基础几何；棋子使用自托管 `vendor/GLTFLoader.js`、`vendor/DRACOLoader.js`、`vendor/SkeletonUtils.js` 与 `vendor/draco/`（WASM+JS 兜底）加载 `assets/tokens/*.glb`，全局只加载解析一次并缓存共享 `BufferGeometry` 与 `Material/Texture` |
+| 2 流畅 | 已有基础 | 建筑/路面/贴地光晕 `InstancedMesh` 合批；骨骼棋子按玩家槽位 `SkeletonUtils.clone` 共享几何与贴图，`AnimationMixer` 仅在走格跑步、淡入淡出或显式预览时驱动 `update(dt<=0.05)`，回到自然待机后自动休眠停帧；保留按帧率自动降画质 |
+| 2 加载进度 | 已接入 | 异步加载 `.glb` 期间先渲染契约 `parts` 占位棋子并在舞台底部显示轻量进度条，加载完成后热替换并切入 `idle` 站姿唤醒重绘 |
+| 3 独立组件 | 部分满足 | 模型在契约表里按名字注册，支持 `src` + `animations` + 极淡贴地 `aura` + 兜底 `parts` 独立替换；渲染层按章节分段 |
 
 ## 2. 入口与文件
 
@@ -23,10 +23,10 @@
 public/board3d/
   index.html          独立观战页，/board3d/?room=房号
   view3d.js           3D 渲染引擎（ES 模块，被两个页面共用）
-  model-contract.js   模型契约：所有造型参数（含外部 GLB 与底座参数）的唯一来源
+  model-contract.js   模型契约：所有造型参数（含外部 GLB、动画声明与贴地光晕）的唯一来源
   probe.js            手机端启动 / 报错上报
-  assets/tokens/      生产级压缩 .glb 棋子模型（如 doujie.glb）
-  vendor/             three.js 本体、GLTFLoader、DRACOLoader 及 draco/ 本地解码器
+  assets/tokens/      生产级压缩 .glb 棋子模型（如 doujie.glb，含 idle/run 骨骼动画）
+  vendor/             three.js 本体、GLTFLoader、DRACOLoader、SkeletonUtils 及 draco/ 本地解码器
 public/app.js         2D 主页面，通过 🌐 按钮把 3D 挂进同一局
 ```
 
@@ -76,7 +76,7 @@ public/app.js         2D 主页面，通过 🌐 按钮把 3D 挂进同一局
 - **3D 只读。** 渲染层只吃服务端快照（`B3D.setState(state)`），不自己造字段，不写游戏规则。点击地块只是回调给页面，指令仍由 2D 侧发出。
 - **`houses` 和 `landmark` 是两个独立维度。** `houses` 5 是旅馆，不是地标；地标每层 ×2，独立叠在楼顶。
 - **棋盘数据有两份。** `view3d.js` 第 1 节手写的 40 格 `BOARD` 必须和 `src/board.js` 逐格一致，改棋盘要两边一起改。
-- **严禁请求外部 CDN。** 棋盘贴图继续用 canvas 画；外部模型必须放到 `public/board3d/assets/` 并通过本地自托管 `vendor/GLTFLoader.js` + `vendor/DRACOLoader.js` + `vendor/draco/` 解码，全局只加载一次且共享几何/材质。
+- **严禁请求外部 CDN。** 棋盘贴图继续用 canvas 画；外部模型必须放到 `public/board3d/assets/` 并通过本地自托管 `vendor/GLTFLoader.js` + `vendor/DRACOLoader.js` + `vendor/SkeletonUtils.js` + `vendor/draco/` 解码与克隆，全局只加载一次且共享几何/材质。
 - **改了 `view3d.js` 或 `model-contract.js` 要涨版本号。** 页面靠地址后的 `?v=` 刷新缓存，两处都要改：`public/board3d/index.html` 和 `public/app.js`（`ensure3D` 里那两行）。
 - **调试口 `window.__MPB` 不要删。** 无头验收脚本都靠它读渲染数据。
 
