@@ -83,6 +83,29 @@
     color: '#c98f5a', castShadow: true,
     replaceWith: '精致小屋 / 8 街区基调变体'
   });
+  // 八大中国风地段 × 5 级签名建筑（与 22 块地产格按 district + houses 映射）
+  var districts = [
+    ['brown', '老城', '01', [['石巷小院', 0.357784], ['双院连宅', 0.325994], ['挑廊街楼', 0.611080], ['对巷阁楼', 0.579631], ['天井旅馆', 0.536797]]],
+    ['lightblue', '丝路', '02', [['砂岩小舍', 0.285938], ['双坊合院', 0.269744], ['风廊街楼', 0.545881], ['双庭叠楼', 0.520312], ['驿庭旅馆', 0.546733]]],
+    ['pink', '东北', '03', [['红砖工舍', 0.366279], ['并排工坊', 0.333986], ['高窗公寓', 0.626187], ['双座厂楼', 0.582306], ['厂庭旅馆', 0.627051]]],
+    ['orange', '中原', '04', [['柱廊小宅', 0.271960], ['双门街坊', 0.255767], ['方窗街楼', 0.531903], ['双楼连廊', 0.506335], ['叠檐宾馆', 0.532756]]],
+    ['red', '西南', '05', [['架脚坡屋', 0.359543], ['错台双宅', 0.335903], ['山阶叠楼', 0.610127], ['坡桥双楼', 0.585210], ['层台山居旅馆', 0.573899]]],
+    ['yellow', '江城', '06', [['曲檐水舍', 0.301120], ['双榭水院', 0.284823], ['弧檐水楼', 0.561017], ['双楼水廊', 0.535390], ['水庭旅馆', 0.561893]]],
+    ['green', '湾区', '07', [['海玻小筑', 0.265653], ['双翼花园宅', 0.249460], ['遮阳台楼', 0.525597], ['双座光庭', 0.500028], ['海湾花园酒店', 0.526449]]],
+    ['darkblue', '一线', '08', [['竖纹石邸', 0.278864], ['双门联邸', 0.262670], ['束柱公寓', 0.538807], ['双座都会楼', 0.513239], ['退台都会酒店', 0.539659]]],
+  ];
+  districts.forEach(function (district) {
+    district[3].forEach(function (asset, index) {
+      var level = index + 1;
+      var originalTown = district[0] === 'brown' && level === 1;
+      define('district.' + district[0] + '.' + level, {
+        label: district[1] + ' · ' + asset[0],
+        src: originalTown ? './assets/old-town-l1.glb' : './assets/districts/' + district[2] + '-l' + level + '.glb',
+        size: [0.750, asset[1], 0.54375],
+        crownHeight: originalTown ? 0.346 : asset[1], castShadow: true
+      });
+    });
+  });
   define('house.mid', {
     label: '中高层楼',
     geo: 'box', size: [0.34, 0.68, 0.34],
@@ -135,6 +158,32 @@
     size: [0.32, 0.60, 0.32],              // 整体包围盒：宽 0.32、总高 0.57×1.05 ≈ 0.60（无立体底座）
     castShadow: true,
     replaceWith: '更多带骨骼动画的角色 GLB 变体（按 src 替换，aura 复用）'
+  });
+  define('token.doujie', {
+    label: '豆姐',
+    src: './assets/tokens/doujie.glb',
+    scale: 1.05,
+    facingOffset: 0,
+    animations: ['idle', 'run'],
+    idleClip: 'idle',
+    runClip: 'run',
+    size: [0.32, 0.60, 0.32],
+    aura: { radius: 0.21, opacity: 0.68, yLift: 0.002, color: 'self' },
+    castShadow: false
+  });
+  define('token.naiwa', {
+    label: '奶娃',
+    src: './assets/tokens/naiwa.glb',
+    scale: 1.05,
+    facingOffset: 0,
+    animations: ['T01_Walk'],
+    walkClip: 'T01_Walk',
+    runClip: 'T01_Walk',
+    idleClip: null,
+    stride: 0.306,
+    size: [0.299, 0.494, 0.265],
+    aura: { radius: 0.21, opacity: 0.68, yLift: 0.002, color: 'self' },
+    castShadow: false
   });
 
   /* 骰子（v2.3）：两枚，摆在中央骰盘上。原来是页面里的 DIE_SIZE / DIE_Y / DIE_FACE_ORDER
@@ -489,8 +538,8 @@
 
   function int(v) { return Math.trunc(Number(v) || 0); }
 
-  // houses 0~5 → { tier, count, key }（v1 单参调用保持可用，landmark 默认 0）
-  function modelsFor(houses, landmark, kind) {
+  // houses 0~5 → { tier, count, key }（v1 单参调用保持可用，landmark 默认 0，可选 district 返回对应街区 GLB）
+  function modelsFor(houses, landmark, kind, district) {
     var k = kind || 'property';
     var maxH = LEVEL_MAX[k] == null ? 5 : LEVEL_MAX[k];
     var h = Math.max(0, Math.min(maxH, int(houses)));
@@ -502,6 +551,11 @@
         out.tier = TIERS[Math.ceil(h / 2) - 1];          // 1,2→low  3,4→mid  5→hotel
         out.count = h % 2 === 1 ? 1 : 2;                 // 奇数→1 个，偶数→2 个（hotel 只有 5 → 1 个）
         out.key = 'house.' + out.tier;
+        var localKey = 'district.' + district + '.' + h;
+        if (district && REGISTRY[localKey]) {
+          out.key = localKey;
+          out.count = 1;
+        }
       }
     } else if (h > 0) {
       /* 铁路 / 公用事业：等级 = 单元数量（扩能 / 扩容），不套房子三档 */

@@ -321,6 +321,60 @@ ok('token GLB + 骨骼动画 + 贴地光晕：契约完整（无立体底座）�
   M.Models.register('token', { aura: { opacity: origOp } });  // 还原
 });
 
+ok('22 个地产格按八地段和五级共享 40 个单地块模型', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const { BOARD } = require('../src/board');
+  const live = require('../public/board3d/model-contract');
+  for (const contract of [M, live]) {
+    const lots = BOARD.filter(t => t.type === 'property');
+    const sources = new Set();
+    assert.strictEqual(lots.length, 22);
+    for (const tile of lots) {
+      assert.deepStrictEqual(contract.modelsFor(0, 2, tile.type, tile.group), contract.modelsFor(0, 2));
+      for (let level = 1; level <= 5; level++) {
+        const state = contract.modelsFor(level, 2, tile.type, tile.group);
+        assert.strictEqual(state.key, 'district.' + tile.group + '.' + level);
+        assert.strictEqual(state.count, 1);
+        assert.strictEqual(state.crown, 2);
+        const desc = contract.Models.get(state.key);
+        assert.strictEqual(desc.size[0], 0.75);
+        assert.strictEqual(desc.size[2], 0.54375);
+        assert.ok(fs.existsSync(path.resolve(__dirname, '../public/board3d', desc.src)), desc.src);
+        sources.add(desc.src);
+      }
+    }
+    assert.strictEqual(sources.size, 40);
+    assert.strictEqual(contract.modelsFor(1, 0, 'property', 'unknown').key, 'house.low');
+    assert.strictEqual(contract.modelsFor(1, 0, 'railroad', 'brown').key, 'station');
+    assert.strictEqual(contract.modelsFor(2, 0, 'utility', 'green').count, 2);
+  }
+});
+
+ok('token.doujie 与 token.naiwa 双角色契约完整（无立体底座，文件就位且无 t01-pawn.glb 残留）', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const live = require('../public/board3d/model-contract');
+  assert.ok(!fs.existsSync(path.resolve(__dirname, '../public/board3d/assets/t01-pawn.glb')),
+    '禁止残留旧 t01-pawn.glb 文件名');
+  for (const contract of [M, live]) {
+    const dj = contract.Models.get('token.doujie');
+    const nw = contract.Models.get('token.naiwa');
+    assert.strictEqual(dj.label, '豆姐');
+    assert.strictEqual(dj.src, './assets/tokens/doujie.glb');
+    assert.strictEqual(dj.pedestal, undefined);
+    assert.ok(dj.aura && dj.aura.color === 'self' && dj.size[0] <= 0.34);
+    assert.ok(fs.existsSync(path.resolve(__dirname, '../public/board3d', dj.src)), dj.src);
+
+    assert.strictEqual(nw.label, '奶娃');
+    assert.strictEqual(nw.src, './assets/tokens/naiwa.glb');
+    assert.strictEqual(nw.walkClip, 'T01_Walk');
+    assert.strictEqual(nw.pedestal, undefined);
+    assert.ok(nw.aura && nw.aura.color === 'self' && nw.size[0] <= 0.34);
+    assert.ok(fs.existsSync(path.resolve(__dirname, '../public/board3d', nw.src)), nw.src);
+  }
+});
+
 // 5) 骰子 + 骰盘（v2.3）：造型在契约，落点是规则
 const part = (tray, name) => tray.parts.find(p => p.name === name);
 

@@ -4,18 +4,18 @@
 
 ## 1. 三条硬要求
 
-1. **棋盘主体程序化生成 + 生产级角色走自托管 GLB/Draco 管线**：棋盘/建筑/贴图继续零构建、零外部 CDN；外部 `.glb` 美术棋子通过本地自托管 `GLTFLoader + DRACOLoader + SkeletonUtils` 加载并克隆骨架。
+1. **棋盘主体、40 栋中国风建筑与 7 项设施走自托管 GLB（Meshopt + Draco 共存）管线**：零构建、零外部 CDN；统一通过 `glb-assets.js`（复用 Three.js `0.180.0` `GLTFLoader` 同时挂载 `DRACOLoader` + `MeshoptDecoder`）加载湾区光城 M02 夜景底板（`bay-board-m02.glb`）、8 大地段 × 5 级建筑（`old-town-l1.glb` + `districts/*.glb`）、7 项公共设施（`facilities/*.glb` 含海月摩天轮 `P1`），以及 `doujie.glb` + `naiwa.glb` 双角色骨骼模型，并与独立渐变夜空穹顶 `city-sky.js` 协同工作。
 2. **普通笔记本和手机上要流畅**，外部模型异步加载时显示进度条并用契约 `parts` 先占位，不阻塞进房；静止处于 `idle` 时保持微呼吸律动（桌面 60fps；触屏纯待机 28~30fps 自适应节流；`visibilitychange` 切后台立即停帧省电）。
-3. **主要物体做成独立组件**，方便单独修改与替换（`model-contract.js` 声明 `src`、`scale`、`animations`、`aura` 与兜底 `parts`）。
+3. **主要物体做成独立组件**，方便单独修改与替换（`model-contract.js` 声明 `district.*.*`、`token.doujie`、`token.naiwa`、`scale`、`animations`、`aura` 与兜底 `parts`）。
 
 ### 现状对照
 
 | 要求 | 现状 | 说明 |
 |---|---|---|
-| 1 零构建/零 CDN | 已满足 | 棋盘与建筑贴图继续用 `CanvasTexture` 与基础几何；棋子使用自托管 `vendor/GLTFLoader.js`、`vendor/DRACOLoader.js`、`vendor/SkeletonUtils.js` 与 `vendor/draco/`（WASM+JS 兜底）加载 `assets/tokens/*.glb`，全局只加载解析一次并缓存共享 `BufferGeometry` 与 `Material/Texture` |
-| 2 流畅 | 已有基础 | 建筑/路面/贴地光晕 `InstancedMesh` 合批；骨骼棋子按玩家槽位 `SkeletonUtils.clone` 共享几何与贴图，`AnimationMixer` 走格与过渡期全速 60fps，全员纯待机时桌面保持 60fps、触屏自动节流至 ~28–30fps（`visibilitychange` 切后台停 rAF）；保留按帧率自动降画质 |
-| 2 加载进度 | 已接入 | 异步加载 `.glb` 期间先渲染契约 `parts` 占位棋子并在舞台底部显示轻量进度条，加载完成后热替换并切入 `idle` 站姿唤醒重绘 |
-| 3 独立组件 | 部分满足 | 模型在契约表里按名字注册，支持 `src` + `animations` + 极淡贴地 `aura` + 兜底 `parts` 独立替换；渲染层按章节分段 |
+| 1 零构建/零 CDN | 已满足 | 自托管 `vendor/GLTFLoader.js` + `DRACOLoader.js` + `meshopt_decoder.module.js` + `SkeletonUtils.js`；棋子共享 `BufferGeometry/Material/Texture`，地段楼按 `InstancedMesh` 跨格合批，无 `city-bloom` 额外 pass |
+| 2 流畅 | 已有基础 | M02 夜景底板替换旧灰块底座，建筑/设施/光晕/软影各自分桶合批；双角色均无立体圆盘底座、双脚直接踩地（微抬贴地光晕），全员纯待机桌面保持 60fps、触屏自动节流至 ~28–30fps（`visibilitychange` 切后台停 rAF） |
+| 2 加载进度 | 已接入 | 异步加载 `.glb` 期间先渲染契约 `parts` 占位棋子并在舞台底部显示轻量进度条，加载完成后自动切换真实骨骼与建筑 |
+| 3 独立组件 | 部分满足 | 契约支持 `token.doujie` / `token.naiwa` 按座位轮换分配、`district.<group>.<level>` 40 栋建筑、`facilities/*.glb` 7 处设施与独立 `city-sky.js` 渐变夜空 |
 
 ## 2. 入口与文件
 
@@ -23,10 +23,17 @@
 public/board3d/
   index.html          独立观战页，/board3d/?room=房号
   view3d.js           3D 渲染引擎（ES 模块，被两个页面共用）
-  model-contract.js   模型契约：所有造型参数（含外部 GLB、动画声明与贴地光晕）的唯一来源
+  model-contract.js   模型契约：40 栋地段建筑、token.doujie/token.naiwa 与通用场景参数的唯一来源
+  glb-assets.js       统一 Draco + Meshopt 双解码器 GLB 加载辅助
+  board-body.js       湾区光城 M02 夜景棋盘底板加载与锚点校验
+  district-assets.js  8 地段 × 5 级建筑按需加载与字节预算缓存
+  facility-assets.js  4 站 + 2 厂 + 游乐场海月摩天轮加载与坐标锚点
+  city-sky.js         独立轻量渐变夜空穹顶
   probe.js            手机端启动 / 报错上报
-  assets/tokens/      生产级压缩 .glb 棋子模型（如 doujie.glb，含 idle/run 骨骼动画）
-  vendor/             three.js 本体、GLTFLoader、DRACOLoader、SkeletonUtils 及 draco/ 本地解码器
+  assets/tokens/      doujie.glb（Draco, idle/run）与 naiwa.glb（T01_Walk）
+  assets/districts/   39 栋中国风地段 GLB（+ assets/old-town-l1.glb）
+  assets/facilities/  7 项公共设施 GLB（e4/hd-a/jg-a/jh-b/lh-c/p1/w5）
+  vendor/             three.js 本体、GLTFLoader、DRACOLoader、meshopt_decoder、SkeletonUtils 及 draco/
 public/app.js         2D 主页面，通过 🌐 按钮把 3D 挂进同一局
 ```
 

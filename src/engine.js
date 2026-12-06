@@ -18,6 +18,7 @@ const DICE_MS = Number(process.env.MP_DICE_MS || 900);   // 骰子翻滚动画�
 const DICE_READ_MS = Number(process.env.MP_DICE_READ_MS || 1000);
 const diceWait = (p) => DICE_MS + (p && p.isBot ? 0 : DICE_READ_MS);   // 机器人掷骰没人需要读点数
 const HOP_MS = Number(process.env.MP_HOP_MS || 165);     // 棋子每格移动耗时
+const HUMAN_HOP_MS = Number(process.env.MP_HUMAN_HOP_MS || HOP_MS); // 真人可单独调慢步速，机器人维持牌桌节奏
 const CARD_MS = Number(process.env.MP_CARD_MS || 1500);  // 抽到机会/命运后停留时长（让玩家看清卡面）
 const MAX_PLAYERS = 8;
 // 👀 观战席：**不限人数**（用户口径），但掉线超过这个时长就从名单里清掉 ——
@@ -2321,13 +2322,18 @@ class Room {
 
   /* ---------------- 移动 ---------------- */
 
+  async animatePath(p, path) {
+    const stepMs = p.isBot ? HOP_MS : HUMAN_HOP_MS;
+    this.fx({ type: 'move', playerId: p.id, path, stepMs });
+    await sleep(path.length * stepMs + 260);
+  }
+
   /** 返回是否因为「入狱格」而中断后续结算 */
   async movePlayer(p, steps) {
     const path = [];
     for (let k = 0; k < steps; k++) path.push((p.pos + k + 1) % 40);
     p.pos = path[path.length - 1];
-    this.fx({ type: 'move', playerId: p.id, path });
-    await sleep(path.length * HOP_MS + 260);
+    await this.animatePath(p, path);
 
     // 途中经过起点。注意：落点正好是起点时不在这里发钱，
     // 统一交给 resolveLanding 的 case 'go' 处理，避免两处重复结算。
@@ -2347,8 +2353,7 @@ class Room {
     const path = [];
     for (let k = 0; k < steps; k++) path.push((cur + k + 1) % 40);
     p.pos = target;
-    this.fx({ type: 'move', playerId: p.id, path });
-    await sleep(path.length * HOP_MS + 260);
+    await this.animatePath(p, path);
     // 同 movePlayer：只有「路过」在这里发钱，正停在起点交给 resolveLanding
     const goAt = path.indexOf(0);
     if (collectGo && goAt >= 0 && goAt !== path.length - 1) {
@@ -2368,8 +2373,7 @@ class Room {
     const path = [];
     for (let k = 0; k < steps; k++) path.push((p.pos - k - 1 + 40) % 40);
     p.pos = path[path.length - 1];
-    this.fx({ type: 'move', playerId: p.id, path });
-    await sleep(path.length * HOP_MS + 260);
+    await this.animatePath(p, path);
   }
 
   /** reason：怎么进去的 —— 'tile' 踩到「去监狱」/ 'triple' 连掷三次双数 / 'card' 命运卡 */

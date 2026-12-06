@@ -14,12 +14,14 @@
    调试口沿用 window.__MPB（headless 验收脚本都靠它）。
    ============================================================ */
 import * as T from './vendor/three.module.min.js';
-import { GLTFLoader } from './vendor/GLTFLoader.js';
-import { DRACOLoader } from './vendor/DRACOLoader.js';
+import { getSharedGLTFLoader } from './glb-assets.js';
 import * as SkeletonUtils from './vendor/SkeletonUtils.js';
+import { districtAsset, retainDistrictAssets, districtInfo } from './district-assets.js';
+import { loadBoardBody } from './board-body.js';
+import { createFacilityLayer, shadeFacility } from './facility-assets.js';
+import { createCitySky } from './city-sky.js';
 
 const HAS_HIER_URL = /^(https?|file):/i.test(import.meta.url);
-const DRACO_DIR_URL = HAS_HIER_URL ? new URL('./vendor/draco/', import.meta.url).href : '';
 const resolveBoardUrl = (rel) => (HAS_HIER_URL ? new URL(rel, import.meta.url).href : String(rel || ''));
 const SERVER_HOP_MS = (typeof window !== 'undefined' && Number(window.MP_HOP_MS) > 0) ? Number(window.MP_HOP_MS) : 165;
 
@@ -126,13 +128,13 @@ function normalizeState(s) {
     };
   });
   const players = ((s && s.players) || []).map(p => ({
-    id: p.id, name: p.name, color: p.color,
+    id: p.id, name: p.name, color: p.color, isBot: !!p.isBot,
     /* emoji 给归属头像牌的 CanvasTexture 用；state 里本来就带，之前漏拷了 */
     emoji: typeof p.emoji === 'string' ? p.emoji : '',
     pos: Math.max(0, Math.min(39, Math.trunc(Number(p.pos) || 0))),
     /* 出局 / 离场（v2.13）：2D 的 syncTokens 是 display:none 把棋子藏掉，
        3D 原来照样渲染 —— 破产的人还完整站在盘上，读起来像「还在局内」。 */
-    out: !!(p.bankrupt || p.left)
+    out: !!(p.out || p.bankrupt || p.left)
   }));
   /* 当前回合（v2.13）：2D 靠玩家卡片的「行动中」标签，手机竖屏那张卡片是收起的，
      盘面上又一个字没有 —— 只能去读底部那行小字。渲染层要能自己标出谁在行动。 */
@@ -164,7 +166,10 @@ function seedState(seed) {
   return normalizeState({ board, players: seed.players });
 }
 
-let ST = seedState(DEMO_SEED);
+// 对局及指定房间的观战页等待首份快照，避免预先显示演示建筑、下载用不到的地区模型。
+const liveBoard = !!(typeof document !== 'undefined' && document.getElementById('board3dView')) ||
+  !!(typeof location !== 'undefined' && new URLSearchParams(location.search).get('room'));
+let ST = liveBoard ? normalizeState(null) : seedState(DEMO_SEED);
 const cellOf = (i) => ST.board[i] || EMPTY_CELL;
 /* 格子类型决定 houses 的语义：property 是房子，railroad/utility 是扩能/扩容 */
 const tileKind = (t) => t.data.k || (t.data.g ? 'property' : 'other');
@@ -282,10 +287,18 @@ const BG = '#070b12';
 const scene = new T.Scene();
 scene.background = new T.Color(BG);
 scene.fog = new T.Fog(BG, 30, 70);
+const legacyBody = new T.Group();
+legacyBody.visible = false;
+scene.add(legacyBody);
+let bodyStatus = 'loading', bodyRequest = null, mountingPoints = null, authoredBody = null, editingLayout = false;
 
-scene.add(new T.HemisphereLight(0xbcd4ff, 0x0d1420, 0.85));
+const skyDome = createCitySky();
+scene.add(skyDome);
 
-const dir = new T.DirectionalLight(0xfff3dc, 2.6);
+/* 暗夜人物柔和补光：保持深色底影但让脸部下颌、五官和服饰在暗夜街道上清晰立体，不过曝泛白 */
+scene.add(new T.HemisphereLight(0xc8dcff, 0x2e2636, 0.92));
+
+const dir = new T.DirectionalLight(0xfff3dc, 2.5);
 dir.position.set(-8, 15, 10);
 dir.castShadow = true;
 dir.shadow.mapSize.set(2048, 2048);
@@ -299,14 +312,18 @@ dir.shadow.bias = -0.0006;
 dir.shadow.normalBias = 0.03;   // v2.11.2：0.02→0.03，给低配 1024² 大面积平面（中央广场）留出深度余量，抑制重烘时的自阴影抖动
 scene.add(dir);
 
-const rim = new T.DirectionalLight(0x6f8cff, 0.5);
+const rim = new T.DirectionalLight(0x6f8cff, 0.52);
 rim.position.set(6, 7, -8);
 scene.add(rim);
 
-const cam = new T.PerspectiveCamera(66, 1, 0.1, 120);
+const warmFill = new T.DirectionalLight(0xffe6cf, 0.58);
+warmFill.position.set(7, 5, 9);
+scene.add(warmFill);
+
+const cam = new T.PerspectiveCamera(66, 1, 0.1, 140);
 
 /* ============================================================
-   4. 静态底座 / 桌台
+   4. 静态底座 / 桌台（程序化兜底与可编辑布局放入 legacyBody）
    ============================================================ */
 const mEdge = new T.MeshStandardMaterial({ color:'#1d2b45', roughness:.65, metalness:.15 });
 const mBase = new T.MeshStandardMaterial({ color:'#101a2e', roughness:.9,  metalness:.02 });
@@ -316,30 +333,24 @@ const table = new T.Mesh(new T.PlaneGeometry(80, 80),
 table.rotation.x = -Math.PI / 2;
 table.position.y = -0.012;
 table.receiveShadow = true;
-scene.add(table);
+legacyBody.add(table);
 
 const base = new T.Mesh(new T.BoxGeometry(W + 0.55, Y0, W + 0.55),
   [mEdge, mEdge, mBase, mBase, mEdge, mEdge]);
 base.position.y = Y0 / 2;          /* 顶面 = Y0：地块底面正好落在 Y0，不再悬空出一道缝 */
 base.receiveShadow = true;
-scene.add(base);
+legacyBody.add(base);
 
-/* 中央区：三层。人行道（浅）→ 环形跑道（深）→ 中央广场（中）
-   跑道为什么必须在中央空地：房子建在格心（地标可独占整格），棋子若也站格心必然穿模。
-   把棋子整体退到这条环道，与任意建筑的水平间距恒 ≥ 0.7。 */
+/* 中央区：三层。人行道（浅）→ 环形跑道（深）→ 中央广场（中） */
 const inner = new T.Mesh(new T.PlaneGeometry(10.2, 10.2),
   new T.MeshStandardMaterial({ color: '#2c3c58', roughness: .95, metalness: 0 }));
 inner.rotation.x = -Math.PI / 2;
 inner.position.y = Y0 + SC.plaza.innerLift;
 inner.receiveShadow = true;
-scene.add(inner);
+legacyBody.add(inner);
 
 /* ============================================================
    5. 40 格 + 建筑 / 地标冠层 / 归属条（桶式实例化合批）
-   ------------------------------------------------------------
-   思路：一个维度一个 InstancedMesh 桶，桶内只有「同一几何 + 同一材质」的实例。
-   建筑体量 / 地标冠层 / 归属条是**三个独立维度**，各自成桶 —— 加一层地标不加 drawcall。
-   尺寸、颜色、环数全部来自契约 modelsFor() / crownLayers()，调用点只读结果。
    ============================================================ */
 const layer = new T.Group();
 scene.add(layer);
@@ -351,18 +362,15 @@ const col = new T.Color();
 
 const tiles = BOARD.map((d, i) => ({ ...tileRect(i), data: d, i }));
 
-/* --- 5.1 格板 + 名称色带 ---
-   2D 卡片是「色带 + 名字 + 价格」；3D 保留颜色基底（色带），名字印在色带顶面。
-   色带不是印在地块上，而是抬高到 0.66 的一张小卡片，并且压到地块**最外侧**（中心 5.83）：
-   从内到外是「沥青 → 建筑 → 门牌」，卡片像挂在街尾的招牌，不再被楼挡住。 */
+/* --- 5.1 格板 + 名称色带 --- */
 const bodies = new T.InstancedMesh(new T.BoxGeometry(1, TH, 1), TILE_MAT, 40);
 bodies.castShadow = bodies.receiveShadow = true;
-layer.add(bodies);
+legacyBody.add(bodies);
 
 const BAND_MAT = new T.MeshStandardMaterial({ color: '#ffffff', roughness: .6, metalness: .04 });
 const bands = new T.InstancedMesh(new T.BoxGeometry(1, 1, 1), BAND_MAT, tiles.length);
 bands.receiveShadow = true;
-layer.add(bands);
+legacyBody.add(bands);
 
 /* 名称卡矩形：长边贴地块长边，短边贴**棋盘外沿**（中心半径 5.83，外沿 5.97）。
    角落格（1.55²）比普通格宽，卡片跟着放长，否则四个角看起来像贴了张小标签；
@@ -452,8 +460,9 @@ function nameTexture() {
 let nameMesh = null;
 
 function buildNames() {
+  if (!legacyBody.visible) return;
   if (nameMesh) {
-    layer.remove(nameMesh);
+    legacyBody.remove(nameMesh);
     nameMesh.geometry.dispose();
     nameMesh.material.map.dispose();
     nameMesh.material.dispose();
@@ -497,18 +506,25 @@ function buildNames() {
 
   /* 不透明：底色已经烧进图集，和色带盒的顶面完全重合 → 不做透明排序，也不吃光照 */
   nameMesh = new T.Mesh(geo, new T.MeshBasicMaterial({ map: tex }));
-  layer.add(nameMesh);
+  legacyBody.add(nameMesh);
 }
 buildNames();
 
 /* --- 5.2 建筑 / 地标冠层 / 归属条：三个独立维度，各自合批 ---
-   维度一 houses   → 建筑体量（low / mid / hotel；铁路/公用是 station 扩能单元）
+   维度一 houses   → 建筑体量（地段 GLB / 占位体；铁路/公用是设施或 station 扩能单元）
    维度二 landmark → 楼顶冠层（crownLayers 给的是一串单元，不是一个档位）
-   维度三 owner    → 地块归属条（沿棋盘外沿的一条色条）
-
-   三者互不影响：加盖会把 landmark 清零（引擎规则），所以「旅馆 + 地标」与
-   「4 栋房 + 地标」必须能同时正确显示。尺寸 / 颜色 / 环数一律从契约读。 */
+   维度三 owner    → 地块归属条（沿棋盘外沿的一条色条） */
 const houseMeshes = [];
+const houseUp = new T.Vector3(0, 1, 0);
+const facadeYaw = { S: 0, N: Math.PI, E: Math.PI / 2, W: -Math.PI / 2 };
+const districtAnisotropy = renderer.capabilities.getMaxAnisotropy();
+const facilities = createFacilityLayer(districtAnisotropy);
+const capacityMesh = new T.InstancedMesh(new T.BoxGeometry(.15, .032, .048),
+  new T.MeshBasicMaterial({ color: 0xffffff }), 6 * 3);
+capacityMesh.name = 'civic-capacity';
+capacityMesh.frustumCulled = false;
+capacityMesh.count = 0;
+layer.add(capacityMesh);
 /* 冠层按「形状」分批：同形状共用 1 个 InstancedMesh（默认全 cyl → 仍是 1 drawcall），
    换形状（torus / sphere / box…）只是多一批，层数再多也不涨。 */
 const crownMesh = { cur: null, list: [] };
@@ -552,6 +568,8 @@ function unitGeo(geo, topRatio, seg) {
    所以不能统一按格心位移 —— 按「前脸对齐」反推中心，靠路那一面才是一条整齐的街。
    冠层必须用同一档进深跟着移，否则会飘在楼顶外沿。 */
 function houseShift(t, depth) {
+  const anchor = mountingPoints?.get(t.i);
+  if (anchor && Math.abs(depth - .54375) < .0001) return { dx: anchor[0] - t.cx, dz: anchor[2] - t.cz };
   const d = (FRONT() + depth / 2) - (HALF - depthOf(t) / 2);
   const s = outSign(t);
   const horiz = (t.side === 'N' || t.side === 'S');
@@ -582,19 +600,16 @@ function growMark() {
   if (GROW.raf) { cancelAnimationFrame(GROW.raf); GROW.raf = 0; }
 }
 
-/* 收集一个待生长实例：e=1 时的矩阵参数（中心点 + 尺寸）*/
-function growAdd(mesh, k, x, y1, z, sx, sy, sz) {
-  GROW.items.push({ mesh, k, x, y1, z, sx, sy, sz });
+/* 收集一个待生长实例：e=1 时的矩阵参数（中心点 + 尺寸 + 朝向 + 基准高度）*/
+function growAdd(mesh, k, x, y1, z, sx, sy, sz, yaw = 0, base = TILE_TOP) {
+  GROW.items.push({ mesh, k, x, y1, z, sx, sy, sz, yaw, base });
 }
 function growWrite(it, e) {
-  mtx.compose(vp.set(it.x, TILE_TOP + (it.y1 - TILE_TOP) * e, it.z),
-    qt.identity(), vs.set(it.sx * e, it.sy * e, it.sz * e));
+  mtx.compose(vp.set(it.x, it.base + (it.y1 - it.base) * e, it.z),
+    qt.setFromAxisAngle(houseUp, it.yaw), vs.set(it.sx * e, it.sy * e, it.sz * e));
   it.mesh.setMatrixAt(it.k, mtx);
 }
 function growRun() {
-  /* ⚠ 必须**复制**：next 是每轮 clear() 复用的同一个 Map，
-     直接 `prev = next` 会让下一次 clear 把 prev 一起清空 —— 签名永远相等、动画永不触发
-     （踩过一次，growInfo 里 prevSize 一直等于 nextSize）。 */
   GROW.prev = new Map(GROW.next);
   if (!GROW.items.length || typeof requestAnimationFrame !== 'function') return;
   GROW.items.forEach((it) => growWrite(it, 0.001));
@@ -614,31 +629,109 @@ function growRun() {
   GROW.raf = requestAnimationFrame(step);
 }
 
+function buildingState(t) {
+  const c = cellOf(t.i);
+  return M.modelsFor(c.houses, c.landmark, tileKind(t), t.data.g);
+}
+
+function visibleBuilding(st) {
+  if (!st.key) return null;
+  const desc = M.Models.get(st.key);
+  return desc.src && !districtAsset(desc, refreshBoardArt, districtAnisotropy)
+    ? M.Models.get('house', st.tier) : desc;
+}
+
+let pendingArtRefresh = null;
+function refreshBoardArt() {
+  if (pendingArtRefresh) return pendingArtRefresh;
+  pendingArtRefresh = new Promise(resolve => {
+    function apply() {
+      if (GROW.raf) { requestAnimationFrame(apply); return; }
+      facilities.installPending();
+      growMark();
+      buildHouses();
+      buildCrown();
+      buildPick();
+      growRun();
+      renderer.shadowMap.needsUpdate = true;
+      requestRender();
+      pendingArtRefresh = null;
+      resolve();
+    }
+    requestAnimationFrame(apply);
+  });
+  return pendingArtRefresh;
+}
+
+function writeCapacity(t, site, count, first) {
+  const c = Math.cos(site.yaw), s = Math.sin(site.yaw);
+  const bottom = .610, y = bottom + .016;
+  col.set(t.data.k === 'railroad' ? '#ffce83' : '#70ded3');
+  if (cellOf(t.i).mortgaged) col.multiplyScalar(.62);
+  for (let k = 0; k < count; k++) {
+    const along = (k - (count - 1) / 2) * .188;
+    const x = site.anchor[0] + along * c + .290 * s;
+    const z = site.anchor[2] - along * s + .290 * c;
+    mtx.compose(vp.set(x, y, z), qt.setFromAxisAngle(houseUp, site.yaw), vs.set(1, 1, 1));
+    capacityMesh.setMatrixAt(first + k, mtx);
+    capacityMesh.setColorAt(first + k, col);
+    if (GROW.changed.has(t.i)) growAdd(capacityMesh, first + k, x, y, z, 1, 1, 1, site.yaw, bottom);
+  }
+  return first + count;
+}
+
 function buildHouses() {
-  for (const m of houseMeshes) { layer.remove(m); m.geometry.dispose(); m.material.dispose(); }
+  for (const m of houseMeshes) {
+    layer.remove(m);
+    m.dispose();
+    if (!m.userData.sharedDistrictArt) { m.geometry.dispose(); m.material.dispose(); }
+  }
   houseMeshes.length = 0;
 
-  const buckets = new Map();                     // tier → [{t, off}]，位移等拿到该档进深后再算
+  const requested = new Set();
   for (const t of tiles) {
-    const cell = cellOf(t.i);
-    const st = M.modelsFor(cell.houses, cell.landmark, tileKind(t));
+    const key = buildingState(t).key;
+    const src = key && M.Models.get(key).src;
+    if (src) requested.add(src);
+  }
+  retainDistrictAssets(requested);
+
+  const buckets = new Map();                     // 同款地区/占位模型跨地块合批
+  let capacities = 0;
+  for (const t of tiles) {
+    const st = buildingState(t);
+    const site = facilities.at(t.i);
+    if (site) {
+      shadeFacility(site, cellOf(t.i).mortgaged);
+      if (t.data.k && st.count) capacities = writeCapacity(t, site, st.count, capacities);
+      continue;
+    }
     if (!st.count) continue;
+    const desc = visibleBuilding(st);
     const horiz = (t.side === 'N' || t.side === 'S');        // 南北边：长边沿 x
     const half = (horiz ? t.w : t.d) / 2 - 0.12;
     /* 1 个居中；2 个 ±0.55half；3 个（铁路扩能满级）±0.85half。间距按格宽推，不写死 */
     const spread = half * (st.count >= 3 ? 0.85 : 0.55);
-    if (!buckets.has(st.tier)) buckets.set(st.tier, []);
-    const arr = buckets.get(st.tier);
+    if (!buckets.has(desc)) buckets.set(desc, []);
+    const arr = buckets.get(desc);
     for (let k = 0; k < st.count; k++) {
       const off = st.count === 1 ? 0 : -spread + 2 * spread * k / (st.count - 1);
       arr.push({ t, off });
     }
   }
 
-  for (const [tier, slots] of buckets) {
-    const desc = tier === 'station' ? M.Models.get('station') : M.Models.get('house', tier);
-    for (const part of M.Models.partsOf(desc)) {
-      const mesh = new T.InstancedMesh(partGeo(part), instMat(), slots.length);
+  capacityMesh.count = capacities;
+  capacityMesh.visible = capacities > 0;
+  capacityMesh.instanceMatrix.needsUpdate = true;
+  if (capacityMesh.instanceColor) capacityMesh.instanceColor.needsUpdate = true;
+
+  for (const [desc, slots] of buckets) {
+    const art = desc.src && districtAsset(desc, refreshBoardArt, districtAnisotropy);
+    const parts = art ? [{ pos: [0, 0, 0], color: '#ffffff' }] : M.Models.partsOf(desc);
+    for (const part of parts) {
+      const mesh = new T.InstancedMesh(art ? art.geometry : partGeo(part), art ? art.material : instMat(), slots.length);
+      mesh.name = desc.key;
+      mesh.userData.sharedDistrictArt = !!art;
       mesh.castShadow = !!desc.castShadow;
       mesh.receiveShadow = true;
       slots.forEach((s, k) => {
@@ -650,13 +743,17 @@ function buildHouses() {
         const y1 = TILE_TOP + part.pos[1];
         const grow = GROW.changed.has(s.t.i);
         const e = grow ? 0.001 : 1;
+        const yaw = art ? facadeYaw[s.t.side] : 0;         // 门面朝本街区的名称卡
         mtx.compose(vp.set(gx, TILE_TOP + (y1 - TILE_TOP) * e, gz),
-          qt.identity(), vs.set(e, e, e));
+          qt.setFromAxisAngle(houseUp, yaw), vs.set(e, e, e));
         mesh.setMatrixAt(k, mtx);
-        if (grow) growAdd(mesh, k, gx, y1, gz, 1, 1, 1);
-        /* 抵押格的建筑一起压暗：只铺地面封条、楼还是锃亮的，会读成「地上有灰」而不是
-           「这块被查封了」。乘系数而不是换色，楼的高光/阴影层次还在。 */
+        if (grow) growAdd(mesh, k, gx, y1, gz, 1, 1, 1, yaw);
         col.set(part.color === 'self' ? '#ffffff' : part.color);
+        if (art) {
+          const light = Math.max(0, Math.min(1, 0.5 + 0.060 * gx - 0.023 * gz));
+          col.r *= 0.80 + 0.16 * light;
+          col.g *= 0.96 - 0.15 * light;
+        }
         if (cellOf(s.t.i).mortgaged) col.multiplyScalar(0.62);
         mesh.setColorAt(k, col);
       });
@@ -667,27 +764,32 @@ function buildHouses() {
   }
 }
 
-/* 地标冠层：全部层级合成**一个** InstancedMesh（1 drawcall）。
-   几何用一个单位柱（直径 1、高 1），每层的粗细/高度全靠实例缩放 ——
-   所以「加一层」不增加 drawcall，层数上限 30 也不会炸。 */
+function crownFooting(t, st) {
+  const site = facilities.at(t.i);
+  if (site) {
+    const top = site.art.bounds.max.y;
+    return { x: site.anchor[0], z: site.anchor[2], top, growFrom: top, base: false };
+  }
+  const desc = visibleBuilding(st);
+  const sh = houseShift(t, desc ? desc.size[2] : .34);
+  return { x: t.cx + sh.dx, z: t.cz + sh.dz,
+    top: TILE_TOP + (desc ? (desc.crownHeight ?? desc.size[1]) : 0),
+    growFrom: TILE_TOP, base: st.crownBase };
+}
+
+/* 地标冠层：全部层级合成**一个** InstancedMesh（1 drawcall）。 */
 function buildCrown() {
   dropBucket(crownMesh);
-  /* 按 (geo, topRatio, seg) 分组：契约说这层是什么形状，就往对应桶里塞。
-     默认三部分都是 cyl/0.84/10 → 只有 1 个桶 → 仍是 1 drawcall。 */
   const groups = new Map();
   for (const t of tiles) {
-    const cell = cellOf(t.i);
-    const st = M.modelsFor(cell.houses, cell.landmark, tileKind(t));
+    const st = buildingState(t);
     if (!st.crown) continue;
-    const desc = st.tier === 'empty' ? null
-      : (st.tier === 'station' ? M.Models.get('station') : M.Models.get('house', st.tier));
-    const dep = desc ? desc.size[2] : 0.34;                  // 空地只有基座（0.34 见方）
-    const top = TILE_TOP + (desc ? desc.size[1] : 0);        // 踩在建筑包围盒顶上
-    const sh = houseShift(t, dep);                           // 楼移了，冠层必须跟着移
-    for (const L of M.crownLayers(st.crown, { base: st.crownBase })) {
+    const footing = crownFooting(t, st);
+    for (const L of M.crownLayers(st.crown, { base: footing.base })) {
       const key = `${L.geo}|${L.topRatio}|${L.seg}`;
       if (!groups.has(key)) groups.set(key, { geo: L.geo, tr: L.topRatio, seg: L.seg, items: [] });
-      groups.get(key).items.push({ ti: t.i, x: t.cx + sh.dx, z: t.cz + sh.dz, y: top + L.y, size: L.size, color: L.color });
+      groups.get(key).items.push({ ti: t.i, x: footing.x, z: footing.z,
+        y: footing.top + L.y, size: L.size, color: L.color, growFrom: footing.growFrom });
     }
   }
 
@@ -698,10 +800,10 @@ function buildCrown() {
     g.items.forEach((it, k) => {
       const grow = GROW.changed.has(it.ti);
       const e = grow ? 0.001 : 1;
-      mtx.compose(vp.set(it.x, TILE_TOP + (it.y - TILE_TOP) * e, it.z),
+      mtx.compose(vp.set(it.x, it.growFrom + (it.y - it.growFrom) * e, it.z),
         qt.identity(), vs.set(it.size[0] * e, it.size[1] * e, it.size[2] * e));
       mesh.setMatrixAt(k, mtx);
-      if (grow) growAdd(mesh, k, it.x, it.y, it.z, it.size[0], it.size[1], it.size[2]);
+      if (grow) growAdd(mesh, k, it.x, it.y, it.z, it.size[0], it.size[1], it.size[2], 0, it.growFrom);
       mesh.setColorAt(k, col.set(it.color));
     });
     mesh.instanceColor.needsUpdate = true;
@@ -1031,7 +1133,8 @@ function cornerUnitGeo(geo, seg) {
 }
 
 function buildCorners() {
-  for (const m of cornerMeshes) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }
+  if (!legacyBody.visible) return;
+  for (const m of cornerMeshes) { legacyBody.remove(m); m.geometry.dispose(); m.material.dispose(); }
   cornerMeshes.length = 0;
 
   const yBase = TILE_TOP + SC.berth.yOffset;
@@ -1069,7 +1172,7 @@ function buildCorners() {
     });
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-    scene.add(mesh);
+    legacyBody.add(mesh);
     cornerMeshes.push(mesh);
   }
 }
@@ -1174,7 +1277,8 @@ const roadMeshes = [];
 let plazaMesh = null;
 
 function rebuildRoads() {
-  for (const m of roadMeshes) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }
+  if (!legacyBody.visible) return;
+  for (const m of roadMeshes) { legacyBody.remove(m); m.geometry.dispose(); m.material.dispose(); }
   roadMeshes.length = 0;
 
   const L = ROAD.straightTiles * U;      // 9.00；半长 4.50 == INNER，正好止于角格内侧面
@@ -1212,13 +1316,13 @@ function rebuildRoads() {
     mesh.setColorAt(k, col.set(it.color));
   });
   mesh.instanceColor.needsUpdate = true;
-  scene.add(mesh);
+  legacyBody.add(mesh);
   roadMeshes.push(mesh);
 
   /* 中央广场：铺满 ±4.50（与地块内侧面严丝合缝），只比地块顶面低 14mm ——
      两者齐平之后，「路穿过地块 → 到拐角中断 → 中央广场」才是同一块地坪。 */
   if (plazaMesh) {
-    scene.remove(plazaMesh);
+    legacyBody.remove(plazaMesh);
     plazaMesh.geometry.dispose();
     if (plazaMesh.material.map) plazaMesh.material.map.dispose();
     plazaMesh.material.dispose();
@@ -1230,20 +1334,22 @@ function rebuildRoads() {
   plazaMesh.rotation.x = -Math.PI / 2;
   plazaMesh.position.y = TILE_TOP + SC.plaza.yOffset;   // 与地块顶面几乎齐平，只差 5mm
   plazaMesh.receiveShadow = true;
-  scene.add(plazaMesh);
+  legacyBody.add(plazaMesh);
 
   renderer.shadowMap.needsUpdate = true;
 }
 
 /* ---------- 5.4 棋子：位置直接读 state.players[].pos，停在自家门口的路上 ---------- */
+const parkWalkway = 0.604; // 西北角海月摩天轮园内步道中心到格心的距离
+const berthY = () => legacyBody.visible ? (TILE_TOP + SC.berth.yOffset) : (TILE_TOP + 0.0025);
 
-/* 路网锚点：直路中心线（4.79）上的落点。四边是直角，拐角点 = (±4.79, ±4.79)。
-   S3 的走格动画沿这条直角环插值；关掉泊位时棋子也退回这里。 */
+/* 路网锚点：直路中心线（4.79）上的落点。四边是直角，拐角点 = (±4.79, ±4.79)。 */
 function trackAnchor(i) {
   const t = tiles[i];
   const c = ROAD_C();
   const s = outSign(t);
   if (t.data.t === 'corner') {
+    if (i === 20 && !legacyBody.visible) return { x: t.cx + parkWalkway, z: t.cz + parkWalkway, tx: 1, tz: 0 };
     const sx = t.cx > 0 ? 1 : -1, sz = t.cz > 0 ? 1 : -1;
     return { x: sx * c, z: sz * c, tx: 1, tz: 0 };
   }
@@ -1252,12 +1358,7 @@ function trackAnchor(i) {
     : { x: s * c, z: t.cz, tx: 0, tz: 1 };
 }
 
-/* ---------- 5.4a 泊位：把「走」与「停」拆开 ----------
-   路穿过地块之后，棋子直接停在自家门前那条路上 —— 不再有「内圈环道」这个中间层：
-     · 36 个边格：泊位 = 路中心线，半径 4.79，相邻间距 = 格距 1.00，站在自家门前的沥青上
-     · 4 个角格：直接落在**地块正中间**（1.55² 的空面），不垫圆台 ——
-       拐角没有路，就不该有「站位」这种交通设施，棋子往格心一放最干净
-   pos 仍是唯一真相，规则层零改动。 */
+/* ---------- 5.4a 泊位：把「走」与「停」拆开 ---------- */
 const BERTH = { on: true };
 
 function berthPoint(i) {
@@ -1265,9 +1366,11 @@ function berthPoint(i) {
   const c = ROAD_C();
   const s = outSign(t);
   if (t.data.t === 'corner') {
-    /* v2.8 角格：格心立拐角小景（0.76²），棋子站「内偏带」——
-       先沿内 x 边排 standPerRow 枚，满了换内 z 边（L 形），最多 8 个座位，
-       全部落在 1.55² 格内（standOff 0.58 + 棋子半径 0.15 < 0.775）。 */
+    if (i === 20 && !legacyBody.visible) {
+      const slots = [-.608,-.278,.052,.382].map(dz => ({ dx: parkWalkway, dz }))
+        .concat([-.603,-.283,.037,.357].map(dx => ({ dx, dz: parkWalkway })));
+      return { x: t.cx, z: t.cz, y: TILE_TOP + 0.0045, slots, on: 'tile' };
+    }
     const C = SC.berth.corner;
     const sx = Math.sign(t.cx) || 1, sz = Math.sign(t.cz) || 1;
     const slots = [];
@@ -1279,9 +1382,9 @@ function berthPoint(i) {
           : { dx: along, dz: -sz * C.standOff });
       }
     }
-    return { x: t.cx, z: t.cz, y: TILE_TOP + SC.berth.yOffset, slots, on: 'tile' };
+    return { x: t.cx, z: t.cz, y: berthY(), slots, on: 'tile' };
   }
-  const y = TILE_TOP + SC.berth.yOffset;   // 站路面（路面贴在地块顶面 + ROAD.yOffset）
+  const y = berthY();                      // 站在自家门前的公路表面上（M02 路面 ≈0.622，字符底座 +0.0025）
   const horiz = (t.side === 'N' || t.side === 'S');
   const nx = horiz ? 0 : s;              // 外法线 = 从棋盘中心指向地块
   const nz = horiz ? s : 0;
@@ -1290,22 +1393,11 @@ function berthPoint(i) {
     : { x: s * c, z: t.cz, y, tx: 0, tz: 1, nx, nz, on: 'road' };
 }
 
-/* ---------- 5.4b GLB + Draco + SkeletonUtils 自托管加载器（全局只加载一次并缓存复用） ---------- */
+/* ---------- 5.4b GLB + Draco/Meshopt + SkeletonUtils 自托管加载器 ---------- */
 const GLB_CACHE = new Map();       // resolvedUrl -> { src, url, status, progress, ..., template, animations, clipNames, idleClip, runClip, hasSkin, meshes, triangles, minY }
-let sharedGLTF = null, sharedDraco = null;
-
-function getGLTFLoader() {
-  if (!sharedGLTF) {
-    sharedGLTF = new GLTFLoader();
-    if (!(typeof window !== 'undefined' && window.__INLINE_NO_DRACO) && DRACOLoader && DRACO_DIR_URL) {
-      sharedDraco = new DRACOLoader();
-      sharedDraco.setDecoderPath(DRACO_DIR_URL);
-      sharedDraco.setWorkerLimit(1);
-      sharedGLTF.setDRACOLoader(sharedDraco);
-    }
-  }
-  return sharedGLTF;
-}
+const TOK_ACTIVE_SRCS = new Set();
+const TOKEN_ROSTER = ['token.doujie', 'token.naiwa'];
+const TOK_ROLES = new Map();       // pid -> 'token.doujie' | 'token.naiwa'
 
 let mountEl = null, mountRO = null, mounted = false;
 const LOAD_UI = { el: null, txt: null, bar: null, hideTimer: 0 };
@@ -1369,10 +1461,11 @@ function prepareGLBMaterial(srcMat) {
     mat.map.colorSpace = T.SRGBColorSpace;
     mat.map.anisotropy = maxAniso;
     mat.map.needsUpdate = true;
-    /* 夜景光照下用同源贴图做轻量自发光补光，保证面部与红围巾四面清晰不发黑 */
-    mat.emissive = new T.Color(0xffffff);
+    /* 暗夜 M02 棋盘下用克制的暖色底发射贴图防止角色面部、下颌与服饰发黑（眼球保留低自发光保持深邃高光） */
+    const isEye = /iris|cornea|eye/i.test(mat.name || '');
+    mat.emissive = new T.Color(0xfff3e8);
     mat.emissiveMap = mat.map;
-    mat.emissiveIntensity = 0.28;
+    mat.emissiveIntensity = isEye ? 0.14 : 0.24;
   }
   if (mat.roughnessMap) {
     mat.roughnessMap.anisotropy = maxAniso;
@@ -1382,7 +1475,7 @@ function prepareGLBMaterial(srcMat) {
   return mat;
 }
 
-function ensureGLBLoaded(src) {
+function ensureGLBLoaded(src, roleDesc) {
   if (!src) return null;
   const url = resolveBoardUrl(src);
   if (GLB_CACHE.has(url)) return GLB_CACHE.get(url);
@@ -1413,10 +1506,10 @@ function ensureGLBLoaded(src) {
       const geo = obj.geometry;
       if (geo.index) tris += Math.round(geo.index.count / 3);
       else if (geo.attributes && geo.attributes.position) tris += Math.round(geo.attributes.position.count / 3);
-      const rawMat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
-      const mat = prepareGLBMaterial(rawMat);
-      if (!Array.isArray(obj.material)) obj.material = mat;
-      meshes.push({ geometry: geo, material: mat, localMatrix: obj.matrixWorld.clone() });
+      const mats = Array.isArray(obj.material) ? obj.material.map(prepareGLBMaterial) : prepareGLBMaterial(obj.material);
+      obj.material = mats;
+      const primaryMat = Array.isArray(mats) ? mats[0] : mats;
+      meshes.push({ geometry: geo, material: primaryMat, localMatrix: obj.matrixWorld.clone() });
     });
     if (!meshes.length) {
       entry.status = 'error';
@@ -1426,11 +1519,20 @@ function ensureGLBLoaded(src) {
       return;
     }
     const anims = Array.isArray(gltf.animations) ? gltf.animations : [];
+    const wantedIdle = roleDesc && roleDesc.idleClip;
+    const wantedRun = roleDesc && (roleDesc.runClip || roleDesc.walkClip);
     entry.template = gltf.scene;
     entry.animations = anims;
     entry.clipNames = anims.map((c) => c.name);
-    entry.idleClip = T.AnimationClip.findByName(anims, 'idle') || anims[0] || null;
-    entry.runClip = T.AnimationClip.findByName(anims, 'run') || null;
+    entry.idleClip = (wantedIdle ? T.AnimationClip.findByName(anims, wantedIdle) : null)
+      || T.AnimationClip.findByName(anims, 'idle')
+      || T.AnimationClip.findByName(anims, 'Idle')
+      || null;
+    entry.runClip = (wantedRun ? T.AnimationClip.findByName(anims, wantedRun) : null)
+      || T.AnimationClip.findByName(anims, 'run')
+      || T.AnimationClip.findByName(anims, 'walk')
+      || anims.find((c) => /run|walk/i.test(c.name))
+      || null;
     entry.hasSkin = hasSkin;
     entry.meshes = meshes;
     entry.triangles = tris;
@@ -1438,7 +1540,7 @@ function ensureGLBLoaded(src) {
     entry.progress = 1;
     entry.loadMs = Math.round(performance.now() - t0);
     updateLoadUI(entry);
-    if (TOK.activeSrc === src) {
+    if (TOK_ACTIVE_SRCS.has(src) || TOK.activeSrc === src) {
       buildTokens();
       placeTurnRing();
       requestRender();
@@ -1452,7 +1554,7 @@ function ensureGLBLoaded(src) {
     entry.progress = entry.totalBytes > 0
       ? Math.min(0.95, entry.loadedBytes / entry.totalBytes)
       : Math.min(0.9, entry.loadedBytes / 450000);
-    if (TOK.activeSrc === src && entry.status === 'loading') updateLoadUI(entry);
+    if ((TOK_ACTIVE_SRCS.has(src) || TOK.activeSrc === src) && entry.status === 'loading') updateLoadUI(entry);
   };
 
   const onErr = (err) => {
@@ -1460,21 +1562,21 @@ function ensureGLBLoaded(src) {
     entry.error = String((err && err.message) || err || 'load error');
     entry.loadMs = Math.round(performance.now() - t0);
     console.warn('[3D] GLB 加载失败，回退占位棋子:', url, err);
-    if (TOK.activeSrc === src) updateLoadUI(entry);
+    if (TOK_ACTIVE_SRCS.has(src) || TOK.activeSrc === src) updateLoadUI(entry);
   };
 
-  const inlineB64 = (typeof window !== 'undefined' && window.__INLINE_GLB_B64) || '';
+  const inlineB64 = (!src || src.includes('doujie')) && typeof window !== 'undefined' ? (window.__INLINE_GLB_B64 || '') : '';
   if (inlineB64) {
     Promise.resolve().then(() => {
       const bin = atob(inlineB64);
       const u8 = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-      getGLTFLoader().parse(u8.buffer, '', onLoad, onErr);
+      getSharedGLTFLoader().parse(u8.buffer, '', onLoad, onErr);
     }).catch(onErr);
     return entry;
   }
 
-  getGLTFLoader().load(url, onLoad, onProgress, onErr);
+  getSharedGLTFLoader().load(url, onLoad, onProgress, onErr);
   return entry;
 }
 
@@ -1491,7 +1593,7 @@ const wrapPi = (a) => {
   return a - Math.PI;
 };
 
-const BOOT_GROUND_Y = 0.0025;      // 角色脚底微抬 2.5mm，稳踩路面并严格位于贴地光晕上方
+const BOOT_GROUND_Y = 0.0020;      // 角色脚底微抬 2.0mm（位于光晕 1.8mm 与软影 0.8mm 上方），稳踩 M02 路面不浮空不陷地
 const tokActorsGroup = new T.Group();
 scene.add(tokActorsGroup);
 const TOK_ACTORS = new Map();      // pid -> { pid, url, root, model, mixer, idleAction, runAction, state, fadeUntil, forcedAnim, scale, runDur, idleDur, phaseOffset }
@@ -1837,36 +1939,32 @@ function writeSeat(k, pos) {
   const lift = pos.lift || 0;
   const yaw = pos.yaw != null ? pos.yaw : 0;
   const seat = TOK.seats[k];
-  const pid = seat ? seat.pid : null;
-  if (TOK.mode === 'rigged') {
-    const actor = pid ? TOK_ACTORS.get(pid) : null;
-    if (actor) {
-      actor.root.position.set(pos.x, pos.y, pos.z);
-      actor.root.rotation.set(0, yaw, 0);
-    }
-    if (TOK.aura) {
+  if (seat && seat.actor) {
+    seat.actor.root.position.set(pos.x, pos.y, pos.z);
+    seat.actor.root.rotation.set(0, yaw, 0);
+    if (TOK.aura && seat.auraIdx >= 0) {
       mtx.compose(vp.set(pos.x, pos.y - lift + TOK.auraLift, pos.z), qt.identity(), vs.set(TOK.auraDia, 1, TOK.auraDia));
-      TOK.aura.setMatrixAt(k, mtx);
+      TOK.aura.setMatrixAt(seat.auraIdx, mtx);
       TOK.aura.instanceMatrix.needsUpdate = true;
     }
-  } else {
+  } else if (seat && seat.basicIdx >= 0) {
     const sx = pos.sx != null ? pos.sx : 1;
     const sy = pos.sy != null ? pos.sy : 1;
     const sz = pos.sz != null ? pos.sz : 1;
-    const rig = ensureRig(k);
+    const rig = ensureRig(seat.basicIdx);
     rig.position.set(pos.x, pos.y, pos.z);
     rig.rotation.set(0, yaw, 0);
     rig.scale.set(sx, sy, sz);
     rig.updateMatrix();
     for (const layer of TOK.parts) {
       tmpRigMtx.multiplyMatrices(rig.matrix, layer.localMatrix);
-      layer.mesh.setMatrixAt(k, tmpRigMtx);
+      layer.mesh.setMatrixAt(seat.basicIdx, tmpRigMtx);
     }
   }
   if (TOK.blob) {
     const f = Math.min(1, lift / TOK.cfg.hopLift);
     const s = TOK.blobR * (1 - 0.45 * f);
-    mtx.compose(vp.set(pos.x, pos.y - lift + 0.0012, pos.z), qt.identity(), vs.set(s, 1, s));
+    mtx.compose(vp.set(pos.x, pos.y - lift + 0.0008, pos.z), qt.identity(), vs.set(s, 1, s));
     TOK.blob.setMatrixAt(k, mtx);
     TOK.blob.instanceMatrix.needsUpdate = true;
   }
@@ -1876,24 +1974,35 @@ function transitionActor(actor, nextState, fadeSec, runTimeScale) {
   if (!actor || !actor.mixer) return;
   if (nextState === 'run') {
     if (!actor.runAction) return;
+    actor.model.scale.setScalar(actor.scale);
     const ts = runTimeScale != null ? runTimeScale : 1.15;
     if (actor.state !== 'run') {
       actor.state = 'run';
       actor.runAction.enabled = true;
-      actor.runAction.reset().setLoop(T.LoopRepeat, Infinity).setEffectiveTimeScale(ts).setEffectiveWeight(1).play();
-      if (actor.idleAction) actor.idleAction.crossFadeTo(actor.runAction, fadeSec || 0.13, false);
+      actor.runAction.reset().setLoop(T.LoopRepeat, Infinity).setEffectiveTimeScale(ts).setEffectiveWeight(1);
+      if (actor.idleAction) {
+        actor.runAction.play();
+        actor.idleAction.crossFadeTo(actor.runAction, fadeSec || 0.13, false);
+      } else {
+        actor.runAction.fadeIn(fadeSec || 0.11).play();
+      }
       actor.fadeUntil = TOK.clock + Math.round((fadeSec || 0.13) * 1000) + 35;
     } else {
       actor.runAction.setEffectiveTimeScale(ts);
     }
     return;
   }
-  if (actor.state !== 'idle' && actor.idleAction) {
+  if (actor.state !== 'idle') {
     actor.state = 'idle';
-    actor.idleAction.enabled = true;
-    actor.idleAction.reset().setLoop(T.LoopRepeat, Infinity).setEffectiveTimeScale(1).setEffectiveWeight(1).play();
-    if (actor.phaseOffset) actor.idleAction.time = actor.phaseOffset;
-    if (actor.runAction) actor.runAction.crossFadeTo(actor.idleAction, fadeSec || 0.20, false);
+    if (actor.idleAction) {
+      actor.idleAction.enabled = true;
+      actor.idleAction.reset().setLoop(T.LoopRepeat, Infinity).setEffectiveTimeScale(1).setEffectiveWeight(1).play();
+      if (actor.phaseOffset) actor.idleAction.time = actor.phaseOffset;
+      if (actor.runAction) actor.runAction.crossFadeTo(actor.idleAction, fadeSec || 0.20, false);
+    } else if (actor.runAction) {
+      actor.runAction.fadeOut(fadeSec || 0.18);
+      actor.breathPhase = actor.phaseOffset || 0;
+    }
     actor.fadeUntil = TOK.clock + Math.round((fadeSec || 0.20) * 1000) + 45;
   }
 }
@@ -1910,11 +2019,11 @@ function tokenTick(ts, dtMs) {
     const pos = evalMotion(m, moveDtSec);
     writeSeat(m.idx, pos);
     setCurPose(pid, pos);
-    if (TOK.mode === 'rigged' && m.mode === 'hop' && TOK.clock >= m.t0) {
+    if (m.rigged && m.mode === 'hop' && TOK.clock >= m.t0) {
       const actor = TOK_ACTORS.get(pid);
       if (actor && actor.runAction) {
-        const strideLen = 1.45 * (actor.scale || 1.05);
-        const runTS = Math.min(2.4, Math.max(1.05, (pos.speed * (actor.runDur || 0.6)) / strideLen));
+        const strideLen = (actor.stride > 0 && !actor.idleAction) ? (actor.stride * (actor.scale || 1.05)) : (1.45 * (actor.scale || 1.05));
+        const runTS = Math.min(2.3, Math.max(1.05, (pos.speed * (actor.runDur || 0.6)) / strideLen));
         transitionActor(actor, 'run', 0.13, runTS);
       }
     }
@@ -1924,25 +2033,37 @@ function tokenTick(ts, dtMs) {
       setCurPose(pid, m.end);
       TOK.yaw.set(pid, endYaw);
       writeSeat(m.idx, m.end);
-      if (TOK.mode === 'rigged') {
-        const actor = TOK_ACTORS.get(pid);
-        if (actor && actor.forcedAnim !== 'run') transitionActor(actor, 'idle', 0.20, 1.0);
-      }
+      const actor = TOK_ACTORS.get(pid);
+      if (actor && actor.forcedAnim !== 'run') transitionActor(actor, 'idle', 0.20, 1.0);
       donePid = pid;
     } else moveRunning = true;
   });
 
-  if (hadMove && TOK.mode !== 'rigged') {
+  if (hadMove && TOK.parts.length) {
     for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
   }
 
   let animRunning = false;
   const hidden = typeof document !== 'undefined' && document.hidden;
-  if (TOK.mode === 'rigged' && !hidden) {
+  if (TOK_ACTORS.size && !hidden) {
     TOK_ACTORS.forEach((actor) => {
-      const active = TOK.move.has(actor.pid) || TOK.clock < actor.fadeUntil || actor.forcedAnim === 'run' || !!actor.idleAction;
-      if (active) {
+      if (actor.idleAction) {
         actor.mixer.update(animDtSec);
+        animRunning = true;
+      } else {
+        const mixing = TOK.move.has(actor.pid) || TOK.clock < actor.fadeUntil || actor.forcedAnim === 'run';
+        if (mixing && actor.runAction) {
+          actor.mixer.update(animDtSec);
+        } else {
+          if (actor.runAction && actor.runAction.isRunning()) {
+            actor.runAction.stop();
+            actor.mixer.update(0);
+          }
+          actor.breathPhase = ((actor.breathPhase || 0) + animDtSec) % (actor.idleDur || 2.0);
+          const sy = 1 + 0.014 * Math.sin((actor.breathPhase / (actor.idleDur || 2.0)) * Math.PI * 2);
+          const sxz = 1 / Math.sqrt(sy);
+          actor.model.scale.set(actor.scale * sxz, actor.scale * sy, actor.scale * sxz);
+        }
         animRunning = true;
       }
     });
@@ -1990,21 +2111,23 @@ function tokenFinish() {
     setCurPose(pid, m.end);
     TOK.yaw.set(pid, endYaw);
     writeSeat(m.idx, m.end);
-    if (TOK.mode === 'rigged') {
-      const actor = TOK_ACTORS.get(pid);
-      if (actor && actor.idleAction && actor.forcedAnim !== 'run') {
-        actor.state = 'idle';
-        actor.mixer.stopAllAction();
+    const actor = TOK_ACTORS.get(pid);
+    if (actor && actor.forcedAnim !== 'run') {
+      actor.state = 'idle';
+      actor.mixer.stopAllAction();
+      if (actor.idleAction) {
         actor.idleAction.reset().setLoop(T.LoopRepeat, Infinity).setEffectiveTimeScale(1).setEffectiveWeight(1).play();
         if (actor.phaseOffset) actor.idleAction.time = actor.phaseOffset;
         actor.mixer.update(0.016);
-        actor.fadeUntil = 0;
+      } else {
+        actor.mixer.update(0);
       }
+      actor.fadeUntil = 0;
     }
   });
   TOK.move.clear();
   if (TOK.watch) { clearTimeout(TOK.watch); TOK.watch = 0; }
-  if (TOK.mode !== 'rigged') for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
+  if (TOK.parts.length) for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
   placeTurnRing();
   draw();
   camKick();
@@ -2012,7 +2135,7 @@ function tokenFinish() {
 
 function tokenNeedsTick() {
   if (TOK.move.size) return true;
-  if (TOK.mode !== 'rigged' || !TOK_ACTORS.size || !TOK.seats.length) return false;
+  if (!TOK_ACTORS.size || !TOK.seats.length) return false;
   if (typeof document !== 'undefined' && document.hidden) return false;
   return true;
 }
@@ -2063,11 +2186,11 @@ function computeSegYaws(pts, initYaw, offset) {
   return out;
 }
 
-function createMoveMotion(pathGeo, idx, startYaw, toPos, step, t0, offset) {
+function createMoveMotion(pathGeo, idx, startYaw, toPos, step, t0, offset, isRigged) {
   const segYaws = computeSegYaws(pathGeo.pts, startYaw, offset);
   const endYaw = segYaws.length ? segYaws[segYaws.length - 1] : startYaw;
   const hopDur = pathGeo.seg.length * step;
-  const rigged = TOK.mode === 'rigged';
+  const rigged = isRigged != null ? !!isRigged : (TOK.mode === 'rigged');
   const landMs = rigged ? 0 : TOK.cfg.landMs;
   const lastPt = pathGeo.pts[pathGeo.pts.length - 1];
   return {
@@ -2103,7 +2226,8 @@ function applyFx(p) {
   const path = Array.isArray(p.path) ? p.path.filter((n) => n != null) : [];
   const prev = TOK.move.get(pid);
   const cur = prev ? Object.assign({}, prev.end) : (TOK.cur.get(pid) || TOK.seats[k]);
-  const desc = M.Models.get('token');
+  const seat = TOK.seats[k];
+  const desc = (seat && seat.desc) || M.Models.get('token');
   const offset = (desc && desc.facingOffset) || 0;
 
   if (p.teleport || !path.length) {                  // 传送（入狱 / 回起点）：直接落位并切回 idle
@@ -2115,12 +2239,10 @@ function applyFx(p) {
     setCurPose(pid, at);
     TOK.yaw.set(pid, yaw);
     writeSeat(k, at);
-    if (TOK.mode === 'rigged') {
-      const actor = TOK_ACTORS.get(pid);
-      if (actor && actor.forcedAnim !== 'run') transitionActor(actor, 'idle', 0.16, 1.0);
-    }
+    const actor = TOK_ACTORS.get(pid);
+    if (actor && actor.forcedAnim !== 'run') transitionActor(actor, 'idle', 0.16, 1.0);
     if (toPos != null) TOK.prevPos.set(pid, toPos);
-    if (TOK.mode !== 'rigged') for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
+    if (TOK.parts.length) for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
     placeTurnRing();
     requestRender();
     if (pid === CAM.me) camFocus(pid);
@@ -2130,7 +2252,8 @@ function applyFx(p) {
   }
 
   const n = path.length;
-  const step = Math.min(TOK.cfg.hopStep, (n * SERVER_HOP_MS + 180) / n);
+  const serverStep = (p.stepMs > 0) ? Number(p.stepMs) : SERVER_HOP_MS;
+  const step = Math.max(serverStep, Math.min(TOK.cfg.hopStep, (n * serverStep + 180) / n));
   const pts = [{ x: cur.x, y: cur.y, z: cur.z }];
   for (const idx of path) pts.push(tileAnchorPt(idx));
   const geo = withSegs(pts);
@@ -2140,10 +2263,10 @@ function applyFx(p) {
     prev ? Math.max(TOK.clock, prev.t0 + prev.dur) : TOK.clock,
     camMoveCue(pid)
   );
-  TOK.move.set(pid, createMoveMotion(geo, k, startYaw, to, step, t0, offset));
+  TOK.move.set(pid, createMoveMotion(geo, k, startYaw, to, step, t0, offset, !!(seat && seat.rigged)));
   TOK.prevPos.set(pid, to);
   writeSeat(k, Object.assign({}, cur, { yaw: startYaw, lift: 0, sx: 1, sy: 1, sz: 1 }));
-  if (TOK.mode !== 'rigged') for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
+  if (TOK.parts.length) for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
   tokenKick();
 }
 
@@ -2205,12 +2328,16 @@ function ensureActor(pid, entry, desc, seatIdx = 0) {
     idleAction.reset().setLoop(T.LoopRepeat, Infinity).setEffectiveTimeScale(1).setEffectiveWeight(1).play();
     idleAction.time = phaseOffset;
     mixer.update(0.001);               // 立即采样错相首帧 idle 姿态，绝不显示 A-pose
+  } else {
+    mixer.update(0);                   // 无独立 idle 片段时（如奶娃）采样第 0 帧洁净站立姿态
   }
   actor = {
-    pid, url: entry.url, root, model, mixer, idleAction, runAction,
+    pid, url: entry.url, role: desc.key || 'token', label: desc.label || '',
+    stride: Number(desc.stride) || 0,
+    root, model, mixer, idleAction, runAction,
     state: 'idle', fadeUntil: 0, forcedAnim: null, scale,
     runDur: entry.runClip ? entry.runClip.duration : 0.6,
-    idleDur, phaseOffset
+    idleDur, phaseOffset, breathPhase: phaseOffset
   };
   TOK_ACTORS.set(pid, actor);
   return actor;
@@ -2305,14 +2432,36 @@ function ensureAuraPool(cap) {
   return aura;
 }
 
+function resolveRoleDescriptor(roleKey, baseDesc) {
+  let d = null;
+  try { d = M.Models.get(roleKey); } catch (e) { d = null; }
+  if (!d) return baseDesc;
+  const scaleMul = baseDesc && baseDesc.scale ? (Number(baseDesc.scale) / 1.05) : 1;
+  if (Math.abs(scaleMul - 1) > 1e-4) {
+    return Object.assign({}, d, { scale: (Number(d.scale) || 1.05) * scaleMul });
+  }
+  return d;
+}
+
 function buildTokens() {
-  const desc = M.Models.get('token');
-  TOK.activeSrc = desc.src || '';
-  const glbEntry = desc.src ? ensureGLBLoaded(desc.src) : null;
+  const baseDesc = M.Models.get('token');
+  TOK.activeSrc = baseDesc.src || '';
+  TOK_ACTIVE_SRCS.clear();
 
   TOK.seats.length = 0;
   /* 出局 / 离场的棋子不下场（与 2D 的 display:none 一致）。 */
-  const roster = (ST.players || []).filter(p => p.pos != null && !p.out);
+  const allPlayers = ST.players || [];
+  const allAliveIds = new Set(allPlayers.map(p => p.id));
+  for (const pid of [...TOK_ROLES.keys()]) {
+    if (!allAliveIds.has(pid)) TOK_ROLES.delete(pid);
+  }
+  allPlayers.forEach((p, idx) => {
+    if (!TOK_ROLES.has(p.id)) {
+      TOK_ROLES.set(p.id, TOKEN_ROSTER[idx % TOKEN_ROSTER.length]);
+    }
+  });
+
+  const roster = allPlayers.filter(p => p.pos != null && !p.out);
   const alive = new Set(roster.map(p => p.id));
   for (const k of [...TOK.cur.keys()]) if (!alive.has(k)) TOK.cur.delete(k);
   for (const k of [...TOK.move.keys()]) if (!alive.has(k)) TOK.move.delete(k);
@@ -2331,7 +2480,7 @@ function buildTokens() {
     return;
   }
 
-  const step = (desc.size[0] || 0.2) * SC.berth.stepFactor;
+  const step = (baseDesc.size[0] || 0.2) * SC.berth.stepFactor;
   const byPos = new Map();
   for (const p of roster) {
     if (!byPos.has(p.pos)) byPos.set(p.pos, []);
@@ -2342,7 +2491,7 @@ function buildTokens() {
   const seats = [];
   for (const [pos, list] of byPos) {
     const a = BERTH.on ? berthPoint(pos)
-      : Object.assign(trackAnchor(pos), { y: TILE_TOP + SC.berth.yOffset, nx: 0, nz: 0, on: 'road' });
+      : Object.assign(trackAnchor(pos), { y: berthY(), nx: 0, nz: 0, on: 'road' });
 
     if (a.slots) {
       list.forEach((pl, j) => {
@@ -2366,75 +2515,109 @@ function buildTokens() {
     });
   }
 
-  const wantMode = (glbEntry && glbEntry.status === 'ready' && glbEntry.meshes.length)
-    ? (glbEntry.hasSkin ? 'rigged' : 'glb')
-    : 'placeholder';
+  const riggedSeats = [];
+  const basicSeats = [];
+  seats.forEach((s) => {
+    const roleKey = TOK_ROLES.get(s.pl.id) || 'token.doujie';
+    const rDesc = resolveRoleDescriptor(roleKey, baseDesc);
+    if (rDesc.src) TOK_ACTIVE_SRCS.add(rDesc.src);
+    const entry = rDesc.src ? ensureGLBLoaded(rDesc.src, rDesc) : null;
+    s.roleDesc = rDesc;
+    s.glbEntry = entry;
+    s.rigged = !!(entry && entry.status === 'ready' && entry.hasSkin && entry.meshes.length);
+    if (s.rigged) {
+      s.auraIdx = riggedSeats.length;
+      s.basicIdx = -1;
+      riggedSeats.push(s);
+    } else {
+      s.auraIdx = -1;
+      s.basicIdx = basicSeats.length;
+      basicSeats.push(s);
+    }
+  });
 
-  if (wantMode === 'rigged') {
-    TOK.mode = 'rigged';
-    TOK.parts = [];
-    for (const l of TOK_POOL.layers) { l.mesh.count = 0; l.mesh.visible = false; }
+  if (riggedSeats.length > 0) {
     tokActorsGroup.visible = true;
-    seats.forEach((s, idx) => ensureActor(s.pl.id, glbEntry, desc, idx));
+    const seatIndexByPid = new Map();
+    allPlayers.forEach((p, idx) => seatIndexByPid.set(p.id, idx));
+    const riggedPids = new Set();
+    riggedSeats.forEach((s) => {
+      riggedPids.add(s.pl.id);
+      s.actor = ensureActor(s.pl.id, s.glbEntry, s.roleDesc, seatIndexByPid.get(s.pl.id) || 0);
+    });
+    for (const pid of [...TOK_ACTORS.keys()]) {
+      if (!riggedPids.has(pid)) { disposeActor(TOK_ACTORS.get(pid)); TOK_ACTORS.delete(pid); }
+    }
 
-    const auraCfg = desc.aura || {};
+    const auraCfg = baseDesc.aura || {};
     TOK.auraDia = (Number(auraCfg.radius) || 0.21) * 2;
     TOK.auraLift = auraCfg.yLift != null ? Number(auraCfg.yLift) : 0.002;
     AURA_MAT.opacity = auraCfg.opacity != null ? Number(auraCfg.opacity) : 0.68;
-    const aura = ensureAuraPool(Math.max(16, seats.length));
-    aura.count = seats.length;
-    aura.visible = seats.length > 0;
+    const aura = ensureAuraPool(Math.max(16, riggedSeats.length));
+    aura.count = riggedSeats.length;
+    aura.visible = riggedSeats.length > 0;
     const auraFixed = auraCfg.color && auraCfg.color !== 'self' ? auraCfg.color : null;
-    seats.forEach((s, k) => {
+    riggedSeats.forEach((s, k) => {
       aura.setColorAt(k, col.set(auraFixed || s.pl.color || '#ffffff'));
     });
     if (aura.instanceColor) aura.instanceColor.needsUpdate = true;
     TOK.aura = aura;
-    TOK.blobR = (desc.size[0] || 0.32) * 1.18;
+    TOK.mode = 'rigged';
   } else {
     disposeAllActors();
     tokActorsGroup.visible = false;
     if (TOK_POOL.auraMesh) { TOK_POOL.auraMesh.count = 0; TOK_POOL.auraMesh.visible = false; }
     TOK.aura = null;
+  }
 
+  if (basicSeats.length > 0) {
+    const firstEntry = basicSeats[0].glbEntry;
+    const useStaticGlb = !!(firstEntry && firstEntry.status === 'ready' && !firstEntry.hasSkin && firstEntry.meshes.length);
+    const wantMode = useStaticGlb ? 'glb' : 'placeholder';
     const wantSig = wantMode === 'glb'
-      ? JSON.stringify({ wantMode, url: glbEntry.url, scale: desc.scale })
-      : JSON.stringify({ wantMode, parts: M.Models.partsOf(desc) });
-
-    if (TOK_POOL.sig !== wantSig || TOK_POOL.cap < seats.length) {
-      buildTokenPool(desc, Math.max(16, seats.length), wantMode === 'glb' ? glbEntry : null);
+      ? JSON.stringify({ wantMode, url: firstEntry.url, scale: baseDesc.scale })
+      : JSON.stringify({ wantMode, parts: M.Models.partsOf(baseDesc) });
+    if (TOK_POOL.sig !== wantSig || TOK_POOL.cap < basicSeats.length) {
+      buildTokenPool(baseDesc, Math.max(16, basicSeats.length), useStaticGlb ? firstEntry : null);
       TOK_POOL.sig = wantSig;
     }
-    TOK.mode = TOK_POOL.mode;
     TOK.parts = TOK_POOL.layers;
-
     for (const layer of TOK.parts) {
-      layer.mesh.count = seats.length;
-      layer.mesh.visible = seats.length > 0;
+      layer.mesh.count = basicSeats.length;
+      layer.mesh.visible = true;
       if (layer.colorMode !== 'none') {
-        seats.forEach((s, k) => {
+        basicSeats.forEach((s, k) => {
           layer.mesh.setColorAt(k, col.set(layer.colorMode === 'self' ? (s.pl.color || '#ffffff') : layer.fixedColor));
         });
         layer.mesh.instanceColor.needsUpdate = true;
       }
     }
-    TOK.blobR = (desc.size[0] || 0.2) * 1.45;
+    if (!riggedSeats.length) TOK.mode = TOK_POOL.mode;
+  } else {
+    TOK.parts = [];
+    for (const l of TOK_POOL.layers) { l.mesh.count = 0; l.mesh.visible = false; }
   }
 
+  TOK.blobR = (baseDesc.size[0] || 0.32) * (riggedSeats.length ? 1.18 : 1.45);
   const blob = ensureBlobPool(Math.max(16, seats.length));
   blob.count = seats.length;
   blob.visible = seats.length > 0;
   TOK.blob = blob;
 
   /* ---- 决定每个座位「是直接落位还是走过去」 ---- */
-  const offset = (desc && desc.facingOffset) || 0;
   const seen = new Set();
   seats.forEach((s, k) => {
     const pid = s.pl.id;
+    const desc = s.roleDesc || baseDesc;
+    const offset = (desc && desc.facingOffset) || 0;
     seen.add(pid);
     const defaultYaw = trackFacing(s.pl.pos, desc);
     const curYaw = TOK.yaw.get(pid) != null ? TOK.yaw.get(pid) : defaultYaw;
-    TOK.seats[k] = { pid, x: s.x, y: s.y, z: s.z, yaw: curYaw };
+    TOK.seats[k] = {
+      pid, x: s.x, y: s.y, z: s.z, yaw: curYaw,
+      rigged: !!s.rigged, actor: s.actor || null,
+      auraIdx: s.auraIdx, basicIdx: s.basicIdx, desc
+    };
     const end = { x: s.x, y: s.y, z: s.z, yaw: curYaw, lift: 0, sx: 1, sy: 1, sz: 1 };
     const prevPos = TOK.prevPos.get(pid);
     const cur = TOK.cur.get(pid);
@@ -2442,6 +2625,8 @@ function buildTokens() {
 
     if (active && (active.to === s.pl.pos || prevPos === s.pl.pos)) {
       active.idx = k;
+      active.rigged = !!s.rigged;
+      if (!s.rigged) active.landMs = TOK.cfg.landMs;
       if (active.to === s.pl.pos) {
         const ayaw = active.endYaw != null ? active.endYaw : curYaw;
         active.end = { x: s.x, y: s.y, z: s.z, yaw: ayaw, lift: 0, sx: 1, sy: 1, sz: 1 };
@@ -2467,7 +2652,7 @@ function buildTokens() {
       const startYaw = TOK.yaw.get(pid) != null ? TOK.yaw.get(pid) : defaultYaw;
       TOK.move.set(pid, createMoveMotion(
         path, k, startYaw, s.pl.pos, TOK.cfg.hopStep,
-        Math.max(TOK.clock + TOK.cfg.delay, camMoveCue(pid)), offset
+        Math.max(TOK.clock + TOK.cfg.delay, camMoveCue(pid)), offset, !!s.rigged
       ));
       writeSeat(k, Object.assign({}, cur, { yaw: startYaw, lift: 0, sx: 1, sy: 1, sz: 1 }));
     } else if (delta > 0 || Math.hypot(cur.x - end.x, cur.z - end.z) > 0.02) {
@@ -2502,15 +2687,13 @@ function buildTokens() {
   for (const pid of [...TOK.yaw.keys()]) if (!seen.has(pid)) TOK.yaw.delete(pid);
   for (const p of roster) TOK.prevPos.set(p.id, p.pos);
 
-  if (TOK.mode === 'rigged') {
-    TOK_ACTORS.forEach((actor) => {
-      if (!TOK.move.has(actor.pid) && actor.state === 'run' && actor.forcedAnim !== 'run') {
-        transitionActor(actor, 'idle', 0.20, 1.0);
-      }
-    });
-  }
+  TOK_ACTORS.forEach((actor) => {
+    if (!TOK.move.has(actor.pid) && actor.state === 'run' && actor.forcedAnim !== 'run') {
+      transitionActor(actor, 'idle', 0.20, 1.0);
+    }
+  });
 
-  if (TOK.mode !== 'rigged') for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
+  if (TOK.parts.length) for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
   if (TOK.blob) TOK.blob.instanceMatrix.needsUpdate = true;
   if (TOK.aura) TOK.aura.instanceMatrix.needsUpdate = true;
   tokenKick();
@@ -2724,11 +2907,12 @@ function dieMaterial(v, d) {
 const DIE_FACE_ORDER = [3, 4, 1, 6, 2, 5];
 
 const diceGroup = new T.Group();
+diceGroup.name = 'Gameplay dice';
 scene.add(diceGroup);
 const dieObjs = [];
 let DICE = null, TRAY = null, diceSig = '';
 
-const plazaFaceY = () => TILE_TOP + SC.plaza.yOffset;   // 广场铺装面 = 骰盘落地基准
+const plazaFaceY = () => legacyBody.visible ? (TILE_TOP + SC.plaza.yOffset) : (0.767 - TRAY.yOffset - TRAY.deckY);
 
 let dieAnimId = 0;
 let dieShadowTick = 0;
@@ -2760,7 +2944,7 @@ function layoutDice() {
 function buildDiceSet() {
   DICE = M.Models.get('dice');
   TRAY = M.Models.get('diceTray');
-  const sig = JSON.stringify([DICE, TRAY, TILE_TOP, SC.plaza.yOffset]);
+  const sig = JSON.stringify([DICE, TRAY, TILE_TOP, SC.plaza.yOffset, legacyBody.visible]);
   if (sig === diceSig && dieObjs.length) { layoutDice(); return; }
 
   const keepQ = dieObjs.map((d) => d.quaternion.clone());   // 重建不重置上一掷的朝向
@@ -2769,8 +2953,8 @@ function buildDiceSet() {
   dieObjs.length = 0;
   const base = plazaFaceY();
 
-  /* ---- 骰盘：按 parts 逐个摆；rot 由 part 自带（torus 要横放） ---- */
-  for (const part of M.Models.partsOf(TRAY)) {
+  /* ---- 骰盘：M02 自带中央庭院台面，仅程序化底座模式下绘制契约 TRAY 部件 ---- */
+  for (const part of (legacyBody.visible ? M.Models.partsOf(TRAY) : [])) {
     const mesh = new T.Mesh(partGeo(part), new T.MeshStandardMaterial({
       color: part.color || '#ffffff',
       roughness: part.roughness == null ? TRAY.roughness : part.roughness,
@@ -2993,7 +3177,7 @@ let drag = null;
    全部合成 1 个 InstancedMesh，**不进 scene**：0 drawcall、不参与渲染与阴影，
    只喂给 Raycaster；取最近的命中 = 视觉上最靠前的物体，遮挡关系天然正确。
    ⚠ 地物柱必须按真实占地铺，不能铺满整格：铺满会让楼旁空地「抢」走后面那格的点击。 */
-const PICK_CAP = tiles.length * 2;
+const PICK_CAP = tiles.length * 2 + 12;        // 预留 7 处设施冠层及游乐场入口拾取盒
 const PICK_RC = new T.Raycaster();
 const PICK_NDC = new T.Vector2();
 const pickMesh = new T.InstancedMesh(new T.BoxGeometry(1, 1, 1), new T.MeshBasicMaterial(), PICK_CAP);
@@ -3008,19 +3192,17 @@ function pushPickBox(x, z, w, h, d, yBot, tileIdx) {
   pickMap[pickN++] = tileIdx;
 }
 
-/* 该格「立在地块上的东西」的占地柱：中心、宽（沿边）/进深（径向）、高度（相对 TILE_TOP）。
-   尺寸一律从契约读，和各 build* 用同一套位移公式，改造型只改契约、这里不用动。 */
+/* 该格「立在地块上的东西」的占地柱：中心、宽（沿边）/进深（径向）、高度（相对 TILE_TOP）。 */
 function occupiedBox(t) {
   const ck = CORNER_MODEL[t.i];
   if (ck) {
+    if (!legacyBody.visible) return null;
     const m = M.Models.get(ck);
     return { x: t.cx, z: t.cz, w: m.size[0], d: m.size[2], h: m.size[1] };
   }
-  const cell = cellOf(t.i);
-  const st = M.modelsFor(cell.houses, cell.landmark, tileKind(t));
+  const st = buildingState(t);
   if (!st.count && !st.crown) return null;                      // 空地：只留地面板
-  const desc = st.tier === 'empty' ? null
-    : (st.tier === 'station' ? M.Models.get('station') : M.Models.get('house', st.tier));
+  const desc = visibleBuilding(st);
   const dep = desc ? desc.size[2] : 0.34;
   const horiz = (t.side === 'N' || t.side === 'S');
   const half = (horiz ? t.w : t.d) / 2 - 0.12;                  // 与 buildHouses 同口径
@@ -3030,7 +3212,7 @@ function occupiedBox(t) {
   if (st.crown) {
     /* 冠层踩在建筑顶面上，层高 = 建筑高 + L.y + 半层 */
     for (const L of M.crownLayers(st.crown, { base: st.crownBase })) {
-      h = Math.max(h, (desc ? desc.size[1] : 0) + L.y + L.size[1] / 2);
+      h = Math.max(h, (desc ? (desc.crownHeight ?? desc.size[1]) : 0) + L.y + L.size[1] / 2);
     }
   }
   const rad = desc ? desc.size[2] : dep;
@@ -3042,10 +3224,26 @@ function occupiedBox(t) {
   };
 }
 
+function pushFacilityPick(site) {
+  for (const { min, max } of site.art.pickBounds) {
+    pushPickBox((min.x + max.x) / 2, (min.z + max.z) / 2,
+      max.x - min.x, max.y - min.y, max.z - min.z, min.y, site.index);
+  }
+  const levels = M.crownLayers(cellOf(site.index).landmark, { base: false });
+  if (!levels.length) return;
+  const low = Math.min(...levels.map(l => l.y - l.size[1] / 2));
+  const high = Math.max(...levels.map(l => l.y + l.size[1] / 2));
+  const width = Math.max(...levels.map(l => l.size[0]));
+  const depth = Math.max(...levels.map(l => l.size[2]));
+  pushPickBox(site.anchor[0], site.anchor[2], width, high - low, depth, site.art.bounds.max.y + low, site.index);
+}
+
 function buildPick() {
   pickN = 0;
   for (const t of tiles) {
     pushPickBox(t.cx, t.cz, t.w - 0.02, TH, t.d - 0.02, Y0, t.i);   // 地块本体
+    const site = facilities.at(t.i);
+    if (site) { pushFacilityPick(site); continue; }
     const b = occupiedBox(t);
     if (b) pushPickBox(b.x, b.z, b.w, b.h, b.d, TILE_TOP - 0.02, t.i);
   }
@@ -3850,13 +4048,9 @@ function poke() {
 }
 
 function activeMixerCount() {
-  if (TOK.mode !== 'rigged') return 0;
+  if (!TOK_ACTORS.size) return 0;
   if (typeof document !== 'undefined' && document.hidden) return 0;
-  let n = 0;
-  TOK_ACTORS.forEach((a) => {
-    if (TOK.move.has(a.pid) || TOK.clock < a.fadeUntil || a.forcedAnim === 'run' || !!a.idleAction) n++;
-  });
-  return n;
+  return TOK_ACTORS.size;
 }
 
 function setTokenAnim(pidOrAll, mode) {
@@ -3873,36 +4067,71 @@ function setTokenAnim(pidOrAll, mode) {
   requestRender();
 }
 
+function summarizeGlbEntry(src, desc) {
+  if (!src) return null;
+  const url = resolveBoardUrl(src);
+  const entry = GLB_CACHE.get(url);
+  return {
+    label: (desc && desc.label) || null,
+    src,
+    url,
+    status: entry ? entry.status : 'idle',
+    progress: entry ? +entry.progress.toFixed(3) : 0,
+    loadMs: entry ? entry.loadMs : 0,
+    meshCount: entry ? entry.meshes.length : 0,
+    triangles: entry ? entry.triangles : 0,
+    hasSkin: !!(entry && entry.hasSkin),
+    clips: entry ? entry.clipNames.slice() : [],
+    error: entry ? entry.error : null
+  };
+}
+
 function tokenAssetInfo() {
-  const desc = M.Models.get('token') || {};
-  const src = desc.src || '';
+  const baseDesc = M.Models.get('token') || {};
+  const doujieDesc = resolveRoleDescriptor('token.doujie', baseDesc);
+  const naiwaDesc = resolveRoleDescriptor('token.naiwa', baseDesc);
+  const models = {
+    doujie: summarizeGlbEntry(doujieDesc.src, doujieDesc),
+    naiwa: summarizeGlbEntry(naiwaDesc.src, naiwaDesc)
+  };
+  const activeEntries = [...TOK_ACTIVE_SRCS].map(s => GLB_CACHE.get(resolveBoardUrl(s))).filter(Boolean);
+  const src = baseDesc.src || '';
   const url = src ? resolveBoardUrl(src) : '';
-  const entry = url ? GLB_CACHE.get(url) : null;
+  const baseEntry = url ? GLB_CACHE.get(url) : null;
+  const primaryEntry = activeEntries[0] || baseEntry;
+  const status = activeEntries.length
+    ? (activeEntries.every(e => e.status === 'ready') ? 'ready'
+      : activeEntries.some(e => e.status === 'error') ? 'error' : 'loading')
+    : (baseEntry ? baseEntry.status : (src ? 'idle' : 'none'));
+  const clips = [...new Set(activeEntries.flatMap(e => e.clipNames || []).concat(baseEntry ? baseEntry.clipNames : []))];
   const actors = [...TOK_ACTORS.values()].map((a) => ({
     pid: a.pid,
+    role: a.role,
+    label: a.label,
     state: a.state,
     forcedAnim: a.forcedAnim,
     timeScale: +(a.runAction ? a.runAction.getEffectiveTimeScale() : 1).toFixed(2),
-    idleTime: a.idleAction ? +a.idleAction.time.toFixed(3) : 0,
+    idleTime: +(a.idleAction ? a.idleAction.time : (a.breathPhase || 0)).toFixed(3),
     phaseOffset: +(a.phaseOffset || 0).toFixed(3)
   }));
   return {
     mode: TOK.mode,
     src: src || null,
     url: url || null,
-    status: entry ? entry.status : (src ? 'idle' : 'none'),
-    progress: entry ? +entry.progress.toFixed(3) : 0,
-    loadMs: entry ? entry.loadMs : 0,
-    meshCount: entry ? entry.meshes.length : 0,
-    trianglesPerToken: entry ? entry.triangles : 0,
-    hasSkin: !!(entry && entry.hasSkin),
-    clips: entry ? entry.clipNames.slice() : [],
+    status,
+    progress: primaryEntry ? +primaryEntry.progress.toFixed(3) : 0,
+    loadMs: primaryEntry ? primaryEntry.loadMs : 0,
+    meshCount: primaryEntry ? primaryEntry.meshes.length : 0,
+    trianglesPerToken: primaryEntry ? primaryEntry.triangles : 0,
+    hasSkin: activeEntries.some(e => e.hasSkin) || !!(baseEntry && baseEntry.hasSkin),
+    clips,
     totalMixers: TOK_ACTORS.size,
     activeMixers: activeMixerCount(),
     idleBreathing: isIdleBreathingActive(),
     idleTargetFps: idleTargetFps(),
+    models,
     actors,
-    error: entry ? entry.error : null
+    error: (activeEntries.find(e => e.error) || primaryEntry)?.error || null
   };
 }
 
@@ -3910,17 +4139,19 @@ function assetsInfo() {
   const token = tokenAssetInfo();
   return {
     token,
+    boardBody: { status: bodyStatus, hasBoard: !!authoredBody, visible: !!(authoredBody && authoredBody.visible) },
+    facilities: facilities.info(),
+    districts: districtInfo(),
+    sky: { ready: !!skyDome, name: skyDome.name },
     idleBreathing: token.idleBreathing,
     idleTargetFps: token.idleTargetFps
   };
 }
 
 function renderStatsInfo() {
-  const desc = M.Models.get('token') || {};
-  const src = desc.src || '';
-  const entry = src ? GLB_CACHE.get(resolveBoardUrl(src)) : null;
   const animStates = {};
   TOK_ACTORS.forEach((a) => { animStates[a.pid] = a.state; });
+  const tok = tokenAssetInfo();
   return {
     drawcalls: renderer.info.render.calls,
     triangles: renderer.info.render.triangles,
@@ -3929,7 +4160,7 @@ function renderStatsInfo() {
     quality: Object.assign({}, QUALITY),
     tokenMode: TOK.mode,
     tokenCount: TOK.seats.length,
-    clips: entry ? entry.clipNames.slice() : [],
+    clips: tok.clips,
     totalMixers: TOK_ACTORS.size,
     activeMixers: activeMixerCount(),
     idleBreathing: isIdleBreathingActive(),
@@ -3958,9 +4189,11 @@ window.__MPB = {
     moving: [...TOK.move.keys()],
     actors: [...TOK_ACTORS.values()].map(a => ({
       pid: a.pid,
+      role: a.role,
+      label: a.label,
       state: a.state,
       forcedAnim: a.forcedAnim,
-      idleTime: a.idleAction ? +a.idleAction.time.toFixed(3) : 0,
+      idleTime: +(a.idleAction ? a.idleAction.time : (a.breathPhase || 0)).toFixed(3),
       phaseOffset: +(a.phaseOffset || 0).toFixed(3)
     })),
     motions: [...TOK.move.entries()].map(([id, m]) => ({
@@ -4040,6 +4273,7 @@ window.__MPB = {
      __MPB.setRoad({width:.62,color:'#2f3a49'}) / __MPB.setScene({band:{inset:.12}})
      旧口 setRoad({bandInset}) 仍可用，内部映射到 scene.band.inset。 */
   setRoad: (patch) => {
+    useEditableLayout();
     const p = { ...(patch || {}) };
     if (p.bandInset != null) {
       M.Models.register('scene', { band: { inset: p.bandInset } });
@@ -4052,13 +4286,14 @@ window.__MPB = {
   road: () => ({ ...ROAD, bandInset: SC.band.inset,
                  inR: +ROAD_IN().toFixed(3), outR: +ROAD_OUT().toFixed(3),
                  bandR: +BAND_C().toFixed(3), front: +FRONT().toFixed(3) }),
-  setScene: (patch) => { M.Models.register('scene', patch || {}); relayout(); return { ...M.Models.get('scene') }; },
+  setScene: (patch) => { useEditableLayout(); M.Models.register('scene', patch || {}); relayout(); return { ...M.Models.get('scene') }; },
   /* 注意别叫 scene —— 上面 __MPB.scene 是 Three.js 场景对象，同名会把它覆盖掉 */
   sceneCfg: () => JSON.parse(JSON.stringify(M.Models.get('scene'))),
   trackCfg: () => ({ ...M.Models.get('track') }),
   /* 换模型验收：setModel('crown', {ring:{...}}) 只重建模型；
      setModel('track'|'scene', ...) 是场景参数，必须整盘重排。 */
   setModel: (key, patch) => {
+    if (key === 'track' || key === 'scene' || key === 'diceTray' || key.startsWith('corner.')) useEditableLayout();
     M.Models.register(key, patch);
     (key === 'track' || key === 'scene') ? relayout() : rebuildAll();
   },
@@ -4122,12 +4357,12 @@ window.__MPB = {
   /* 当前每个有主格子的渲染判定（验收用，不必截图也能对） */
   audit: () => tiles.map((t) => {
     const c = cellOf(t.i);
-    const st = M.modelsFor(c.houses, c.landmark, tileKind(t));
+    const st = buildingState(t);
     return { i: t.i, name: t.data.n, kind: tileKind(t), owner: c.owner,
              houses: c.houses, landmark: c.landmark, mortgaged: c.mortgaged,
              cx: t.cx, cz: t.cz, side: t.side, w: t.w, d: t.d,
              tier: st.tier, count: st.count, crown: st.crown,
-             crownUnits: st.crown ? M.crownLayers(st.crown, { base: st.crownBase }).length : 0 };
+             crownUnits: st.crown ? M.crownLayers(st.crown, { base: !facilities.at(t.i) && st.crownBase }).length : 0 };
   })
 };
 
@@ -4188,6 +4423,9 @@ let lastStateJson = '';
 
 const B3D = {
   mount, unmount, resize, syncDice, applyFx,
+  bodyStatus: () => bodyStatus, retryBody: ensureBoardBody,
+  facilitiesInfo: facilities.info, retryFacilities,
+  districtInfo,
   assets: assetsInfo,
   renderStats: renderStatsInfo,
   setTokenAnim,
@@ -4345,6 +4583,59 @@ const B3D = {
   set onTileClick(fn) { onTileClick = typeof fn === 'function' ? fn : null; if (!onTileClick) highlight(-1); }
 };
 
+function showProceduralBody() {
+  legacyBody.visible = true;
+  if (authoredBody) authoredBody.visible = false;
+  mountingPoints = null;
+  buildNames(); rebuildRoads(); buildCorners(); buildDiceSet(); buildPick(); buildTokens();
+  requestRender();
+}
+
+function useEditableLayout() {
+  if (editingLayout) return;
+  editingLayout = true;
+  showProceduralBody();
+}
+
+function loadFacilityModels() {
+  return facilities.load(() => {
+    if (!editingLayout) return refreshBoardArt();
+    facilities.installPending();
+  });
+}
+
+function retryFacilities() {
+  if (authoredBody) return loadFacilityModels();
+  return ensureBoardBody().then(() => authoredBody && loadFacilityModels());
+}
+
+function ensureBoardBody() {
+  if (bodyRequest) return bodyRequest;
+  bodyStatus = 'loading';
+  bodyRequest = loadBoardBody(tiles, districtAnisotropy).then(({ board, anchors }) => {
+    authoredBody = board;
+    board.add(facilities.group);
+    scene.add(board);
+    board.visible = !editingLayout;
+    if (!editingLayout) {
+      legacyBody.visible = false;
+      mountingPoints = anchors;
+      buildDiceSet();
+      buildTokens();
+      refreshBoardArt();
+    }
+    bodyStatus = 'ready';
+    loadFacilityModels();
+    requestRender();
+  }).catch((error) => {
+    bodyStatus = 'error'; bodyRequest = null;
+    showProceduralBody();
+    console.warn('[board3d] 棋盘本体加载失败，回退程序化棋盘:', error);
+  });
+  return bodyRequest;
+}
+
+ensureBoardBody();
 window.B3D = B3D;
 export { B3D, tiles, BOARD, GROUPS, scene, cam, renderer, canvas, normalizeState };
 export default B3D;
