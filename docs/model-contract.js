@@ -41,8 +41,10 @@
  *   底色更白、坑点更大更深、清漆更亮。渲染层按 face.red.values 识别红点面，
  *   契约只添字段，不动结构。
  *
- * 未覆盖：真正的 GLB / GLTF 资源（partGeo / unitGeo 里没有 `src` 分支，也没有 loader）。
- *         要上美术模型时，加一个 loader 分支即可，契约结构不用动。
+ * v2.8（2026-12-06）：**棋子接入外部 GLB + 玩家颜色底座环**。
+ *   `token` 新增 `src`（`'assets/tokens/doujie.glb'`，Draco 压缩 GLB）、`scale`、
+ *   `facingOffset` 与 `pedestal`（玩家专属颜色圆环底座），同时保留 `parts`
+ *   作为加载中 / 加载失败时的零阻塞占位兜底。
  *
  * 边界：本文件不碰 three.js / 世界坐标计算 / 材质实例 / 合批桶 / state。
  *       只给「参数与规则」，位置怎么算、实例怎么合批仍归渲染层。
@@ -107,21 +109,32 @@
 
   /* 复合造型：parts 每项 = 一个基本体，渲染层按 part 各出一个 InstancedMesh（单部件仍走同一函数）。
      color: 'self' 表示吃实例色（玩家色），十六进制串表示固定色。
-     换真正的 Q 版人物时：加 `src: 'xx.glb'` 即可，part 层不用动。 */
+     外部 GLB 棋子走 src + scale + pedestal（玩家颜色底座环），parts 保留作加载中/失败兜底。 */
   define('token', {
-    label: '棋子占位（Q 版小人底稿）',
+    label: '棋子（豆姐 3D 模型 + 玩家颜色底座环，加载中回退 Q 版占位）',
     geo: 'composite',
-    /* v2.7：整体放大 1.5 倍（用户要求，0.2/0.38 底稿在 1.0 格里太不显眼）。
-       parts 尺寸与 pos 一并 ×1.5，包围盒语义不变 —— 同格多子的列距
-       step = size[0] × stepFactor 自动跟随，不需要动 berth。 */
+    src: 'assets/tokens/doujie.glb',       // 外部 GLB（Draco，Y-Up，minY=0，正面 +Z，高 0.57）
+    scale: 1.05,                           // 展示缩放：角色高 ~0.60，宽 ~0.327 (< 角格步距 0.34)
+    facingOffset: 0,                       // 模型正面严格朝 +Z
+    pedestal: {                            // 玩家颜色底座环（GLB 不带底座，渲染层统一托底）
+      radius: 0.16,                        // 底座外径 0.32（< 0.34 角格步距，且小于当前回合光环内径 0.358）
+      height: 0.052,                       // 底座总厚（角色脚底稳立 y = pedestal.height 顶面）
+      ringTube: 0.018,                     // 外圈玩家色立体圆环管径
+      glowInner: 0.115,                    // 顶面高亮玩家色细环内径
+      glowOuter: 0.146,                    // 顶面高亮玩家色细环外径
+      rimColor: 'self',                    // 吃玩家专属色
+      coreColor: '#1a2538',                // 深色托盘衬底
+      seg: 28                              // 圆盘/圆环分段数
+    },
+    /* 兜底占位部件（GLB 加载中/加载失败时自动回退） */
     parts: [
       { name: 'base', geo: 'cyl',    size: [0.30, 0.075, 0.30], pos: [0, 0.0375, 0], color: '#cdc7b8' },
       { name: 'body', geo: 'cone',   size: [0.24, 0.33, 0.24],  pos: [0, 0.24,   0], color: 'self'    },
       { name: 'head', geo: 'sphere', size: [0.165, 0.165, 0.165], pos: [0, 0.495, 0], color: 'self'  }
     ],
-    size: [0.30, 0.57, 0.30],          // 包围盒，仅给「需要整体高度」的调用点用
+    size: [0.32, 0.65, 0.32],              // 整体包围盒：宽 0.32、总高 0.052 + 0.57×1.05 ≈ 0.65
     castShadow: true,
-    replaceWith: '真正的 Q 版人物（GLTF 走 src 字段）'
+    replaceWith: '更多角色 GLB 变体（按 src 替换，pedestal 复用）'
   });
 
   /* 骰子（v2.3）：两枚，摆在中央骰盘上。原来是页面里的 DIE_SIZE / DIE_Y / DIE_FACE_ORDER

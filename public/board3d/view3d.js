@@ -14,6 +14,12 @@
    调试口沿用 window.__MPB（headless 验收脚本都靠它）。
    ============================================================ */
 import * as T from './vendor/three.module.min.js';
+import { GLTFLoader } from './vendor/GLTFLoader.js';
+import { DRACOLoader } from './vendor/DRACOLoader.js';
+
+const DRACO_DIR_URL = new URL('./vendor/draco/', import.meta.url).href;
+const resolveBoardUrl = (rel) => new URL(rel, import.meta.url).href;
+const SERVER_HOP_MS = (typeof window !== 'undefined' && Number(window.MP_HOP_MS) > 0) ? Number(window.MP_HOP_MS) : 165;
 
 const M = globalThis.MP3DModels;
 if (!M) throw new Error('model-contract.js 未加载（view3d.js 之前要先引 model-contract.js）');
@@ -967,7 +973,7 @@ function placeTurnRing() {
   const at = TOK.cur.get(turnPid);
   if (!at) { turnRing.visible = false; return; }
   turnRing.visible = true;
-  turnRing.position.set(at.x, at.y + 0.004, at.z);
+  turnRing.position.set(at.x, at.y - (at.lift || 0) + 0.004, at.z);
 }
 
 function turnIntro() {
@@ -1282,44 +1288,215 @@ function berthPoint(i) {
     : { x: s * c, z: t.cz, y, tx: 0, tz: 1, nx, nz, on: 'road' };
 }
 
-const tokenMeshes = [];
+/* ---------- 5.4b GLB + Draco 自托管加载器（全局只加载一次并缓存复用） ---------- */
+const GLB_CACHE = new Map();       // resolvedUrl -> { src, url, status, progress, loadedBytes, totalBytes, loadMs, error, meshes, triangles }
+let sharedGLTF = null, sharedDraco = null;
 
-/* ---------- 5.4b 走格动画（S3） ----------
+function getGLTFLoader() {
+  if (!sharedGLTF) {
+    sharedDraco = new DRACOLoader();
+    sharedDraco.setDecoderPath(DRACO_DIR_URL);
+    sharedDraco.setWorkerLimit(1);
+    sharedGLTF = new GLTFLoader();
+    sharedGLTF.setDRACOLoader(sharedDraco);
+  }
+  return sharedGLTF;
+}
+
+let mountEl = null, mountRO = null, mounted = false;
+const LOAD_UI = { el: null, txt: null, bar: null, hideTimer: 0 };
+
+function ensureLoadUI() {
+  if (!mountEl) return null;
+  if (!LOAD_UI.el) {
+    const wrap = document.createElement('div');
+    wrap.id = 'b3dLoadPill';
+    wrap.style.cssText =
+      'position:absolute;left:50%;bottom:14px;transform:translateX(-50%);z-index:20;' +
+      'min-width:190px;max-width:260px;padding:7px 12px;border-radius:10px;' +
+      'background:rgba(8,13,24,0.88);border:1px solid rgba(140,180,245,0.28);' +
+      'color:#dbeafe;font:12px/1.35 system-ui,-apple-system,sans-serif;' +
+      'pointer-events:none;box-shadow:0 6px 20px rgba(0,0,0,0.45);display:none';
+    const txt = document.createElement('div');
+    txt.style.cssText = 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center;margin-bottom:5px';
+    const track = document.createElement('div');
+    track.style.cssText = 'height:3px;border-radius:3px;background:rgba(255,255,255,0.14);overflow:hidden';
+    const bar = document.createElement('div');
+    bar.style.cssText = 'height:100%;width:0%;border-radius:3px;background:linear-gradient(90deg,#38bdf8,#f5c451);transition:width .12s ease-out';
+    track.appendChild(bar);
+    wrap.appendChild(txt);
+    wrap.appendChild(track);
+    LOAD_UI.el = wrap;
+    LOAD_UI.txt = txt;
+    LOAD_UI.bar = bar;
+  }
+  if (LOAD_UI.el.parentNode !== mountEl) mountEl.appendChild(LOAD_UI.el);
+  return LOAD_UI.el;
+}
+
+function updateLoadUI(entry) {
+  if (LOAD_UI.hideTimer) { clearTimeout(LOAD_UI.hideTimer); LOAD_UI.hideTimer = 0; }
+  const el = ensureLoadUI();
+  if (!el) return;
+  if (!entry || entry.status === 'ready') {
+    el.style.display = 'none';
+    return;
+  }
+  if (entry.status === 'error') {
+    el.style.display = 'block';
+    LOAD_UI.txt.textContent = '3D 棋子加载失败，已切换占位模型';
+    LOAD_UI.bar.style.width = '100%';
+    LOAD_UI.hideTimer = setTimeout(() => {
+      LOAD_UI.hideTimer = 0;
+      if (LOAD_UI.el) LOAD_UI.el.style.display = 'none';
+    }, 1800);
+    return;
+  }
+  const pct = Math.max(5, Math.min(99, Math.round((entry.progress || 0) * 100)));
+  el.style.display = 'block';
+  LOAD_UI.txt.textContent = `加载 3D 棋子模型 ${pct}%`;
+  LOAD_UI.bar.style.width = `${pct}%`;
+}
+
+function prepareGLBMaterial(srcMat) {
+  const mat = srcMat || new T.MeshStandardMaterial({ color: 0xffffff, roughness: 0.6, metalness: 0 });
+  const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  if (mat.map) {
+    mat.map.colorSpace = T.SRGBColorSpace;
+    mat.map.anisotropy = maxAniso;
+    mat.map.needsUpdate = true;
+    /* 夜景光照下用同源贴图做轻量自发光补光，保证面部与红围巾四面清晰不发黑 */
+    mat.emissive = new T.Color(0xffffff);
+    mat.emissiveMap = mat.map;
+    mat.emissiveIntensity = 0.28;
+  }
+  if (mat.roughnessMap) {
+    mat.roughnessMap.anisotropy = maxAniso;
+    mat.roughnessMap.needsUpdate = true;
+  }
+  mat.needsUpdate = true;
+  return mat;
+}
+
+function ensureGLBLoaded(src) {
+  if (!src) return null;
+  const url = resolveBoardUrl(src);
+  if (GLB_CACHE.has(url)) return GLB_CACHE.get(url);
+
+  const entry = {
+    src, url, status: 'loading', progress: 0.05,
+    loadedBytes: 0, totalBytes: 0, loadMs: 0, error: null,
+    meshes: [], triangles: 0, minY: 0
+  };
+  GLB_CACHE.set(url, entry);
+  const t0 = performance.now();
+  updateLoadUI(entry);
+
+  getGLTFLoader().load(
+    url,
+    (gltf) => {
+      gltf.scene.updateMatrixWorld(true);
+      const box = new T.Box3().setFromObject(gltf.scene);
+      entry.minY = Number.isFinite(box.min.y) ? box.min.y : 0;
+      const meshes = [];
+      let tris = 0;
+      gltf.scene.traverse((obj) => {
+        if (!obj.isMesh || !obj.geometry) return;
+        const geo = obj.geometry;
+        if (geo.index) tris += Math.round(geo.index.count / 3);
+        else if (geo.attributes && geo.attributes.position) tris += Math.round(geo.attributes.position.count / 3);
+        const rawMat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+        const mat = prepareGLBMaterial(rawMat);
+        meshes.push({ geometry: geo, material: mat, localMatrix: obj.matrixWorld.clone() });
+      });
+      if (!meshes.length) {
+        entry.status = 'error';
+        entry.error = 'GLB contains no mesh';
+        entry.loadMs = Math.round(performance.now() - t0);
+        updateLoadUI(entry);
+        return;
+      }
+      entry.meshes = meshes;
+      entry.triangles = tris;
+      entry.status = 'ready';
+      entry.progress = 1;
+      entry.loadMs = Math.round(performance.now() - t0);
+      updateLoadUI(entry);
+      if (TOK.activeSrc === src) {
+        buildTokens();
+        placeTurnRing();
+        requestRender();
+        stat();
+      }
+    },
+    (xhr) => {
+      entry.loadedBytes = (xhr && xhr.loaded) || 0;
+      entry.totalBytes = (xhr && xhr.total) || 0;
+      entry.progress = entry.totalBytes > 0
+        ? Math.min(0.95, entry.loadedBytes / entry.totalBytes)
+        : Math.min(0.9, entry.loadedBytes / 370000);
+      if (TOK.activeSrc === src && entry.status === 'loading') updateLoadUI(entry);
+    },
+    (err) => {
+      entry.status = 'error';
+      entry.error = String((err && err.message) || err || 'load error');
+      entry.loadMs = Math.round(performance.now() - t0);
+      console.warn('[3D] GLB 加载失败，回退占位棋子:', url, err);
+      if (TOK.activeSrc === src) updateLoadUI(entry);
+    }
+  );
+  return entry;
+}
+
+/* ---------- 5.4c 走格动画（S3 + 朝向转向 + 起跳压扁回弹） ----------
    位置唯一真相仍是 state.players[].pos —— 这一层只管「怎么走过去」：
    pos 变化 → 沿直角环的路心锚点逐格插值，末端落到泊位座位（多子错开的那一格）。
-   全部作用在 InstancedMesh 的**实例矩阵**上，与棋子造型无关：
-   register('token', …) 换任何模型（方块 / GLB / 复合部件），动画逻辑一行都不用改。
+   全部作用在座位外层 Group（TOK.rigs）与合批 InstancedMesh 实例矩阵上：
+   GLB 几何与材质全局只加载一份、零深拷贝，走棋只更新外层 Group 变换。
    几个必须守住的边界：
      · 传送（回起点 / 入狱 / 抽卡）不铺假路径 —— 位移 > maxStep 直接落位
      · setState 每秒一次，重建时若该玩家还在走，接着走，不能跳回终点
      · headless 没有 rAF，用 __MPB.animTick(ms) 手动推进（与浏览器同一套时钟） */
-/* 镜头状态机（CAM）在第 7.2 节才定义，可 buildTokens() 在本节末就随首屏跑一次 ——
-   那时候走格闸门 camMoveCue 还不能读 CAM（撞 TDZ）。用这个开关挡住：
-   CAM 定义完置 true，之前的调用一律「不拦」。 */
+const wrapPi = (a) => {
+  a = (a + Math.PI) % (Math.PI * 2);
+  if (a < 0) a += Math.PI * 2;
+  return a - Math.PI;
+};
+
 let camUp = false;
 const TOK = {
   clock: 0, raf: 0, last: 0, shadowTick: 0,
-  move: new Map(),        // pid -> {pts, seg, L, t0, dur, end, idx}
-  cur: new Map(),         // pid -> 当前渲染位置（跨 rebuild 保持连续）
+  move: new Map(),        // pid -> {pts, seg, segYaws, startYaw, endYaw, L, t0, dur, hopDur, landMs, end, idx}
+  cur: new Map(),         // pid -> 当前渲染位姿 {x, y, z, yaw, lift, sx, sy, sz}
+  yaw: new Map(),         // pid -> 当前朝向弧度（+Z 基准）
   prevPos: new Map(),     // pid -> 上一快照的 pos
-  seats: [],              // 实例下标 -> {pid, x, y, z}
-  parts: [],              // [{mesh, part}]
-  /* 节拍对齐 2D animateMove：它每格 `await sleep(HOP_MS=165)`，
-     棋子本身带 .16s ease 过渡 —— 即「一格 165ms、格内一次加减速」。
-     这里同样 165ms 一格，格内前 hopAir 走抛物线、余下落定，形成逐格顿挫。 */
+  seats: [],              // 实例下标 -> {pid, x, y, z, yaw}
+  parts: [],              // [{mesh, localMatrix, colorMode, fixedColor}]
+  rigs: [],               // 每枚棋子的外层 THREE.Group（只更新位姿/缩放矩阵）
+  mode: 'placeholder',    // 'glb' | 'placeholder'
+  activeSrc: '',
   cfg: {
-    hopStep: 206,           // 每格时长（2D HOP_MS=165 ÷ 0.8 —— 用户要求速度降到 80%）
-    /* v2.19：0.72 → 0.88。旧值让每格有 28%（≈58ms）位置完全不动，走 6 格就是 6 次硬停顿，
-       连续落在 30fps 的设备上被读成「棋子走起来一顿一顿」。0.88 把落定窗口压到 25ms ——
-       仍然是逐格跳（落格那一下还在），但不再是一格一「刹车」。 */
-    hopAir: 0.88,
-    hopLift: 0.26,          // 跳跃抬升（棋子总高 0.57，一格 1.0）
+    hopStep: Math.round(SERVER_HOP_MS / 0.8),  // 每格时长（2D MP_HOP_MS=165 ÷ 0.8 ≈ 206ms）
+    hopAir: 0.84,           // 格内空中抛物线占比，余下 16% 落地微压扁
+    hopLift: 0.26,          // 跳跃抬升
+    landMs: 140,            // 终点落定微压扁回弹收尾时长
     delay: 240,             // 收到快照到起跳的缓冲
     maxStep: 12,            // 位移超过它按传送处理（骰子最大 12）
     settle: 170             // 同格重排的近距归位
   },
   blob: null,             // 棋子贴地圆斑（替代 shadow map，见 BLOB_TEX）
   blobR: 0.3
+};
+
+const TOK_POOL = {
+  mode: 'none',
+  sig: '',
+  cap: 0,
+  layers: [],
+  ownedGeos: [],
+  ownedMats: [],
+  blobMesh: null,
+  blobCap: 0
 };
 
 /* ============================================================
@@ -1414,42 +1591,80 @@ function tokenSlide(m, u) {
   return Object.assign({}, pt[pt.length - 1]);
 }
 
-/* 逐格跳跃：路径的每一段 = 一格，一段用 hopStep 毫秒走完。
-   段内前 hopAir 做抛物线（水平 easeOutQuad：起跳快、落地缓，与 2D 的 .16s ease 同手感），
-   余下时间棋子已经落在格上不动 —— 这就是「一格一格跳」的顿挫来源。
-   与旧的「整条路径一次 easeInOut」相比：中段不再 2 倍速划过，每格都自带起落。 */
 function evalMotion(m) {
   const t = TOK.clock - m.t0;
-  if (t <= 0) return Object.assign({}, m.pts[0]);
-  if (m.mode === 'settle') {                       // 同格重排：平滑挪一小步，不跳
+  const yaw0 = m.startYaw != null ? m.startYaw : 0;
+  if (t <= 0) return Object.assign({}, m.pts[0], { yaw: yaw0, lift: 0, sx: 1, sy: 1, sz: 1 });
+  if (m.mode === 'settle') {                       // 同格重排：平滑挪一小步，不跳也不乱转头
     const u = t / m.dur;
-    return u >= 1 ? Object.assign({}, m.end) : tokenSlide(m, easeInOut(u));
+    if (u >= 1) return Object.assign({}, m.end, { yaw: m.endYaw != null ? m.endYaw : yaw0, lift: 0, sx: 1, sy: 1, sz: 1 });
+    return Object.assign(tokenSlide(m, easeInOut(u)), { yaw: yaw0, lift: 0, sx: 1, sy: 1, sz: 1 });
   }
-  const u = t / (m.step || TOK.cfg.hopStep);       // 已经走到第几格（浮点）
-  const i = Math.floor(u);
-  if (i >= m.seg.length) return Object.assign({}, m.end);
-  const f = Math.min(1, (u - i) / TOK.cfg.hopAir); // 格内空中进度
-  const e = 1 - (1 - f) * (1 - f);                 // easeOutQuad
-  const a = m.pts[i], b = m.pts[i + 1];
-  /* lift 单独回传：贴地圆斑要落在「脚下地面」而不是跟着棋子飞起来。
-     跳得越高圆斑越小（writeSeat 里用它算缩放），这是 blob 表达离地感的方式。 */
-  const lift = TOK.cfg.hopLift * Math.sin(Math.PI * f);
-  return {
-    x: a.x + (b.x - a.x) * e,
-    y: a.y + (b.y - a.y) * e + lift,
-    z: a.z + (b.z - a.z) * e,
-    lift
-  };
+  const step = m.step || TOK.cfg.hopStep;
+  const hopDur = m.hopDur != null ? m.hopDur : (m.seg.length * step);
+  const endYaw = m.endYaw != null ? m.endYaw : yaw0;
+
+  if (t < hopDur && m.seg.length > 0) {
+    const u = t / step;                            // 已经走到第几格（浮点）
+    const i = Math.min(m.seg.length - 1, Math.floor(u));
+    const p = u - i;                               // 格内进度 0~1
+    const prevYaw = i === 0 ? yaw0 : m.segYaws[i - 1];
+    const targetYaw = m.segYaws[i];
+    const turnU = Math.min(1, p / 0.45);
+    const turnE = 1 - Math.pow(1 - turnU, 3);      // 格内前 45% 顺滑转面向行进方向
+    const yaw = prevYaw + wrapPi(targetYaw - prevYaw) * turnE;
+    const a = m.pts[i], b = m.pts[i + 1];
+
+    if (p < TOK.cfg.hopAir) {
+      const f = p / TOK.cfg.hopAir;                // 格内空中进度
+      const e = 1 - (1 - f) * (1 - f);             // easeOutQuad
+      const lift = TOK.cfg.hopLift * Math.sin(Math.PI * f);
+      /* 腾空轻微纵向拉伸、体积守恒横向微收 */
+      const stretch = 0.08 * Math.pow(Math.sin(Math.PI * f), 0.7) * (0.35 + 0.65 * Math.pow(Math.cos(Math.PI * f), 2));
+      const sy = 1 + stretch, sInv = 1 / Math.sqrt(sy);
+      return {
+        x: a.x + (b.x - a.x) * e,
+        y: a.y + (b.y - a.y) * e + lift,
+        z: a.z + (b.z - a.z) * e,
+        yaw, lift, sx: sInv, sy, sz: sInv
+      };
+    }
+    /* 每格落地瞬间轻微压扁回弹（squash & stretch） */
+    const g = (p - TOK.cfg.hopAir) / Math.max(0.01, 1 - TOK.cfg.hopAir);
+    const squash = 0.13 * Math.sin(Math.PI * g);
+    const sy = 1 - squash, sInv = 1 / Math.sqrt(sy);
+    return { x: b.x, y: b.y, z: b.z, yaw, lift: 0, sx: sInv, sy, sz: sInv };
+  }
+
+  /* 终点落定阻尼压扁与回弹收尾，结束后干净停帧 */
+  const landDur = Math.max(1, m.landMs || TOK.cfg.landMs);
+  const lu = Math.min(1, (t - hopDur) / landDur);
+  const dy = lu >= 1 ? 0 : -0.24 * Math.sin(lu * Math.PI * 1.85) * Math.pow(1 - lu, 2);
+  const sy = Math.max(0.72, 1 + dy), sInv = 1 / Math.sqrt(sy);
+  return Object.assign({}, m.end, { yaw: endYaw, lift: 0, sx: sInv, sy, sz: sInv });
 }
 
-/* 只改位置：每个部件各一个 InstancedMesh，同一实例下标共用同一个座位坐标 */
+const tmpRigMtx = new T.Matrix4();
+function ensureRig(k) {
+  while (TOK.rigs.length <= k) TOK.rigs.push(new T.Group());
+  return TOK.rigs[k];
+}
+
+/* 只更新外层 Group 位姿/旋转/缩放矩阵并写入合批 InstancedMesh，绝不碰几何/材质 */
 function writeSeat(k, pos) {
   const lift = pos.lift || 0;
-  for (const { mesh, part } of TOK.parts) {
-    mtx.compose(
-      vp.set(pos.x + part.pos[0], pos.y + part.pos[1], pos.z + part.pos[2]),
-      qt.identity(), vs.set(1, 1, 1));
-    mesh.setMatrixAt(k, mtx);
+  const yaw = pos.yaw != null ? pos.yaw : 0;
+  const sx = pos.sx != null ? pos.sx : 1;
+  const sy = pos.sy != null ? pos.sy : 1;
+  const sz = pos.sz != null ? pos.sz : 1;
+  const rig = ensureRig(k);
+  rig.position.set(pos.x, pos.y, pos.z);
+  rig.rotation.set(0, yaw, 0);
+  rig.scale.set(sx, sy, sz);
+  rig.updateMatrix();
+  for (const layer of TOK.parts) {
+    tmpRigMtx.multiplyMatrices(rig.matrix, layer.localMatrix);
+    layer.mesh.setMatrixAt(k, tmpRigMtx);
   }
   if (TOK.blob) {
     /* 圆斑贴地面（当前 y 减去离地高度），跳得越高越小 */
@@ -1470,18 +1685,17 @@ function tokenTick(ts) {
     writeSeat(m.idx, pos);
     TOK.cur.set(pid, pos);
     if (TOK.clock >= m.t0 + m.dur) {
+      const endYaw = m.endYaw != null ? m.endYaw : (m.startYaw != null ? m.startYaw : 0);
+      const fin = Object.assign({}, m.end, { yaw: endYaw, lift: 0, sx: 1, sy: 1, sz: 1 });
       TOK.move.delete(pid);
-      TOK.cur.set(pid, Object.assign({}, m.end));
-      writeSeat(m.idx, m.end);
+      TOK.cur.set(pid, fin);
+      TOK.yaw.set(pid, endYaw);
+      writeSeat(m.idx, fin);
       donePid = pid;
     } else running = true;
   });
   for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
   placeTurnRing();                       // 光环跟着行动的棋子走（v2.13）
-  /* v2.11.2 曾在这里每帧 `shadowMap.needsUpdate = true`，为的是让棋子的真影子跟着动
-     （否则影子滞后半拍、逐帧跳变 = 内圈路面的「频闪」）。v2.19 棋子改用贴地圆斑后，
-     影子不再进 shadow map —— 这笔「每帧重烘 2048² ≈ 4.2M 深度像素」的开销被彻底去掉，
-     静态阴影继续由 autoUpdate=false 保证「只在场景变化时烘一次」。 */
   draw(ts);
   if (!running) {
     if (TOK.watch) { clearTimeout(TOK.watch); TOK.watch = 0; }
@@ -1506,10 +1720,17 @@ function tokenLoop(ts) {
    定时器保证棋子一定停在终点，不会卡在半路。正常前台时它只是空跑。 */
 function tokenFinish() {
   if (!TOK.move.size) return;
-  TOK.move.forEach((m, pid) => { TOK.cur.set(pid, Object.assign({}, m.end)); writeSeat(m.idx, m.end); });
+  TOK.move.forEach((m, pid) => {
+    const endYaw = m.endYaw != null ? m.endYaw : (m.startYaw != null ? m.startYaw : 0);
+    const fin = Object.assign({}, m.end, { yaw: endYaw, lift: 0, sx: 1, sy: 1, sz: 1 });
+    TOK.cur.set(pid, fin);
+    TOK.yaw.set(pid, endYaw);
+    writeSeat(m.idx, fin);
+  });
   TOK.move.clear();
   if (TOK.watch) { clearTimeout(TOK.watch); TOK.watch = 0; }
   for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
+  placeTurnRing();
   draw();                                     // 棋子不进 shadow map 了，不需要重烘（v2.19）
   camKick();                                  // 兜底落位后镜头也可能还在半路
 }
@@ -1526,6 +1747,26 @@ function tokenKick() {
   TOK.raf = requestAnimationFrame(tokenLoop);
 }
 
+function trackFacing(pos, desc) {
+  const N = tiles.length;
+  const a = tileAnchorPt(pos);
+  const b = tileAnchorPt((pos + 1) % N);
+  const dx = b.x - a.x, dz = b.z - a.z;
+  const offset = (desc && desc.facingOffset) || 0;
+  return Math.hypot(dx, dz) > 1e-4 ? Math.atan2(dx, dz) + offset : offset;
+}
+
+function computeSegYaws(pts, initYaw, offset) {
+  const out = [];
+  let cur = initYaw;
+  for (let i = 1; i < pts.length; i++) {
+    const dx = pts[i].x - pts[i - 1].x, dz = pts[i].z - pts[i - 1].z;
+    if (Math.hypot(dx, dz) > 1e-4) cur = Math.atan2(dx, dz) + offset;
+    out.push(cur);
+  }
+  return out;
+}
+
 /* ---------- 5.4c 服务端 fx 流驱动（v2.9） ----------
    3D 原来只吃 state 快照，可 state 是「整段结算完」才发一次 ——
    服务端 doRoll 的顺序是 fx dice → 睡 DICE_MS(900ms) → fx move →
@@ -1540,20 +1781,12 @@ function applyFx(p) {
   if (p.type === 'dice') {
     const v = Array.isArray(p.values) ? p.values : [];
     if (v.length < 2) return;
-    /* 第 2 拍：骰子落定之后再把镜头推到自己棋子上（v2.16 之前是「收到 fx 就推」，
-       骰子还在翻滚镜头已经动了，两个运动互相抢注意力）。
-       别人掷骰仍然一点不动 —— 这是「视角切换太频繁」的另一半来源。 */
     if (p.playerId && p.playerId === CAM.me) camFocusAfterDice(p.playerId);
-    /* fx dice 只在服务端真掷骰时才发 → 每条都要翻，不能按点数判重
-       （连续两掷同点数会被旧判重吞掉，骰子一动不动）。记下 key 只是为了
-       让随后的 state 快照别再重播一次。 */
     lastDiceKey = (v[0] | 0) + ',' + (v[1] | 0);
     rollDice3D(v[0], v[1]);
     return;
   }
   if (p.type === 'extraRoll') {
-    /* 双骰，还能再掷一次。带 pending（买地 / 加盖）时这条 fx 要等玩家处理完
-       才发 —— 正好就是「移动并且操作或者响应后」这个时机：回默认，等再投骰。 */
     if (p.playerId && p.playerId === CAM.me) camExtraRoll(p.playerId);
     return;
   }
@@ -1565,15 +1798,19 @@ function applyFx(p) {
   const path = Array.isArray(p.path) ? p.path.filter((n) => n != null) : [];
   const prev = TOK.move.get(pid);
   const cur = prev ? Object.assign({}, prev.end) : (TOK.cur.get(pid) || TOK.seats[k]);
+  const desc = M.Models.get('token');
+  const offset = (desc && desc.facingOffset) || 0;
 
   if (p.teleport || !path.length) {                  // 传送（入狱 / 回起点）：直接落位
-    /* 落在目标格的泊位锚点上（不铺路径）。这里拿的是「格」的锚点而不是精确座位，
-       随后那次 state 会用 settle 微调几十厘米 —— 比横穿全盘滑 170ms 正确得多 */
-    const at = path.length ? tileAnchorPt(path[path.length - 1]) : { x: TOK.seats[k].x, y: TOK.seats[k].y, z: TOK.seats[k].z };
+    const toPos = path.length ? path[path.length - 1] : null;
+    const baseAt = toPos != null ? tileAnchorPt(toPos) : { x: TOK.seats[k].x, y: TOK.seats[k].y, z: TOK.seats[k].z };
+    const yaw = toPos != null ? trackFacing(toPos, desc) : (TOK.yaw.get(pid) ?? 0);
+    const at = Object.assign({}, baseAt, { yaw, lift: 0, sx: 1, sy: 1, sz: 1 });
     TOK.move.delete(pid);
     TOK.cur.set(pid, at);
+    TOK.yaw.set(pid, yaw);
     writeSeat(k, at);
-    if (path.length) TOK.prevPos.set(pid, path[path.length - 1]);
+    if (toPos != null) TOK.prevPos.set(pid, toPos);
     for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
     placeTurnRing();                   // 传送后光环也要跟着挪
     requestRender();
@@ -1583,67 +1820,170 @@ function applyFx(p) {
   }
 
   const n = path.length;
-  /* 一格一步、与服务端同拍：整段要在「服务端等待窗」(n×165+260) 内走完，
-     否则下一次 fx / state 会追尾。短距离仍用 206ms 的慢速手感，长距离自动压回 165~190ms */
-  const step = Math.min(TOK.cfg.hopStep, (n * 165 + 200) / n);
+  /* 一格一步、与服务端 MP_HOP_MS 同拍：整段（含落定回弹）控制在服务端等待窗内 */
+  const step = Math.min(TOK.cfg.hopStep, (n * SERVER_HOP_MS + 120) / n);
   const pts = [{ x: cur.x, y: cur.y, z: cur.z }];
   for (const idx of path) pts.push(tileAnchorPt(idx));
   const geo = withSegs(pts);
   const to = path[n - 1];
-  /* 起步时刻：不能抢在「飞向自己棋子」的镜头前面 —— 见 camMoveCue（v2.17）。
-     服务端 1900ms 才发这条 fx 时这里通常不拦（镜头 1722ms 就到位了）；
-     设备慢、tween 被拉长、或 DICE_READ_MS 调小时才会真的推迟几十~几百毫秒。 */
+  const startYaw = TOK.yaw.get(pid) != null ? TOK.yaw.get(pid) : (cur.yaw != null ? cur.yaw : trackFacing(to, desc));
+  const segYaws = computeSegYaws(pts, startYaw, offset);
+  const endYaw = segYaws.length ? segYaws[segYaws.length - 1] : startYaw;
+  const hopDur = geo.seg.length * step;
   const t0 = Math.max(
     prev ? Math.max(TOK.clock, prev.t0 + prev.dur) : TOK.clock,
     camMoveCue(pid)
   );
   TOK.move.set(pid, {
-    ...geo, end: Object.assign({}, pts[pts.length - 1]), idx: k, from: null, to,
-    mode: 'hop', step, t0, dur: geo.seg.length * step
+    ...geo,
+    segYaws, startYaw, endYaw,
+    end: Object.assign({}, pts[pts.length - 1], { yaw: endYaw, lift: 0, sx: 1, sy: 1, sz: 1 }),
+    idx: k, from: null, to,
+    mode: 'hop', step, hopDur, landMs: TOK.cfg.landMs,
+    t0, dur: hopDur + TOK.cfg.landMs
   });
   TOK.prevPos.set(pid, to);                          // 下一个 state 的 pos 就是它，别再铺一遍
-  writeSeat(k, cur);
+  writeSeat(k, Object.assign({}, cur, { yaw: startYaw, lift: 0, sx: 1, sy: 1, sz: 1 }));
   for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
   tokenKick();
 }
 
+function buildTokenPool(desc, cap, entry) {
+  for (const l of TOK_POOL.layers) {
+    scene.remove(l.mesh);
+    l.mesh.dispose();
+  }
+  TOK_POOL.layers.length = 0;
+  for (const g of TOK_POOL.ownedGeos) g.dispose();
+  for (const m of TOK_POOL.ownedMats) m.dispose();
+  TOK_POOL.ownedGeos.length = 0;
+  TOK_POOL.ownedMats.length = 0;
+
+  const layers = [];
+  const addInst = (geo, mat, localMatrix, colorMode, fixedColor, ownsGeo, ownsMat) => {
+    if (ownsGeo) TOK_POOL.ownedGeos.push(geo);
+    if (ownsMat) TOK_POOL.ownedMats.push(mat);
+    const mesh = new T.InstancedMesh(geo, mat, cap);
+    mesh.castShadow = false;
+    mesh.frustumCulled = false;
+    mesh.instanceMatrix.setUsage(T.DynamicDrawUsage);
+    if (colorMode !== 'none') {
+      for (let i = 0; i < cap; i++) mesh.setColorAt(i, col.set('#ffffff'));
+      mesh.instanceColor.needsUpdate = true;
+    }
+    scene.add(mesh);
+    layers.push({ mesh, localMatrix, colorMode, fixedColor });
+  };
+
+  if (entry && entry.status === 'ready' && entry.meshes.length) {
+    const ped = desc.pedestal || {};
+    const r = Number(ped.radius) || 0.16;
+    const h = Number(ped.height) || 0.052;
+    const tube = Number(ped.ringTube) || 0.018;
+    const gIn = Number(ped.glowInner) || (r * 0.72);
+    const gOut = Number(ped.glowOuter) || (r * 0.91);
+    const seg = Math.max(12, Math.round(ped.seg || 28));
+    const rimColor = ped.rimColor || 'self';
+    const coreColor = ped.coreColor || '#1a2538';
+
+    /* 1. 深色托盘衬底 */
+    const coreGeo = new T.CylinderGeometry(
+      Math.max(0.04, r - tube * 0.85),
+      Math.max(0.05, r - tube * 0.45),
+      h, seg
+    );
+    coreGeo.translate(0, h / 2, 0);
+    const coreMat = new T.MeshStandardMaterial({ color: coreColor, roughness: 0.45, metalness: 0.25 });
+    addInst(coreGeo, coreMat, new T.Matrix4(), 'none', null, true, true);
+
+    /* 2. 外圈玩家颜色立体圆环 */
+    const ringGeo = new T.TorusGeometry(Math.max(0.02, r - tube), tube, 12, seg);
+    ringGeo.rotateX(-Math.PI / 2);
+    ringGeo.translate(0, Math.max(tube, h * 0.56), 0);
+    const ringMat = new T.MeshStandardMaterial({ color: 0xffffff, roughness: 0.28, metalness: 0.18 });
+    addInst(ringGeo, ringMat, new T.Matrix4(), rimColor === 'self' ? 'self' : 'fixed', rimColor, true, true);
+
+    /* 3. 顶面玩家颜色高亮细环（夜景高辨识度，紧贴角色脚底外缘） */
+    const glowGeo = new T.RingGeometry(gIn, gOut, seg);
+    glowGeo.rotateX(-Math.PI / 2);
+    glowGeo.translate(0, h + 0.0015, 0);
+    const glowMat = new T.MeshBasicMaterial({ color: 0xffffff, side: T.DoubleSide });
+    addInst(glowGeo, glowMat, new T.Matrix4(), rimColor === 'self' ? 'self' : 'fixed', rimColor, true, true);
+
+    /* 4. 全局缓存的 GLB 角色（共享几何与材质，零深拷贝，1 drawcall 合批） */
+    const scale = Number(desc.scale) || 1;
+    const liftMat = new T.Matrix4().makeTranslation(0, h - (entry.minY || 0) * scale, 0);
+    const scaleMat = new T.Matrix4().makeScale(scale, scale, scale);
+    const baseLocal = new T.Matrix4().multiplyMatrices(liftMat, scaleMat);
+    for (const gm of entry.meshes) {
+      const localM = new T.Matrix4().multiplyMatrices(baseLocal, gm.localMatrix);
+      addInst(gm.geometry, gm.material, localM, 'none', null, false, false);
+    }
+    TOK_POOL.mode = 'glb';
+  } else {
+    const parts = M.Models.partsOf(desc);
+    for (const part of parts) {
+      const geo = partGeo(part);
+      const mat = new T.MeshStandardMaterial({ color: 0xffffff, roughness: .42, metalness: .12 });
+      const localM = new T.Matrix4().makeTranslation(part.pos[0], part.pos[1], part.pos[2]);
+      addInst(geo, mat, localM, part.color === 'self' ? 'self' : 'fixed', part.color || '#ffffff', true, true);
+    }
+    TOK_POOL.mode = 'placeholder';
+  }
+  TOK_POOL.cap = cap;
+  TOK_POOL.layers = layers;
+}
+
+function ensureBlobPool(cap) {
+  if (TOK_POOL.blobMesh && TOK_POOL.blobCap >= cap) return TOK_POOL.blobMesh;
+  if (TOK_POOL.blobMesh) {
+    scene.remove(TOK_POOL.blobMesh);
+    TOK_POOL.blobMesh.dispose();
+  }
+  const blob = new T.InstancedMesh(BLOB_GEO, BLOB_MAT, cap);
+  blob.instanceMatrix.setUsage(T.DynamicDrawUsage);
+  blob.frustumCulled = false;
+  blob.renderOrder = 2;
+  scene.add(blob);
+  TOK_POOL.blobMesh = blob;
+  TOK_POOL.blobCap = cap;
+  return blob;
+}
+
 function buildTokens() {
-  for (const m of tokenMeshes) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }
-  tokenMeshes.length = 0;
-  /* 圆斑的几何与材质是**模块级共享**的（只生成一张纹理、一个平面），
-     所以这里只摘掉实例、不能 dispose —— 否则下一次重建会拿着已释放的资源渲染。 */
-  if (TOK.blob) { scene.remove(TOK.blob); TOK.blob.dispose(); TOK.blob = null; }
-  TOK.parts.length = 0;
+  const desc = M.Models.get('token');
+  TOK.activeSrc = desc.src || '';
+  const glbEntry = desc.src ? ensureGLBLoaded(desc.src) : null;
+
   TOK.seats.length = 0;
   /* 出局 / 离场的棋子不下场（与 2D 的 display:none 一致）。 */
   const roster = (ST.players || []).filter(p => p.pos != null && !p.out);
-  /* 已经从盘上撤掉的玩家：动画与坐标必须一起清，否则下一个人复用了这个座位下标时，
-     writeSeat 会把旧玩家的位置写到新玩家身上（串位）。 */
   const alive = new Set(roster.map(p => p.id));
   for (const k of [...TOK.cur.keys()]) if (!alive.has(k)) TOK.cur.delete(k);
   for (const k of [...TOK.move.keys()]) if (!alive.has(k)) TOK.move.delete(k);
   for (const k of [...TOK.prevPos.keys()]) if (!alive.has(k)) TOK.prevPos.delete(k);
-  if (!roster.length) { TOK.move.clear(); TOK.cur.clear(); TOK.prevPos.clear(); return; }
+  for (const k of [...TOK.yaw.keys()]) if (!alive.has(k)) TOK.yaw.delete(k);
 
-  const desc = M.Models.get('token');
-  const parts = M.Models.partsOf(desc);          // 单部件 / 复合部件抹平成一串 part
+  if (!roster.length) {
+    TOK.move.clear(); TOK.cur.clear(); TOK.prevPos.clear(); TOK.yaw.clear();
+    for (const l of TOK_POOL.layers) { l.mesh.count = 0; l.mesh.visible = false; }
+    if (TOK_POOL.blobMesh) { TOK_POOL.blobMesh.count = 0; TOK_POOL.blobMesh.visible = false; }
+    return;
+  }
+
   const step = (desc.size[0] || 0.2) * SC.berth.stepFactor;
-
   const byPos = new Map();
   for (const p of roster) {
     if (!byPos.has(p.pos)) byPos.set(p.pos, []);
     byPos.get(p.pos).push(p);
   }
 
-  /* 落座：同格多子在泊位内铺开。1 排最多 5 枚，再多转 2 排。
-     边格受路面进深 0.54 限制，两排以泊位中心对称铺；角格是 1.55² 的格心，
-     可用宽度 0.92、行距 0.30，比路边宽松一档。 */
+  /* 落座：同格多子在泊位内铺开。1 排最多 5 枚，再多转 2 排。 */
   const seats = [];
   for (const [pos, list] of byPos) {
     const a = BERTH.on ? berthPoint(pos)
       : Object.assign(trackAnchor(pos), { y: TILE_TOP + SC.berth.yOffset, nx: 0, nz: 0, on: 'road' });
 
-    /* v2.8 拐角：格心被小景占了，座位由契约的「内偏带」直接给出（L 形两排 8 位） */
     if (a.slots) {
       list.forEach((pl, j) => {
         const s = a.slots[Math.min(j, a.slots.length - 1)];
@@ -1666,71 +2006,64 @@ function buildTokens() {
     });
   }
 
-  for (const part of parts) {
-    const mesh = new T.InstancedMesh(partGeo(part),
-      new T.MeshStandardMaterial({ color: 0xffffff, roughness: .42, metalness: .12 }),
-      seats.length);
-    /* v2.19：棋子不再进 shadow map —— 影子改由贴地圆斑承担（见 BLOB_TEX）。
-       这是「走格时每帧重烘 2048² 影子贴图」能被彻底去掉的前提。 */
-    mesh.castShadow = false;
-    mesh.instanceMatrix.setUsage(T.DynamicDrawUsage);   // 每帧改矩阵
-    /* v2.17「棋子一动就消失」的根因：InstancedMesh 的视锥剔除用的是**建的时候**算出的
-       包围球（Frustum.intersectsObject 读 object.boundingSphere，只有 computeBoundingSphere()
-       会刷新）。棋子走起来后矩阵变了、球还留在出发的座位附近 —— 镜头一跟上去，这颗小球
-       就被甩出视锥，整批实例一起被剔掉，于是「棋子跳出去两格就没了，落格后又出现」。
-       棋子总共几枚、几何很小（1 个 drawcall 级别），直接关掉剔除比每帧重算包围球便宜，
-       也不会因为漏算 hopLift 的抬升又出别的问题。 */
-    mesh.frustumCulled = false;
-    seats.forEach((s, k) => {
-      mesh.setColorAt(k, col.set(part.color === 'self' ? (s.pl.color || '#ffffff') : (part.color || '#ffffff')));
-    });
-    mesh.instanceColor.needsUpdate = true;
-    scene.add(mesh);
-    tokenMeshes.push(mesh);
-    TOK.parts.push({ mesh, part });
+  const wantMode = (glbEntry && glbEntry.status === 'ready' && glbEntry.meshes.length) ? 'glb' : 'placeholder';
+  const wantSig = wantMode === 'glb'
+    ? JSON.stringify({ wantMode, url: glbEntry.url, scale: desc.scale, ped: desc.pedestal })
+    : JSON.stringify({ wantMode, parts: M.Models.partsOf(desc) });
+
+  if (TOK_POOL.sig !== wantSig || TOK_POOL.cap < seats.length) {
+    buildTokenPool(desc, Math.max(16, seats.length), wantMode === 'glb' ? glbEntry : null);
+    TOK_POOL.sig = wantSig;
+  }
+  TOK.mode = TOK_POOL.mode;
+  TOK.parts = TOK_POOL.layers;
+
+  for (const layer of TOK.parts) {
+    layer.mesh.count = seats.length;
+    layer.mesh.visible = seats.length > 0;
+    if (layer.colorMode !== 'none') {
+      seats.forEach((s, k) => {
+        layer.mesh.setColorAt(k, col.set(layer.colorMode === 'self' ? (s.pl.color || '#ffffff') : layer.fixedColor));
+      });
+      layer.mesh.instanceColor.needsUpdate = true;
+    }
   }
 
-  /* 贴地圆斑：每枚棋子一个实例，座位下标与棋子一致（writeSeat 同时写两边）。
-     直径取棋子包围盒宽的 1.75 倍 —— 比底座和脚下光环都大一圈，
-     影子在环外侧还能露出来，读起来才是「落在地上的影子」而不是「环的描边」。 */
   TOK.blobR = (desc.size[0] || 0.2) * 1.75;
-  const blob = new T.InstancedMesh(BLOB_GEO, BLOB_MAT, seats.length);
-  blob.instanceMatrix.setUsage(T.DynamicDrawUsage);
-  blob.frustumCulled = false;
-  blob.renderOrder = 2;
-  seats.forEach((s, k) => {
-    mtx.compose(vp.set(s.x, s.y + 0.004, s.z), qt.identity(), vs.set(TOK.blobR, 1, TOK.blobR));
-    blob.setMatrixAt(k, mtx);
-  });
-  scene.add(blob);
+  const blob = ensureBlobPool(Math.max(16, seats.length));
+  blob.count = seats.length;
+  blob.visible = seats.length > 0;
   TOK.blob = blob;
 
   /* ---- 决定每个座位「是直接落位还是走过去」 ---- */
+  const offset = (desc && desc.facingOffset) || 0;
   const seen = new Set();
   seats.forEach((s, k) => {
     const pid = s.pl.id;
     seen.add(pid);
-    TOK.seats[k] = { pid, x: s.x, y: s.y, z: s.z };
-    const end = { x: s.x, y: s.y, z: s.z };
+    const defaultYaw = trackFacing(s.pl.pos, desc);
+    const curYaw = TOK.yaw.get(pid) != null ? TOK.yaw.get(pid) : defaultYaw;
+    TOK.seats[k] = { pid, x: s.x, y: s.y, z: s.z, yaw: curYaw };
+    const end = { x: s.x, y: s.y, z: s.z, yaw: curYaw, lift: 0, sx: 1, sy: 1, sz: 1 };
     const prevPos = TOK.prevPos.get(pid);
     const cur = TOK.cur.get(pid);
     const active = TOK.move.get(pid);
 
     if (active && (active.to === s.pl.pos || prevPos === s.pl.pos)) {
-      /* 还在走，且目标没变 → 接着走。v2.9：fx 驱动的走格在 state 到达时
-         pos 已经等于终点，必须按 active.to 认，不能拿 prevPos 重铺一遍路径
-         （否则会从当前位置重新起跳一次，看起来就是「走一半又顿一下」）。
-         顺带把终点座位校正到新的落座点（同格多人时泊位会错开）。 */
       active.idx = k;
       if (active.to === s.pl.pos) {
-        active.end = end;
-        if (active.pts.length) active.pts[active.pts.length - 1] = { x: end.x, y: end.y, z: end.z };
+        const ayaw = active.endYaw != null ? active.endYaw : curYaw;
+        active.end = { x: s.x, y: s.y, z: s.z, yaw: ayaw, lift: 0, sx: 1, sy: 1, sz: 1 };
+        if (active.pts.length) active.pts[active.pts.length - 1] = { x: s.x, y: s.y, z: s.z };
       }
       writeSeat(k, TOK.cur.get(pid) || end);
       return;
     }
-    if (!cur) {                                   // 首次出现：直接落位
+    if (!cur) {                                   // 首次出现：直接落位并面朝行进方向
       TOK.move.delete(pid);
+      TOK.yaw.set(pid, defaultYaw);
+      end.yaw = defaultYaw;
+      TOK.seats[k].yaw = defaultYaw;
       TOK.cur.set(pid, end);
       writeSeat(k, end);
       return;
@@ -1740,27 +2073,42 @@ function buildTokens() {
     const delta = prevPos == null ? 0 : ((s.pl.pos - prevPos) % N + N) % N;
     if (delta > 0 && delta <= TOK.cfg.maxStep) {  // 正常走格
       const path = tokenPath(prevPos, s.pl.pos, cur, end);
+      const startYaw = TOK.yaw.get(pid) != null ? TOK.yaw.get(pid) : defaultYaw;
+      const segYaws = computeSegYaws(path.pts, startYaw, offset);
+      const endYaw = segYaws.length ? segYaws[segYaws.length - 1] : defaultYaw;
+      const hopDur = path.seg.length * TOK.cfg.hopStep;
       TOK.move.set(pid, {
-        ...path, end, idx: k, from: prevPos, to: s.pl.pos,
+        ...path,
+        segYaws, startYaw, endYaw,
+        end: { x: s.x, y: s.y, z: s.z, yaw: endYaw, lift: 0, sx: 1, sy: 1, sz: 1 },
+        idx: k, from: prevPos, to: s.pl.pos,
         mode: 'hop',
-        /* 快照驱动的走格也过一道镜头闸门：半路进房 / 断线补帧时镜头可能正在飞，
-           让棋子等它落地起步，比「人已经在走、镜头还在赶」好读 */
+        step: TOK.cfg.hopStep, hopDur, landMs: TOK.cfg.landMs,
         t0: Math.max(TOK.clock + TOK.cfg.delay, camMoveCue(pid)),
-        dur: path.seg.length * TOK.cfg.hopStep     // 一格 165ms，与 2D 同节奏
+        dur: hopDur + TOK.cfg.landMs
       });
-      writeSeat(k, cur);
+      writeSeat(k, Object.assign({}, cur, { yaw: startYaw, lift: 0, sx: 1, sy: 1, sz: 1 }));
     } else if (delta > 0 || Math.hypot(cur.x - end.x, cur.z - end.z) > 0.02) {
-      /* 传送（位移过大）或同格重排（有人来/走）→ 短促归位，不铺路径 */
-      const path = { pts: [{ x: cur.x, y: cur.y, z: cur.z }, end], seg: [Math.hypot(cur.x - end.x, cur.z - end.z)], L: Math.hypot(cur.x - end.x, cur.z - end.z) };
+      const dist = Math.hypot(cur.x - end.x, cur.z - end.z);
+      const path = { pts: [{ x: cur.x, y: cur.y, z: cur.z }, end], seg: [dist], L: dist };
       if (path.L > 0.02 && delta === 0) {
-        TOK.move.set(pid, { ...path, end, idx: k, from: prevPos, to: s.pl.pos, mode: 'settle', t0: TOK.clock, dur: TOK.cfg.settle });
+        TOK.move.set(pid, {
+          ...path,
+          segYaws: [curYaw], startYaw: curYaw, endYaw: curYaw,
+          end, idx: k, from: prevPos, to: s.pl.pos,
+          mode: 'settle', t0: TOK.clock, dur: TOK.cfg.settle
+        });
       } else {
-        TOK.move.delete(pid);                     // 真传送：直接落地
+        TOK.move.delete(pid);                     // 真传送：直接落地并更新朝向
+        TOK.yaw.set(pid, defaultYaw);
+        end.yaw = defaultYaw;
+        TOK.seats[k].yaw = defaultYaw;
         TOK.cur.set(pid, end);
         writeSeat(k, end);
       }
     } else {
       TOK.move.delete(pid);
+      TOK.yaw.set(pid, curYaw);
       TOK.cur.set(pid, end);
       writeSeat(k, end);
     }
@@ -1769,12 +2117,11 @@ function buildTokens() {
   /* 离场玩家：清掉残留运动，免得回来时从旧位置起步 */
   for (const pid of [...TOK.move.keys()]) if (!seen.has(pid)) TOK.move.delete(pid);
   for (const pid of [...TOK.cur.keys()]) if (!seen.has(pid)) TOK.cur.delete(pid);
+  for (const pid of [...TOK.yaw.keys()]) if (!seen.has(pid)) TOK.yaw.delete(pid);
   for (const p of roster) TOK.prevPos.set(p.id, p.pos);
 
-  for (const { mesh } of TOK.parts) {
-    mesh.instanceMatrix.needsUpdate = true;
-    mesh.computeBoundingSphere();
-  }
+  for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
+  if (TOK.blob) TOK.blob.instanceMatrix.needsUpdate = true;
   tokenKick();
 }
 rebuildRoads();
@@ -2589,12 +2936,7 @@ function camBase() {
   return CAM.base;
 }
 const camClamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-/* 方位角最短路径：0 → π 走 ±180°，-π/2 → π 走 -90°（而不是 +270°） */
-const wrapPi = (a) => {
-  a = (a + Math.PI) % (Math.PI * 2);
-  if (a < 0) a += Math.PI * 2;
-  return a - Math.PI;
-};
+/* wrapPi 已提前到 5.4c 供走格转向与镜头复用 */
 
 function camTokenAt(pid) {
   return TOK.cur.get(pid) || TOK.seats.find((s) => s && s.pid === pid) || null;
@@ -2984,7 +3326,7 @@ function stat() {
     `drawcall ${dc} · 三角形 ${tri.toLocaleString()}\n` +
     `旅馆 ${hotel} · 地标 ${lmkTiles} 格/${lmkLayers} 层 · 抵押 ${mortgaged}\n` +
     `low 1/2 ${low1}/${low2} · mid 1/2 ${mid1}/${mid2} · 空地 ${empty}\n` +
-    `扩能/扩容单元 ${stations} 个 · 棋子 ${ST.players.length} 枚`;
+    `扩能/扩容单元 ${stations} 个 · 棋子 ${ST.players.length} 枚（${TOK.mode === 'glb' ? 'GLB' : '占位'}）`;
 }
 
 /* canvas 现在只占 #stage（玩家面板 / 操作栏不在里面），尺寸一律按它自己的盒子算 ——
@@ -3107,16 +3449,49 @@ function poke() {
   applyCam(); renderer.render(scene, cam); stat();
 }
 
+function tokenAssetInfo() {
+  const desc = M.Models.get('token') || {};
+  const src = desc.src || '';
+  const url = src ? resolveBoardUrl(src) : '';
+  const entry = url ? GLB_CACHE.get(url) : null;
+  return {
+    mode: TOK.mode,
+    src: src || null,
+    url: url || null,
+    status: entry ? entry.status : (src ? 'idle' : 'none'),
+    progress: entry ? +entry.progress.toFixed(3) : 0,
+    loadMs: entry ? entry.loadMs : 0,
+    meshCount: entry ? entry.meshes.length : 0,
+    trianglesPerToken: entry ? entry.triangles : 0,
+    error: entry ? entry.error : null
+  };
+}
+
+function renderStatsInfo() {
+  return {
+    drawcalls: renderer.info.render.calls,
+    triangles: renderer.info.render.triangles,
+    geometries: renderer.info.memory.geometries,
+    textures: renderer.info.memory.textures,
+    quality: Object.assign({}, QUALITY),
+    tokenMode: TOK.mode,
+    tokenCount: TOK.seats.length
+  };
+}
+
 window.__MPB = {
   scene, renderer, cam, models: M,
   view: () => view, resetView, requestRender,
   quality: () => Object.assign({}, QUALITY), setQuality,
   renderNow: () => { applyCam(); renderer.render(scene, cam); stat(); },
+  assets: () => ({ token: tokenAssetInfo() }),
+  renderStats: renderStatsInfo,
 
   /* ---- 走格动画（S3）验收口：headless 没有 rAF，手动推时钟 ----
      __MPB.animTick(30)  推进 30ms、渲染一帧，返回 {running, cur}
      __MPB.animTo(1400)  一直推到走完（最多 600 步），返回步数 */
   tokenState: () => ({
+    mode: TOK.mode,
     clock: Math.round(TOK.clock),
     moving: [...TOK.move.keys()],
     /* v2.17：wait > 0 = 已经在队列里、但还在等镜头（camMoveCue 拦下的那一拍）。
@@ -3126,12 +3501,21 @@ window.__MPB = {
       t0: Math.round(m.t0), dur: Math.round(m.dur),
       wait: Math.round(m.t0 - TOK.clock), left: Math.round(m.t0 + m.dur - TOK.clock)
     })),
-    cur: [...TOK.cur.entries()].map(([id, p]) => ({ id, x: +p.x.toFixed(3), y: +p.y.toFixed(3), z: +p.z.toFixed(3) })),
-    seats: TOK.seats.map(s => s && { pid: s.pid, x: +s.x.toFixed(3), z: +s.z.toFixed(3) })
+    cur: [...TOK.cur.entries()].map(([id, p]) => ({
+      id, x: +p.x.toFixed(3), y: +p.y.toFixed(3), z: +p.z.toFixed(3),
+      yaw: +(p.yaw != null ? p.yaw : (TOK.yaw.get(id) || 0)).toFixed(3)
+    })),
+    seats: TOK.seats.map(s => s && { pid: s.pid, x: +s.x.toFixed(3), z: +s.z.toFixed(3), yaw: +(s.yaw || 0).toFixed(3) })
   }),
   animTick: (ms) => {
     TOK.clock += ms == null ? 16 : ms;
-    return { running: tokenTick(), cur: [...TOK.cur.entries()].map(([id, p]) => ({ id, x: +p.x.toFixed(3), y: +p.y.toFixed(3), z: +p.z.toFixed(3) })) };
+    return {
+      running: tokenTick(),
+      cur: [...TOK.cur.entries()].map(([id, p]) => ({
+        id, x: +p.x.toFixed(3), y: +p.y.toFixed(3), z: +p.z.toFixed(3),
+        yaw: +(p.yaw != null ? p.yaw : (TOK.yaw.get(id) || 0)).toFixed(3)
+      }))
+    };
   },
   animTo: (maxMs) => {
     const cap = maxMs == null ? 4000 : maxMs;
@@ -3265,7 +3649,7 @@ window.__MPB = {
 /* ============================================================
    11. 挂载 / 卸载（模块对外接口）
    ============================================================ */
-let mountEl = null, mountRO = null, mounted = false;
+/* mountEl / mountRO / mounted 已提前到 5.4b 供加载进度条读取 */
 
 function mount(el) {
   if (!el) return null;
@@ -3283,12 +3667,15 @@ function mount(el) {
   resize();
   renderer.shadowMap.needsUpdate = true;
   draw();
+  if (TOK.activeSrc) updateLoadUI(GLB_CACHE.get(resolveBoardUrl(TOK.activeSrc)));
   if (!mounted) { mounted = true; autoQuality(); }   // 首屏后自测 70 帧，掉帧自动降档
   return canvas;
 }
 
 function unmount() {
   if (mountRO) { mountRO.disconnect(); mountRO = null; }
+  if (LOAD_UI.hideTimer) { clearTimeout(LOAD_UI.hideTimer); LOAD_UI.hideTimer = 0; }
+  if (LOAD_UI.el && LOAD_UI.el.parentNode) LOAD_UI.el.parentNode.removeChild(LOAD_UI.el);
   if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
   mountEl = null;
 }
@@ -3316,6 +3703,8 @@ let lastStateJson = '';
 
 const B3D = {
   mount, unmount, resize, syncDice, applyFx,
+  assets: () => ({ token: tokenAssetInfo() }),
+  renderStats: renderStatsInfo,
   setState: (s) => {
     let key = '';
     try { key = s ? JSON.stringify(s) : ''; } catch (e) { key = ''; }

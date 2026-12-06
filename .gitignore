@@ -20,3 +20,6 @@ site/
 
 # tools/ 运行产物
 tmp/
+
+# 原始 3D 美术高模与 .blend 工程源文件（不入库；生产级 GLB 放在 public/board3d/assets/）
+/assets/
