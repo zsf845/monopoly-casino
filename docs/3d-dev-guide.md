@@ -5,7 +5,7 @@
 ## 1. 三条硬要求
 
 1. **棋盘主体程序化生成 + 生产级角色走自托管 GLB/Draco 管线**：棋盘/建筑/贴图继续零构建、零外部 CDN；外部 `.glb` 美术棋子通过本地自托管 `GLTFLoader + DRACOLoader + SkeletonUtils` 加载并克隆骨架。
-2. **普通笔记本和手机上要流畅**，外部模型异步加载时显示进度条并用契约 `parts` 先占位，不阻塞进房；静止回到 `idle` 后按需休眠停 rAF。
+2. **普通笔记本和手机上要流畅**，外部模型异步加载时显示进度条并用契约 `parts` 先占位，不阻塞进房；静止处于 `idle` 时保持微呼吸律动（桌面 60fps；触屏纯待机 28~30fps 自适应节流；`visibilitychange` 切后台立即停帧省电）。
 3. **主要物体做成独立组件**，方便单独修改与替换（`model-contract.js` 声明 `src`、`scale`、`animations`、`aura` 与兜底 `parts`）。
 
 ### 现状对照
@@ -13,7 +13,7 @@
 | 要求 | 现状 | 说明 |
 |---|---|---|
 | 1 零构建/零 CDN | 已满足 | 棋盘与建筑贴图继续用 `CanvasTexture` 与基础几何；棋子使用自托管 `vendor/GLTFLoader.js`、`vendor/DRACOLoader.js`、`vendor/SkeletonUtils.js` 与 `vendor/draco/`（WASM+JS 兜底）加载 `assets/tokens/*.glb`，全局只加载解析一次并缓存共享 `BufferGeometry` 与 `Material/Texture` |
-| 2 流畅 | 已有基础 | 建筑/路面/贴地光晕 `InstancedMesh` 合批；骨骼棋子按玩家槽位 `SkeletonUtils.clone` 共享几何与贴图，`AnimationMixer` 仅在走格跑步、淡入淡出或显式预览时驱动 `update(dt<=0.05)`，回到自然待机后自动休眠停帧；保留按帧率自动降画质 |
+| 2 流畅 | 已有基础 | 建筑/路面/贴地光晕 `InstancedMesh` 合批；骨骼棋子按玩家槽位 `SkeletonUtils.clone` 共享几何与贴图，`AnimationMixer` 走格与过渡期全速 60fps，全员纯待机时桌面保持 60fps、触屏自动节流至 ~28–30fps（`visibilitychange` 切后台停 rAF）；保留按帧率自动降画质 |
 | 2 加载进度 | 已接入 | 异步加载 `.glb` 期间先渲染契约 `parts` 占位棋子并在舞台底部显示轻量进度条，加载完成后热替换并切入 `idle` 站姿唤醒重绘 |
 | 3 独立组件 | 部分满足 | 模型在契约表里按名字注册，支持 `src` + `animations` + 极淡贴地 `aura` + 兜底 `parts` 独立替换；渲染层按章节分段 |
 

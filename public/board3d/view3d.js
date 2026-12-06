@@ -1483,7 +1483,7 @@ function ensureGLBLoaded(src) {
    · 每个玩家通过 SkeletonUtils.clone 独立克隆骨架并驱动自己的 AnimationMixer，
      共享同一份 BufferGeometry / Material / Texture（零重复显存上传）；
    · 去掉立体圆盘底座，双靴直接稳踩路面，脚下铺贴地软影 + 极淡半透明玩家色光晕；
-   · 静止回稳到 idle 后按需休眠停止 rAF（零空转省电）；运动或过渡期驱动 mixer.update(dt <= 0.05)；
+   · 静止回稳到 idle 后持续保持呼吸与微转头律动（桌面 60fps；触屏纯待机 28~30fps 节流；切后台停止 rAF 零耗电）；
    · 渲染循环内零 new THREE.Vector3/Quaternion/Matrix4 分配。 */
 const wrapPi = (a) => {
   a = (a + Math.PI) % (Math.PI * 2);
@@ -1494,9 +1494,39 @@ const wrapPi = (a) => {
 const BOOT_GROUND_Y = 0.0025;      // 角色脚底微抬 2.5mm，稳踩路面并严格位于贴地光晕上方
 const tokActorsGroup = new T.Group();
 scene.add(tokActorsGroup);
-const TOK_ACTORS = new Map();      // pid -> { pid, url, root, model, mixer, idleAction, runAction, state, fadeUntil, forcedAnim, scale, runDur }
+const TOK_ACTORS = new Map();      // pid -> { pid, url, root, model, mixer, idleAction, runAction, state, fadeUntil, forcedAnim, scale, runDur, idleDur, phaseOffset }
 
 let camUp = false;
+let dieRolling = false;
+let inputUp = false;               // drag / pinch 在第 6 节声明，未初始化前不读
+const IDLE_TOUCH_MIN_MS = 33;      // 触屏纯待机节流间隔（≥33ms ≈ 28~30fps）
+const MQ_COARSE = (typeof matchMedia === 'function') ? matchMedia('(pointer: coarse)') : null;
+const MQ_HOVER_FINE = (typeof matchMedia === 'function') ? matchMedia('(hover: hover) and (pointer: fine)') : null;
+function isTouchDevice() {
+  if (MQ_COARSE && MQ_COARSE.matches) return true;
+  if (MQ_HOVER_FINE && !MQ_HOVER_FINE.matches && typeof navigator !== 'undefined' && (navigator.maxTouchPoints || 0) > 0) return true;
+  return false;
+}
+function idleTargetFps() {
+  return isTouchDevice() ? 30 : 60;
+}
+function isIdleBreathingActive() {
+  return TOK.mode === 'rigged' && !(typeof document !== 'undefined' && document.hidden);
+}
+function isFullRateActive() {
+  if (TOK.move.size > 0) return true;
+  if (dieRolling || GROW.raf || turnRaf) return true;
+  if (inputUp && (drag || pinch)) return true;
+  if (camUp && (CAM.raf || CAM.tw)) return true;
+  if (TOK.mode === 'rigged') {
+    let busy = false;
+    TOK_ACTORS.forEach((a) => {
+      if (TOK.clock < a.fadeUntil || a.forcedAnim === 'run') busy = true;
+    });
+    if (busy) return true;
+  }
+  return false;
+}
 const TOK = {
   clock: 0, raf: 0, last: 0, shadowTick: 0,
   move: new Map(),        // pid -> {pts, seg, segYaws, startYaw, curYaw, endYaw, L, t0, dur, hopDur, landMs, rigged, end, idx}
@@ -1862,18 +1892,22 @@ function transitionActor(actor, nextState, fadeSec, runTimeScale) {
     actor.state = 'idle';
     actor.idleAction.enabled = true;
     actor.idleAction.reset().setLoop(T.LoopRepeat, Infinity).setEffectiveTimeScale(1).setEffectiveWeight(1).play();
+    if (actor.phaseOffset) actor.idleAction.time = actor.phaseOffset;
     if (actor.runAction) actor.runAction.crossFadeTo(actor.idleAction, fadeSec || 0.20, false);
     actor.fadeUntil = TOK.clock + Math.round((fadeSec || 0.20) * 1000) + 45;
   }
 }
 
-/* 推进一帧，返回是否还有移动/混合/预览动画需要驱动（ts 只在 rAF 里给，用来让 draw 按帧去重） */
+/* 推进一帧，返回是否仍需要驱动 rAF（含待机呼吸/走格/混合；ts 只在 rAF 里给，用来让 draw 按帧去重） */
 function tokenTick(ts, dtMs) {
   if (!TOK.seats.length) { TOK.move.clear(); return false; }
-  const dtSec = Math.min(0.05, Math.max(0, (dtMs == null ? 16 : dtMs) / 1000));
+  const rawDtMs = dtMs == null ? 16 : dtMs;
+  const moveDtSec = Math.min(0.05, Math.max(0, rawDtMs / 1000));
+  const animDtSec = Math.min(0.10, Math.max(0, rawDtMs / 1000));
+  const hadMove = TOK.move.size > 0;
   let moveRunning = false, donePid = null;
   TOK.move.forEach((m, pid) => {
-    const pos = evalMotion(m, dtSec);
+    const pos = evalMotion(m, moveDtSec);
     writeSeat(m.idx, pos);
     setCurPose(pid, pos);
     if (TOK.mode === 'rigged' && m.mode === 'hop' && TOK.clock >= m.t0) {
@@ -1898,25 +1932,26 @@ function tokenTick(ts, dtMs) {
     } else moveRunning = true;
   });
 
-  if (TOK.mode !== 'rigged') {
+  if (hadMove && TOK.mode !== 'rigged') {
     for (const { mesh } of TOK.parts) mesh.instanceMatrix.needsUpdate = true;
   }
 
   let animRunning = false;
-  if (TOK.mode === 'rigged') {
+  const hidden = typeof document !== 'undefined' && document.hidden;
+  if (TOK.mode === 'rigged' && !hidden) {
     TOK_ACTORS.forEach((actor) => {
-      const active = TOK.move.has(actor.pid) || TOK.clock < actor.fadeUntil || actor.forcedAnim === 'run' || actor.forcedAnim === 'idle';
+      const active = TOK.move.has(actor.pid) || TOK.clock < actor.fadeUntil || actor.forcedAnim === 'run' || !!actor.idleAction;
       if (active) {
-        actor.mixer.update(dtSec);
+        actor.mixer.update(animDtSec);
         animRunning = true;
       }
     });
   }
 
   const running = moveRunning || animRunning;
-  placeTurnRing();
+  if (hadMove) placeTurnRing();
   draw(ts);
-  if (!moveRunning) {
+  if (hadMove && !moveRunning) {
     if (TOK.watch) { clearTimeout(TOK.watch); TOK.watch = 0; }
     if (donePid && CAM.focusPid === donePid && CAM.extraRoll) camExtraHome(donePid);
     camKick();
@@ -1926,8 +1961,21 @@ function tokenTick(ts, dtMs) {
 
 function tokenLoop(ts) {
   TOK.raf = 0;
-  const now = performance.now();
-  const dtMs = TOK.last ? Math.min(50, Math.max(1, now - TOK.last)) : 16;
+  if (typeof document !== 'undefined' && document.hidden) { TOK.last = 0; return; }
+  if (!tokenNeedsTick()) { TOK.last = 0; return; }
+  const now = (typeof ts === 'number' && ts > 0) ? ts : performance.now();
+  const fullRate = isFullRateActive();
+  const minStepMs = (!fullRate && idleTargetFps() <= 30) ? IDLE_TOUCH_MIN_MS : 0;
+  if (minStepMs > 0 && TOK.last > 0) {
+    const elapsed = now - TOK.last;
+    if (elapsed < minStepMs) {
+      TOK.raf = requestAnimationFrame(tokenLoop);
+      return;
+    }
+  }
+  const rawDt = TOK.last > 0 ? (now - TOK.last) : 16;
+  const maxDt = fullRate ? 50 : 100;
+  const dtMs = Math.min(maxDt, Math.max(1, rawDt));
   TOK.last = now;
   TOK.clock += dtMs;
   if (tokenTick(ts, dtMs)) TOK.raf = requestAnimationFrame(tokenLoop);
@@ -1948,6 +1996,7 @@ function tokenFinish() {
         actor.state = 'idle';
         actor.mixer.stopAllAction();
         actor.idleAction.reset().setLoop(T.LoopRepeat, Infinity).setEffectiveTimeScale(1).setEffectiveWeight(1).play();
+        if (actor.phaseOffset) actor.idleAction.time = actor.phaseOffset;
         actor.mixer.update(0.016);
         actor.fadeUntil = 0;
       }
@@ -1963,12 +2012,9 @@ function tokenFinish() {
 
 function tokenNeedsTick() {
   if (TOK.move.size) return true;
-  if (TOK.mode !== 'rigged') return false;
-  let need = false;
-  TOK_ACTORS.forEach((a) => {
-    if (TOK.clock < a.fadeUntil || a.forcedAnim === 'run' || a.forcedAnim === 'idle') need = true;
-  });
-  return need;
+  if (TOK.mode !== 'rigged' || !TOK_ACTORS.size || !TOK.seats.length) return false;
+  if (typeof document !== 'undefined' && document.hidden) return false;
+  return true;
 }
 
 function tokenKick() {
@@ -1983,6 +2029,18 @@ function tokenKick() {
   if (typeof requestAnimationFrame !== 'function') return;
   TOK.last = 0;
   TOK.raf = requestAnimationFrame(tokenLoop);
+}
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (TOK.raf) { cancelAnimationFrame(TOK.raf); TOK.raf = 0; }
+      TOK.last = 0;
+    } else {
+      TOK.last = 0;
+      tokenKick();
+    }
+  });
 }
 
 function trackFacing(pos, desc) {
@@ -2108,9 +2166,11 @@ function disposeAllActors() {
   TOK_ACTORS.clear();
 }
 
-function ensureActor(pid, entry, desc) {
+function ensureActor(pid, entry, desc, seatIdx = 0) {
   const scale = Number(desc.scale) || 1.05;
   const bootY = BOOT_GROUND_Y - (entry.minY || 0) * scale;
+  const idleDur = (entry.idleClip && entry.idleClip.duration > 0) ? entry.idleClip.duration : 2.0;
+  const phaseOffset = ((Math.max(0, seatIdx | 0) * 0.43) % idleDur);
   let actor = TOK_ACTORS.get(pid);
   if (actor && actor.url === entry.url) {
     if (actor.scale !== scale) {
@@ -2118,6 +2178,7 @@ function ensureActor(pid, entry, desc) {
       actor.model.scale.setScalar(scale);
       actor.model.position.y = bootY;
     }
+    actor.phaseOffset = phaseOffset;
     return actor;
   }
   if (actor) disposeActor(actor);
@@ -2142,12 +2203,14 @@ function ensureActor(pid, entry, desc) {
   const runAction = entry.runClip ? mixer.clipAction(entry.runClip) : null;
   if (idleAction) {
     idleAction.reset().setLoop(T.LoopRepeat, Infinity).setEffectiveTimeScale(1).setEffectiveWeight(1).play();
-    mixer.update(0.001);               // 立即采样首帧 idle 姿态，绝不显示 A-pose
+    idleAction.time = phaseOffset;
+    mixer.update(0.001);               // 立即采样错相首帧 idle 姿态，绝不显示 A-pose
   }
   actor = {
     pid, url: entry.url, root, model, mixer, idleAction, runAction,
     state: 'idle', fadeUntil: 0, forcedAnim: null, scale,
-    runDur: entry.runClip ? entry.runClip.duration : 0.6
+    runDur: entry.runClip ? entry.runClip.duration : 0.6,
+    idleDur, phaseOffset
   };
   TOK_ACTORS.set(pid, actor);
   return actor;
@@ -2312,7 +2375,7 @@ function buildTokens() {
     TOK.parts = [];
     for (const l of TOK_POOL.layers) { l.mesh.count = 0; l.mesh.visible = false; }
     tokActorsGroup.visible = true;
-    for (const s of seats) ensureActor(s.pl.id, glbEntry, desc);
+    seats.forEach((s, idx) => ensureActor(s.pl.id, glbEntry, desc, idx));
 
     const auraCfg = desc.aura || {};
     TOK.auraDia = (Number(auraCfg.radius) || 0.21) * 2;
@@ -2667,7 +2730,11 @@ let DICE = null, TRAY = null, diceSig = '';
 
 const plazaFaceY = () => TILE_TOP + SC.plaza.yOffset;   // 广场铺装面 = 骰盘落地基准
 
+let dieAnimId = 0;
+let dieShadowTick = 0;
 function clearDiceGroup() {
+  dieAnimId++;
+  dieRolling = false;
   for (const c of [...diceGroup.children]) {
     diceGroup.remove(c);
     if (c.geometry) c.geometry.dispose();
@@ -2756,14 +2823,13 @@ function dieQuat(v) {
   else if (v === 4) q.setFromAxisAngle(AXIS_Z, -Math.PI / 2);
   return q;
 }
-let dieAnimId = 0;
-let dieShadowTick = 0;
 function rollDice3D(a, b) {
   if (!dieObjs.length) return;
   const n = dieObjs.length;
   const vals = [a, b].slice(0, n).map((v) => Math.min(6, Math.max(1, v | 0)));
   while (vals.length < n) vals.push(1 + Math.floor(Math.random() * 6));   // count > 2 时补随机点
   const id = ++dieAnimId;                    // 连续掷点时只让最后一轮负责收尾
+  dieRolling = true;
   const t0 = performance.now();
   const ms = (DICE && DICE.roll && DICE.roll.ms) || 520;
   const turns = (DICE && DICE.roll && DICE.roll.turns) || 3;
@@ -2784,7 +2850,10 @@ function rollDice3D(a, b) {
     renderer.shadowMap.needsUpdate = true;
     requestRender();
     if (k < 1) requestAnimationFrame(step);
-    else dieObjs.forEach((d, i) => d.quaternion.copy(to[i]));
+    else {
+      dieRolling = false;
+      dieObjs.forEach((d, i) => d.quaternion.copy(to[i]));
+    }
   }
   requestAnimationFrame(step);
 }
@@ -2885,6 +2954,7 @@ let raf = 0;
    而「结束回合」那一刻正好是「收镜 tween + 换手光环」重叠 —— 手机上就是 30fps 对半砍，
    读作「切镜头卡一下」。 */
 let drawTs = -1;
+let drawCount = 0;
 function draw(ts) {
   if (ts != null) {                                // 带时间戳 = 来自 rAF，按帧去重
     if (ts === drawTs) return;
@@ -2895,6 +2965,7 @@ function draw(ts) {
   if (TOK.move.size) camStep();
   applyCam();
   renderer.render(scene, cam);
+  drawCount++;
   if (window.__FPS_MARK) window.__FPS_MARK();     // ?fps=1 时统计真正画出的帧
 }
 function requestRender() {
@@ -3132,6 +3203,7 @@ el.addEventListener('wheel', e => {
 }, { passive: false });
 
 let pinch = null;
+inputUp = true;
 el.addEventListener('touchstart', e => {
   if (e.touches.length === 2) {
     const [a, b] = e.touches;
@@ -3778,9 +3850,11 @@ function poke() {
 }
 
 function activeMixerCount() {
+  if (TOK.mode !== 'rigged') return 0;
+  if (typeof document !== 'undefined' && document.hidden) return 0;
   let n = 0;
   TOK_ACTORS.forEach((a) => {
-    if (TOK.move.has(a.pid) || TOK.clock < a.fadeUntil || a.forcedAnim === 'run' || a.forcedAnim === 'idle') n++;
+    if (TOK.move.has(a.pid) || TOK.clock < a.fadeUntil || a.forcedAnim === 'run' || !!a.idleAction) n++;
   });
   return n;
 }
@@ -3808,7 +3882,9 @@ function tokenAssetInfo() {
     pid: a.pid,
     state: a.state,
     forcedAnim: a.forcedAnim,
-    timeScale: +(a.runAction ? a.runAction.getEffectiveTimeScale() : 1).toFixed(2)
+    timeScale: +(a.runAction ? a.runAction.getEffectiveTimeScale() : 1).toFixed(2),
+    idleTime: a.idleAction ? +a.idleAction.time.toFixed(3) : 0,
+    phaseOffset: +(a.phaseOffset || 0).toFixed(3)
   }));
   return {
     mode: TOK.mode,
@@ -3823,8 +3899,19 @@ function tokenAssetInfo() {
     clips: entry ? entry.clipNames.slice() : [],
     totalMixers: TOK_ACTORS.size,
     activeMixers: activeMixerCount(),
+    idleBreathing: isIdleBreathingActive(),
+    idleTargetFps: idleTargetFps(),
     actors,
     error: entry ? entry.error : null
+  };
+}
+
+function assetsInfo() {
+  const token = tokenAssetInfo();
+  return {
+    token,
+    idleBreathing: token.idleBreathing,
+    idleTargetFps: token.idleTargetFps
   };
 }
 
@@ -3845,6 +3932,9 @@ function renderStatsInfo() {
     clips: entry ? entry.clipNames.slice() : [],
     totalMixers: TOK_ACTORS.size,
     activeMixers: activeMixerCount(),
+    idleBreathing: isIdleBreathingActive(),
+    idleTargetFps: idleTargetFps(),
+    renderFrames: drawCount,
     animStates
   };
 }
@@ -3854,7 +3944,7 @@ window.__MPB = {
   view: () => view, resetView, requestRender,
   quality: () => Object.assign({}, QUALITY), setQuality,
   renderNow: () => { applyCam(); renderer.render(scene, cam); stat(); },
-  assets: () => ({ token: tokenAssetInfo() }),
+  assets: assetsInfo,
   renderStats: renderStatsInfo,
   setTokenAnim,
 
@@ -3866,7 +3956,13 @@ window.__MPB = {
     clock: Math.round(TOK.clock),
     raf: !!TOK.raf,
     moving: [...TOK.move.keys()],
-    actors: [...TOK_ACTORS.values()].map(a => ({ pid: a.pid, state: a.state, forcedAnim: a.forcedAnim })),
+    actors: [...TOK_ACTORS.values()].map(a => ({
+      pid: a.pid,
+      state: a.state,
+      forcedAnim: a.forcedAnim,
+      idleTime: a.idleAction ? +a.idleAction.time.toFixed(3) : 0,
+      phaseOffset: +(a.phaseOffset || 0).toFixed(3)
+    })),
     motions: [...TOK.move.entries()].map(([id, m]) => ({
       id, mode: m.mode, to: m.to,
       t0: Math.round(m.t0), dur: Math.round(m.dur),
@@ -3903,7 +3999,13 @@ window.__MPB = {
   animTo: (maxMs) => {
     const cap = maxMs == null ? 4000 : maxMs;
     let t = 0, n = 0;
-    while (t < cap && n < 600) { TOK.clock += 16; t += 16; n++; if (!tokenTick()) break; }
+    while (t < cap && n < 600) {
+      TOK.clock += 16; t += 16; n++;
+      tokenTick(undefined, 16);
+      let fading = false;
+      TOK_ACTORS.forEach((a) => { if (TOK.clock < a.fadeUntil) fading = true; });
+      if (!TOK.move.size && !fading) break;
+    }
     return { steps: n, ms: t };
   },
   /* 走格节奏调参（只影响之后的走格）：
@@ -4086,7 +4188,7 @@ let lastStateJson = '';
 
 const B3D = {
   mount, unmount, resize, syncDice, applyFx,
-  assets: () => ({ token: tokenAssetInfo() }),
+  assets: assetsInfo,
   renderStats: renderStatsInfo,
   setTokenAnim,
   setState: (s) => {
