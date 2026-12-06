@@ -1,3 +1,5 @@
+import { skylinePoints } from './central-manifest.js';
+import { cityStreetView } from './city-views.js';
 import { setDistrictSourceReader, districtStatus, retryDistrictAssets } from './district-assets.js';
 import { embeddedGlb } from './glb-assets.js';
 
@@ -10,7 +12,7 @@ if (document.querySelector('script[data-district]')) {
   });
 }
 
-import('./view3d.js?v=29').then(start).catch(error => {
+import('./view3d.js?v=31').then(start).catch(error => {
   el('loaded').textContent = '棋盘未启动';
   el('result').textContent = '请用支持 WebGL 2 的浏览器打开此文件。';
   console.error('[board3d] 建筑预览启动失败', error);
@@ -19,6 +21,10 @@ import('./view3d.js?v=29').then(start).catch(error => {
 function start({ B3D: board, tiles, GROUPS, renderer }) {
   const stage = el('stage'), loaded = el('loaded'), result = el('result'), run = el('run');
   const metrics = el('metrics'), focus = el('focus'), retry = el('retry');
+  const walk = el('walk'), pawnId = 'preview-doubao';
+  const street = el('city-view');
+  const angle = el('pawn-angle'), pawnAngles = { 'three-quarter': .81, front: 0, side: Math.PI/2 };
+  let showPawn = location.hash === '#doubao' || new URLSearchParams(location.search).get('pawn') === '1';
   const lotTiles = tiles.filter(t => t.data.g);
   const groups = [...new Set(lotTiles.map(t => t.data.g))];
   const models = window.MP3DModels.Models;
@@ -30,6 +36,9 @@ function start({ B3D: board, tiles, GROUPS, renderer }) {
 
   board.mount(stage);
   board.camFreeze();
+  const sample = board.state();
+  sample.players = [{id:pawnId, name:'豆包', pos:8, color:'#e0525d'}];
+  board.setState(sample);
   function cameraFov(degrees) {
     board.cam.fov = degrees;
     board.cam.updateProjectionMatrix();
@@ -45,7 +54,9 @@ function start({ B3D: board, tiles, GROUPS, renderer }) {
     const ty = .50;
     let left = -Infinity, right = Infinity, bottom = -Infinity, top = Infinity;
     const mx = tan*aspect*.96, my = tan*.95;
-    for (const x of [-6.14,6.14]) for (const z of [-6.14,6.14]) for (const y of [-.02,1.83]) {
+    const limits = skylinePoints.slice();
+    for (const x of [-6.14,6.14]) for (const z of [-6.14,6.14]) for (const y of [-.02,1.83]) limits.push([x,y,z]);
+    for (const [x,y,z] of limits) {
       const depth = x * sa * ce + (y-ty) * se + z * ca * ce;
       const u = x*ca-z*sa, v = -x*sa*se + (y-ty)*ce - z*ca*se;
       left = Math.max(left,u+mx*depth); right = Math.min(right,u-mx*depth);
@@ -76,6 +87,9 @@ function start({ B3D: board, tiles, GROUPS, renderer }) {
   }
   function reframe() {
     board.camFreeze();
+    angle.hidden = !showPawn || !!selected;
+    street.hidden=showPawn;
+    board.inspectPawn(!angle.hidden, pawnAngles[angle.value]);
     if (selected) {
       const t = selected, facility = focusedFacility();
       const yaw = facility ? facility.yaw : { S:0, N:Math.PI, E:Math.PI/2, W:-Math.PI/2 }[t.side];
@@ -86,6 +100,14 @@ function start({ B3D: board, tiles, GROUPS, renderer }) {
       const d = 4.4, tan = Math.max((height+.91)/2,minWidth/(2*aspect))/d;
       cameraFov(2*Math.atan(tan)*180/Math.PI);
       board.setView({ tx:x, ty:base+height*.42, tz:z, az:yaw+.37, el:.52, d });
+    } else if (showPawn) {
+      const aspect = stage.clientWidth / Math.max(1,stage.clientHeight);
+      const d = 1.50, tan = Math.max(.35,.25/aspect)/d;
+      cameraFov(2*Math.atan(tan)*180/Math.PI);
+      board.setView({tx:tiles[8].cx, tz:tiles[8].cz, ty:.87, az:-.76, el:.40, d});
+    } else if(street.value) {
+      const shot=cityStreetView(street.value,stage.clientWidth/Math.max(1,stage.clientHeight));
+      cameraFov(shot.fov);board.setView(shot.pose);
     } else {
       const { fov, pose } = overview();
       cameraFov(fov);
@@ -117,17 +139,34 @@ function start({ B3D: board, tiles, GROUPS, renderer }) {
     update();
   }
   for (const b of buttons) b.onclick = () => setLevel(+b.dataset.level);
-  function reset() { stop(); selected = null; reframe(); update(); }
+  function reset() { stop(); selected = null; showPawn = false; street.value=''; reframe(); update(); }
   el('reset').onclick = reset;
+  street.onchange=()=>{stop();selected=null;showPawn=false;board.highlight(-1);reframe();update();};
+  angle.onchange = reframe;
+  walk.onclick = () => {
+    stop(); selected = null; showPawn = true;street.value='';
+    board.highlight(-1);
+    reframe();
+    const state = board.state();
+    board.applyFx({type:'move', playerId:pawnId, teleport:true, path:[8]});
+    state.players[0].pos = 8;
+    board.setState(state);
+    board.applyFx({type:'move', playerId:pawnId, path:[9,10,11], stepMs:2200});
+    state.players[0].pos = 11;
+    board.setState(state);
+    update();
+  };
   el('cv').addEventListener('dblclick', reset);
   board.onTileClick = index => {
     if (!tiles[index]?.data.g && !board.facilitiesInfo().items.some(item => item.index === index && item.status === 'ready')) return;
-    stop(); selected = tiles[index];
+    stop(); showPawn = false; selected = tiles[index];street.value='';
     board.highlight(-1);
     reframe(); update();
   };
   retry.onclick = () => {
     if (board.bodyStatus()==='error') board.retryBody();
+    if (board.pawnStatus()==='error') board.retryPawn();
+    if (board.centerInfo().status==='error') board.retryCenter();
     board.retryFacilities();
     retryDistrictAssets(); update();
   };
@@ -167,7 +206,7 @@ function start({ B3D: board, tiles, GROUPS, renderer }) {
   run.onclick = () => {
     if (benchmark) { stop('已停止测试'); update(); return; }
     if (run.disabled) return;
-    selected = null; reframe();
+    showPawn = false; selected = null; street.value=''; reframe();
     // Use the same ten-second camera path and framing for every tier.
     const path = Array.from({length:17},(_,i) => overview(overviewYaw-.40+i*.05).pose);
     const start = performance.now()+250;
@@ -177,7 +216,7 @@ function start({ B3D: board, tiles, GROUPS, renderer }) {
   };
   function update() {
     const now = performance.now();
-    const body = board.bodyStatus();
+    const body = board.bodyStatus(), city = board.centerInfo();
     const keys = level ? groups.map(g => 'district.'+g+'.'+level) : [];
     const count = keys.reduce((n,key) => {
       const mesh = board.scene.getObjectByName(key);
@@ -187,22 +226,26 @@ function start({ B3D: board, tiles, GROUPS, renderer }) {
     const facilities = board.facilitiesInfo();
     const placed = facilities.items.filter(item => item.status === 'ready').length;
     const failed = facilities.items.filter(item => item.status === 'error').length;
-    const ready = body === 'ready' && count === lotTiles.length && facilities.ready;
+    const pawn = board.pawnStatus();
+    const ready = body === 'ready' && count === lotTiles.length && facilities.ready && pawn === 'ready' && city.status === 'ready';
     if (ready && !calibrationStarted) {
       calibrationStarted = true;
       board.calibrate();
     }
     const quality = window.__MPB.quality();
     calibrated ||= quality.gap > 0 || /[?&]q=(high|low)/.test(location.search);
-    loaded.textContent = (level ? '地产 ' : '空地 ')+count+'/'+lotTiles.length+' · 设施 '+placed+'/'+facilities.items.length;
+    loaded.textContent = (level ? '地产 ' : '空地 ')+count+'/'+lotTiles.length+' · 设施 '+placed+'/'+facilities.items.length+' · 中央城 '+city.items.filter(item=>item.ready).length+'/'+city.items.length;
     loaded.dataset.ready = String(ready);
-    retry.hidden = !errors && !failed && body !== 'error';
+    retry.hidden = !errors && !failed && body !== 'error' && pawn !== 'error' && city.status !== 'error';
+    walk.disabled = !ready || !!benchmark;
+    street.disabled = !ready || !!benchmark;
     run.hidden = !retry.hidden; run.disabled = !ready || !calibrated;
     if (benchmark) result.textContent = (level ? level+' 级' : '空地')+'全盘转动测试 · 剩余 '+Math.max(1,Math.ceil((benchmark.end-now)/1000))+' 秒';
     else result.textContent = body === 'error' ? '棋盘本体加载失败' : body === 'loading' ? '正在载入湾区光城棋盘…' :
-      failed ? failed+' 款公共设施加载失败' : errors ? errors+' 款建筑加载失败' :
+      city.status === 'error' ? '中央城加载失败，可重试' : failed ? failed+' 款公共设施加载失败' : errors ? errors+' 款建筑加载失败' : pawn === 'error' ? '棋子加载失败' :
       count < lotTiles.length ? '正在载入 '+level+' 级建筑…' : !facilities.ready ? '正在载入公共设施…' :
-      !calibrated ? '正在校准设备画质…' : message || (selected ? '单指旋转看四面 · 双指缩放' : hint);
+      city.status !== 'ready' ? '正在载入中央城…' : pawn !== 'ready' ? '正在载入高清棋子豆包…' :
+      !calibrated ? '正在校准设备画质…' : message || (showPawn ? '银川 → 西宁 → 监狱路口 → 哈尔滨' : selected ? '单指旋转看四面 · 双指缩放' : hint);
     recent = recent.filter(t => t > now-1000);
     const activity = recent.length && now-recent.at(-1)<440 ? recent.length+' FPS' : '静止';
     const info = renderer.info.render;
@@ -212,7 +255,10 @@ function start({ B3D: board, tiles, GROUPS, renderer }) {
       if (item.textContent !== value) item.textContent = value;
     });
   }
-  stage.addEventListener('pointerdown',() => { if (benchmark) { stop('测试已停止'); update(); } });
+  stage.addEventListener('pointerdown',event => {
+    if (event.target.tagName === 'CANVAS') board.inspectPawn(false);
+    if (benchmark) { stop('测试已停止'); update(); }
+  });
   document.addEventListener('visibilitychange',() => { if (document.hidden) { recent=[]; if (benchmark) stop('测试已停止'); } });
   window.addEventListener('pagehide',() => { if (benchmark) stop(); });
   let lastSize = '';

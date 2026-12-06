@@ -557,6 +557,7 @@ $('#btnHelp').onclick = showRules;
 let V3 = null;              // view3d 模块（懒加载后缓存）
 let v3Loading = null;       // 并发加载去重
 let board3dOn = false;      // 当前是否 3D 视图
+let openIn3D = new URLSearchParams(location.search).get('view') === '3d';
 /* 镜头跟随（v2.14）：只活在本次会话里，不写 localStorage ——
    用户明确要求状态机制一律显式 opt-in，别记忆上次的开关。 */
 let camFollow = true;
@@ -587,8 +588,8 @@ async function ensure3D() {
   if (V3) return V3;
   if (!v3Loading) {
     v3Loading = (async () => {
-      await loadScriptOnce('/board3d/model-contract.js?v=31');
-      V3 = await import('/board3d/view3d.js?v=29');
+      await loadScriptOnce('/board3d/model-contract.js?v=33');
+      V3 = await import('/board3d/view3d.js?v=31');
       V3.B3D.mount(document.getElementById('board3dView'));
       V3.B3D.setMe(myId);        // 镜头只服务本地玩家：别人回合不切视角
       /* 3D 里点地块 → 直接走 2D 的 clickTile：买地 / 盖房 / 抵押 / 游乐场进桌
@@ -1096,7 +1097,7 @@ function positionTokens() {
   });
 }
 
-async function animateMove(playerId, path, teleport) {
+async function animateMove(playerId, path, teleport, stepMs = HOP_MS) {
   animating.add(playerId);
   const e = tokenEls[playerId];
   if (e) e.classList.add('moving');
@@ -1109,7 +1110,7 @@ async function animateMove(playerId, path, teleport) {
       vpos[playerId] = idx;
       positionTokens();
       sfx.hop();
-      await sleep(HOP_MS);
+      await sleep(stepMs);
     }
   }
   if (e) e.classList.remove('moving');
@@ -6823,6 +6824,7 @@ socket.on('state', (state) => {
 
   $('#lobby').classList.add('hidden');
   $('#game').classList.remove('hidden');
+  if (openIn3D) { openIn3D = false; setBoard3D(true); }
   syncWatchMode();                       // 👀 观战者：藏掉道具 / 银行 / 托管 / GM
   if (!boardBuilt) { buildBoard(); }
   requestAnimationFrame(() => { fitBoard(); positionTokens(); });
@@ -7167,7 +7169,7 @@ socket.on('fx', async (p) => {
       await rollDiceAnim(p.values);
       break;
     case 'move':
-      await animateMove(p.playerId, p.path, p.teleport);
+      await animateMove(p.playerId, p.path, p.teleport, p.stepMs);
       break;
     case 'money':
       floatMoney(p.playerId, p.amount);

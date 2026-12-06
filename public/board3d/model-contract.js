@@ -145,6 +145,14 @@
     castShadow: true,
     replaceWith: '真正的 Q 版人物（GLTF 走 src 字段）'
   });
+  define('token.t01', {
+    label: '圆肚短尾', src: './assets/t01-pawn.glb', size: [.284334, .470, .252051],
+    walkClip: 'T01_Walk'
+  });
+  define('token.t02', {
+    label: '豆包', src: './assets/doubao-pawn.glb', size: [.16691, .470, .12960],
+    walkClip: 'Doubao_Walk', idleClip: 'Doubao_Idle'
+  });
 
   /* 骰子（v2.3）：两枚，摆在中央骰盘上。原来是页面里的 DIE_SIZE / DIE_Y / DIE_FACE_ORDER
      一堆 const —— 换骰子大小、换点数墨色、换两面间距都得改渲染层；现在 register 即可。

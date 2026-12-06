@@ -2110,3 +2110,12 @@ button.tr-chip:hover { background: rgba(255, 255, 255, .09); }
 .tr-vs-mid.bad { color: #f3a8a8; }
 .tr-hint { font-size: 11px; color: var(--muted); margin: 8px 0 0; line-height: 1.6; }
 .tr-acts { margin-top: 14px; }
+
+@media (max-width: 640px) and (orientation: portrait) {
+  #game:has(#board3dView:not(.hidden)) #topbar .tb-left { flex: 0 0 auto; }
+  #game:has(#board3dView:not(.hidden)) #topbar .tb-right {
+    flex: 1 1 0; min-width: 0; margin-left: 6px; justify-content: flex-start;
+    overflow-x: auto; scrollbar-width: none;
+  }
+  #game:has(#board3dView:not(.hidden)) #topbar .tb-right::-webkit-scrollbar { display: none; }
+}

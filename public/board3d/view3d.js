@@ -16,7 +16,12 @@
 import * as T from './vendor/three.module.min.js';
 import { districtAsset, retainDistrictAssets } from './district-assets.js';
 import { loadBoardBody } from './board-body.js';
+import { createCenterCity } from './central-city.js';
+import { skylinePoints } from './central-manifest.js';
+import { centralNearPlane, cityOverview } from './central-overview.js';
+import { installCentralFiber } from './central-fiber.js';
 import { createFacilityLayer, shadeFacility } from './facility-assets.js';
+import { CharacterPawn } from './character-pawn.js';
 
 const M = globalThis.MP3DModels;
 if (!M) throw new Error('model-contract.js 未加载（view3d.js 之前要先引 model-contract.js）');
@@ -121,13 +126,13 @@ function normalizeState(s) {
     };
   });
   const players = ((s && s.players) || []).map(p => ({
-    id: p.id, name: p.name, color: p.color,
+    id: p.id, name: p.name, color: p.color, isBot: !!p.isBot,
     /* emoji 给归属头像牌的 CanvasTexture 用；state 里本来就带，之前漏拷了 */
     emoji: typeof p.emoji === 'string' ? p.emoji : '',
     pos: Math.max(0, Math.min(39, Math.trunc(Number(p.pos) || 0))),
     /* 出局 / 离场（v2.13）：2D 的 syncTokens 是 display:none 把棋子藏掉，
        3D 原来照样渲染 —— 破产的人还完整站在盘上，读起来像「还在局内」。 */
-    out: !!(p.bankrupt || p.left)
+    out: !!(p.out || p.bankrupt || p.left)
   }));
   /* 当前回合（v2.13）：2D 靠玩家卡片的「行动中」标签，手机竖屏那张卡片是收起的，
      盘面上又一个字没有 —— 只能去读底部那行小字。渲染层要能自己标出谁在行动。 */
@@ -290,6 +295,15 @@ const legacyBody = new T.Group();
 legacyBody.visible = false;
 scene.add(legacyBody);
 let bodyStatus = 'loading', bodyRequest, mountingPoints, authoredBody, editingLayout = false;
+const centralCity = createCenterCity({canvas, scene, requestRender, cadence: () => QUALITY.level === 2 ? 80 : 48,
+  onInstalled: applyCentralSettings, getDice: () => dieObjs, getQuality: () => QUALITY.level});
+function applyCentralSettings() {
+  if (dieObjs.length) layoutDice();
+  installCentralFiber(authoredBody);
+  if (buildingPreview) return;
+  CAM.base = null;
+  if (!CAM.tw && !CAM.focusPid && !TOK.move.size && camNow() >= CAM.pausedUntil) view = presetView();
+}
 
 scene.add(new T.HemisphereLight(0xbcd4ff, 0x0d1420, 0.85));
 
@@ -1210,7 +1224,7 @@ function rebuildAll() {
   renderer.shadowMap.needsUpdate = true;
   /* 有动画在跑就别再插一帧同步渲染：那一帧 rAF 本来就会画（而且 state 常常正好落在
      运镜 / 走格中间），两帧挤进同一个 vsync 就是一次掉帧。手机上读作「切镜头卡一下」。 */
-  if ((camUp && CAM.raf) || TOK.raf || turnRaf || GROW.raf) requestRender();
+  if ((camUp && CAM.raf) || TOK.raf || turnRaf || GROW.raf || centralCity.running()) requestRender();
   else { applyCam(); renderer.render(scene, cam); stat(); }
 }
 
@@ -1419,6 +1433,16 @@ function berthPoint(i) {
 }
 
 const tokenMeshes = [];
+const reducedPawnMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+function addPawnArt(art) {
+  scene.add(art);
+  buildTokens();
+  requestRender();
+}
+const doubao = new CharacterPawn('T02', M.Models.get('token.t02'), addPawnArt);
+const roundPawn = new CharacterPawn('T01', M.Models.get('token.t01'), addPawnArt);
+let inspectDoubao = false;
+let inspectionYaw = .81;
 
 /* ---------- 5.4b 走格动画（S3） ----------
    位置唯一真相仍是 state.players[].pos —— 这一层只管「怎么走过去」：
@@ -1501,31 +1525,78 @@ const easeInOut = (u) => (u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2)
    拐角格不铺沥青，中间经过拐角时走**路心拐点**（±4.79）而不是格心，
    这样转角是沿直角环拐过去的，不会斜着切进地块。 */
 function tileAnchorPt(idx) {
-  if (tiles[idx] && tiles[idx].data.t === 'corner') {
-    const a = trackAnchor(idx), b = berthPoint(idx);
-    return { x: a.x, y: b.y, z: a.z };
-  }
-  const a = berthPoint(idx);
-  return { x: a.x, y: a.y, z: a.z };
+  const berth = berthPoint(idx);
+  const a = tiles[idx].data.t === 'corner' ? trackAnchor(idx) : berth;
+  return { x: a.x, y: berth.y, z: a.z, tile: idx, yaw: standingYaw(idx, a.x, a.z) };
 }
 
-function withSegs(pts) {
+// The pawn's front is local +Z. Board order, independent of the camera, gives its heading.
+function standingYaw(idx, x, z) {
+  const tile = tiles[idx], next = tiles[(idx + 1) % tiles.length];
+  if (tile.data.t === 'corner') {
+    const junction = trackAnchor(idx);
+    const dx = junction.x - x, dz = junction.z - z;
+    if (Math.hypot(dx, dz) > .16) return Math.atan2(dx, dz);
+  }
+  return Math.atan2(next.cx - tile.cx, next.cz - tile.cz);
+}
+
+// A corner berth can lie on either sidewalk. Pass through the street junction
+// when entering or leaving it, so the piece never cuts across the corner building.
+function streetLeg(a, b) {
+  const points = [a];
+  const sameLane = a.tile === b.tile && (Math.abs(a.x-b.x)<.001 || Math.abs(a.z-b.z)<.001);
+  if (!sameLane) {
+    for (const p of [a, b]) {
+      if (tiles[p.tile]?.data.t === 'corner') points.push(tileAnchorPt(p.tile));
+    }
+  }
+  points.push(b);
+  const spans = [];
+  let total = 0, prev = a;
+  for (const next of points.slice(1)) {
+    const dx = next.x - prev.x, dz = next.z - prev.z, length = Math.hypot(dx, dz);
+    if (length > .0001) {
+      spans.push({ a:prev, b:next, length, yaw:Math.atan2(dx, dz) });
+      total += length;
+    }
+    prev = next;
+  }
+  return { spans, total };
+}
+
+function walkStreet(m, i, phase) {
+  const leg = m.walk[i];
+  if (!leg.spans.length) return { ...m.pts[i+1] };
+  let distance = leg.total * phase, j = 0;
+  while (j + 1 < leg.spans.length && distance > leg.spans[j].length) distance -= leg.spans[j++].length;
+  const { a, b, length, yaw } = leg.spans[j];
+  const t = Math.min(1, distance / length);
+  const nextYaw = leg.spans[j+1]?.yaw ?? m.walk[i+1]?.spans[0]?.yaw ?? m.end.yaw;
+  const turn = Math.max(0, 1 - (1-t)*length / Math.min(.12, length*.32));
+  const angle = yaw + Math.atan2(Math.sin(nextYaw-yaw), Math.cos(nextYaw-yaw))*easeInOut(turn);
+  return { x:a.x+(b.x-a.x)*t, y:a.y+(b.y-a.y)*t, z:a.z+(b.z-a.z)*t, yaw:angle };
+}
+
+function withSegs(pts, followStreet) {
   const seg = [];
   let L = 0;
   for (let i = 1; i < pts.length; i++) {
     const d = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].z - pts[i - 1].z);
     seg.push(d); L += d;
   }
-  return { pts, seg, L };
+  const walk = followStreet ? pts.slice(1).map((b,i) => streetLeg(pts[i], b)) : null;
+  const streetLength = walk ? walk.reduce((sum, leg) => sum + leg.total, 0) : 0;
+  return { pts, seg, L, walk, streetLength };
 }
 
-function tokenPath(fromPos, toPos, startPt, endPt) {
+function tokenPath(fromPos, toPos, startPt, endPt, followStreet) {
   const N = tiles.length;
-  const pts = [{ x: startPt.x, y: startPt.y, z: startPt.z }];
+  const pts = [{ ...startPt, tile: fromPos }];
   const delta = ((toPos - fromPos) % N + N) % N;
   for (let k = 1; k < delta; k++) pts.push(tileAnchorPt((fromPos + k) % N));
-  pts.push({ x: endPt.x, y: endPt.y, z: endPt.z });
-  return withSegs(pts);
+  pts.push({ ...endPt });
+  return withSegs(pts, followStreet);
 }
 
 /* 沿路径按弧长平滑取点（只给「同格重排」这类近距归位用，不叠跳跃） */
@@ -1542,7 +1613,7 @@ function tokenSlide(m, u) {
       return {
         x: a.x + (b.x - a.x) * f,
         y: a.y + (b.y - a.y) * f,
-        z: a.z + (b.z - a.z) * f
+        z: a.z + (b.z - a.z) * f, yaw:m.end.yaw
       };
     }
     acc += d;
@@ -1559,7 +1630,25 @@ function evalMotion(m) {
   if (t <= 0) return Object.assign({}, m.pts[0]);
   if (m.mode === 'settle') {                       // 同格重排：平滑挪一小步，不跳
     const u = t / m.dur;
-    return u >= 1 ? Object.assign({}, m.end) : tokenSlide(m, easeInOut(u));
+    if (u >= 1) return { ...m.end };
+    return m.walk ? walkStreet(m, 0, easeInOut(u)) : tokenSlide(m, easeInOut(u));
+  }
+  if (m.walk) {
+    if (t >= m.dur || !m.streetLength) return { ...m.end };
+    const traveled = m.streetLength * t / m.dur;
+    let i = 0, offset = traveled;
+    while (i + 1 < m.walk.length && offset > m.walk[i].total) offset -= m.walk[i++].total;
+    const leg = m.walk[i];
+    const pos = walkStreet(m, i, leg.total ? offset / leg.total : 1);
+    const pawnWalk = TOK.seats[m.idx]?.pawn?.walk;
+    if (pawnWalk) {
+      // Match footfalls to distance on the review route. At fast table speed,
+      // cap cadence so that consecutive steps remain visible on a phone.
+      const clipTime = traveled / pawnWalk.stride * pawnWalk.duration;
+      pos.walkTime = m.step >= 1000 ? clipTime : Math.min(clipTime, t / 1000 * 1.85);
+      pos.walkWeight = Math.min(1, t / 110, (m.dur - t) / 110);
+    }
+    return pos;
   }
   const u = t / (m.step || TOK.cfg.hopStep);       // 已经走到第几格（浮点）
   const i = Math.floor(u);
@@ -1574,18 +1663,24 @@ function evalMotion(m) {
     x: a.x + (b.x - a.x) * e,
     y: a.y + (b.y - a.y) * e + lift,
     z: a.z + (b.z - a.z) * e,
-    lift
+    lift, yaw:Math.atan2(b.x-a.x,b.z-a.z)
   };
 }
 
-/* 只改位置：每个部件各一个 InstancedMesh，同一实例下标共用同一个座位坐标 */
+const tokenRotation = new T.Quaternion();
 function writeSeat(k, pos) {
   const lift = pos.lift || 0;
-  for (const { mesh, part } of TOK.parts) {
-    mtx.compose(
-      vp.set(pos.x + part.pos[0], pos.y + part.pos[1], pos.z + part.pos[2]),
-      qt.identity(), vs.set(1, 1, 1));
-    mesh.setMatrixAt(k, mtx);
+  const seat = TOK.seats[k], yaw = pos.yaw ?? seat.yaw;
+  if (seat.instance < 0) {
+    seat.pawn.place(pos, yaw);
+  } else {
+    tokenRotation.setFromAxisAngle(houseUp, yaw);
+    for (const { mesh, part } of TOK.parts) {
+      vp.fromArray(part.pos).applyQuaternion(tokenRotation);
+      vp.x += pos.x; vp.y += pos.y; vp.z += pos.z;
+      mtx.compose(vp, tokenRotation, vs.set(1, 1, 1));
+      mesh.setMatrixAt(seat.instance, mtx);
+    }
   }
   if (TOK.blob) {
     /* 圆斑贴地面（当前 y 减去离地高度），跳得越高越小 */
@@ -1599,7 +1694,7 @@ function writeSeat(k, pos) {
 
 /* 推进一帧，返回是否还有人在走（ts 只在 rAF 里给，用来让 draw 按帧去重） */
 function tokenTick(ts) {
-  if (!TOK.parts.length) { TOK.move.clear(); return false; }
+  if (!TOK.seats.length) { TOK.move.clear(); return false; }
   let running = false, donePid = null;
   TOK.move.forEach((m, pid) => {
     const pos = evalMotion(m);
@@ -1632,7 +1727,9 @@ function tokenTick(ts) {
 function tokenLoop(ts) {
   TOK.raf = 0;
   const now = performance.now();
-  const dt = TOK.last ? Math.min(64, now - TOK.last) : 16;
+  // The room clock advances even on slow frames. Clamping elapsed time
+  // would leave a walking pawn halfway down the road when its landing arrives.
+  const dt = Math.max(0, now - TOK.last);
   TOK.last = now;
   TOK.clock += dt;
   if (tokenTick(ts)) TOK.raf = requestAnimationFrame(tokenLoop);
@@ -1658,7 +1755,7 @@ function tokenKick() {
   TOK.watch = setTimeout(() => { TOK.watch = 0; tokenFinish(); }, remain + 260);
   if (TOK.raf) return;
   if (typeof requestAnimationFrame !== 'function') return;
-  TOK.last = 0;
+  TOK.last = performance.now();
   TOK.raf = requestAnimationFrame(tokenLoop);
 }
 
@@ -1705,7 +1802,7 @@ function applyFx(p) {
   if (p.teleport || !path.length) {                  // 传送（入狱 / 回起点）：直接落位
     /* 落在目标格的泊位锚点上（不铺路径）。这里拿的是「格」的锚点而不是精确座位，
        随后那次 state 会用 settle 微调几十厘米 —— 比横穿全盘滑 170ms 正确得多 */
-    const at = path.length ? tileAnchorPt(path[path.length - 1]) : { x: TOK.seats[k].x, y: TOK.seats[k].y, z: TOK.seats[k].z };
+    const at = path.length ? tileAnchorPt(path[path.length - 1]) : { ...TOK.seats[k] };
     TOK.move.delete(pid);
     TOK.cur.set(pid, at);
     writeSeat(k, at);
@@ -1721,10 +1818,14 @@ function applyFx(p) {
   const n = path.length;
   /* 一格一步、与服务端同拍：整段要在「服务端等待窗」(n×165+260) 内走完，
      否则下一次 fx / state 会追尾。短距离仍用 206ms 的慢速手感，长距离自动压回 165~190ms */
-  const step = Math.min(TOK.cfg.hopStep, (n * 165 + 200) / n);
-  const pts = [{ x: cur.x, y: cur.y, z: cur.z }];
+  const serverStep = p.stepMs > 0 ? p.stepMs : 165;
+  const step = Math.max(serverStep, Math.min(TOK.cfg.hopStep, serverStep + 200 / n));
+  const pts = [{ ...cur, tile: prev?.to ?? TOK.prevPos.get(pid) }];
   for (const idx of path) pts.push(tileAnchorPt(idx));
-  const geo = withSegs(pts);
+  const pawnWalk = TOK.seats[k].pawn?.walk;
+  const geo = withSegs(pts, !!TOK.seats[k].pawn);
+  const duration = buildingPreview && p.previewWalk && pawnWalk && geo.streetLength
+    ? 1000 * geo.streetLength * pawnWalk.duration / pawnWalk.stride : n * step;
   const to = path[n - 1];
   /* 起步时刻：不能抢在「飞向自己棋子」的镜头前面 —— 见 camMoveCue（v2.17）。
      服务端 1900ms 才发这条 fx 时这里通常不拦（镜头 1722ms 就到位了）；
@@ -1734,8 +1835,8 @@ function applyFx(p) {
     camMoveCue(pid)
   );
   TOK.move.set(pid, {
-    ...geo, end: Object.assign({}, pts[pts.length - 1]), idx: k, from: null, to,
-    mode: 'hop', step, t0, dur: geo.seg.length * step
+    ...geo, end: Object.assign({}, pts[pts.length - 1]), idx: k, from: pts[0].tile, to,
+    mode: 'hop', step, t0, dur: duration
   });
   TOK.prevPos.set(pid, to);                          // 下一个 state 的 pos 就是它，别再铺一遍
   writeSeat(k, cur);
@@ -1744,7 +1845,7 @@ function applyFx(p) {
 }
 
 function buildTokens() {
-  for (const m of tokenMeshes) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }
+  for (const m of tokenMeshes) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); m.dispose(); }
   tokenMeshes.length = 0;
   /* 圆斑的几何与材质是**模块级共享**的（只生成一张纹理、一个平面），
      所以这里只摘掉实例、不能 dispose —— 否则下一次重建会拿着已释放的资源渲染。 */
@@ -1759,7 +1860,19 @@ function buildTokens() {
   for (const k of [...TOK.cur.keys()]) if (!alive.has(k)) TOK.cur.delete(k);
   for (const k of [...TOK.move.keys()]) if (!alive.has(k)) TOK.move.delete(k);
   for (const k of [...TOK.prevPos.keys()]) if (!alive.has(k)) TOK.prevPos.delete(k);
+  if (doubao.art) doubao.art.visible = false;
+  if (roundPawn.art) roundPawn.art.visible = false;
   if (!roster.length) { TOK.move.clear(); TOK.cur.clear(); TOK.prevPos.clear(); return; }
+  // The room shuffles turn order. Give the character to a human even when a bot rolls first.
+  const characterPlayer = ST.players.find(p => !p.isBot) || ST.players[0];
+  const companion = buildingPreview ? null : ST.players.find(p => p.id !== characterPlayer.id);
+  const playerPawns = new Map([[characterPlayer.id, doubao]]);
+  if (companion) playerPawns.set(companion.id, roundPawn);
+  for (const [pid, pawn] of playerPawns) {
+    if (!alive.has(pid)) continue;
+    pawn.load();
+    if (pawn.art) pawn.art.visible = true;
+  }
 
   const desc = M.Models.get('token');
   const parts = M.Models.partsOf(desc);          // 单部件 / 复合部件抹平成一串 part
@@ -1802,10 +1915,11 @@ function buildTokens() {
     });
   }
 
-  for (const part of parts) {
+  const basicSeats = seats.filter(s => !playerPawns.get(s.pl.id)?.art);
+  for (const part of basicSeats.length ? parts : []) {
     const mesh = new T.InstancedMesh(partGeo(part),
       new T.MeshStandardMaterial({ color: 0xffffff, roughness: .42, metalness: .12 }),
-      seats.length);
+      basicSeats.length);
     /* v2.19：棋子不再进 shadow map —— 影子改由贴地圆斑承担（见 BLOB_TEX）。
        这是「走格时每帧重烘 2048² 影子贴图」能被彻底去掉的前提。 */
     mesh.castShadow = false;
@@ -1817,7 +1931,7 @@ function buildTokens() {
        棋子总共几枚、几何很小（1 个 drawcall 级别），直接关掉剔除比每帧重算包围球便宜，
        也不会因为漏算 hopLift 的抬升又出别的问题。 */
     mesh.frustumCulled = false;
-    seats.forEach((s, k) => {
+    basicSeats.forEach((s, k) => {
       mesh.setColorAt(k, col.set(part.color === 'self' ? (s.pl.color || '#ffffff') : (part.color || '#ffffff')));
     });
     mesh.instanceColor.needsUpdate = true;
@@ -1843,16 +1957,19 @@ function buildTokens() {
 
   /* ---- 决定每个座位「是直接落位还是走过去」 ---- */
   const seen = new Set();
+  let basicIndex = 0;
   seats.forEach((s, k) => {
     const pid = s.pl.id;
     seen.add(pid);
-    TOK.seats[k] = { pid, x: s.x, y: s.y, z: s.z };
-    const end = { x: s.x, y: s.y, z: s.z };
+    const end = { x: s.x, y: s.y, z: s.z, tile:s.pl.pos, yaw:standingYaw(s.pl.pos, s.x, s.z) };
+    const pawn = playerPawns.get(pid);
+    const instance = pawn?.art ? -1 : basicIndex++;
+    TOK.seats[k] = { pid, ...end, instance, pawn };
     const prevPos = TOK.prevPos.get(pid);
     const cur = TOK.cur.get(pid);
     const active = TOK.move.get(pid);
 
-    if (active && (active.to === s.pl.pos || prevPos === s.pl.pos)) {
+    if (active && (active.to === s.pl.pos || active.from === s.pl.pos || prevPos === s.pl.pos)) {
       /* 还在走，且目标没变 → 接着走。v2.9：fx 驱动的走格在 state 到达时
          pos 已经等于终点，必须按 active.to 认，不能拿 prevPos 重铺一遍路径
          （否则会从当前位置重新起跳一次，看起来就是「走一半又顿一下」）。
@@ -1860,7 +1977,13 @@ function buildTokens() {
       active.idx = k;
       if (active.to === s.pl.pos) {
         active.end = end;
-        if (active.pts.length) active.pts[active.pts.length - 1] = { x: end.x, y: end.y, z: end.z };
+        const last = active.pts.length - 1;
+        active.pts[last] = end;
+        if (active.walk && last > 0) {
+          const replacement = streetLeg(active.pts[last-1], end);
+          active.streetLength += replacement.total - active.walk[last-1].total;
+          active.walk[last-1] = replacement;
+        }
       }
       writeSeat(k, TOK.cur.get(pid) || end);
       return;
@@ -1875,7 +1998,7 @@ function buildTokens() {
     const N = tiles.length;
     const delta = prevPos == null ? 0 : ((s.pl.pos - prevPos) % N + N) % N;
     if (delta > 0 && delta <= TOK.cfg.maxStep) {  // 正常走格
-      const path = tokenPath(prevPos, s.pl.pos, cur, end);
+      const path = tokenPath(prevPos, s.pl.pos, cur, end, !!pawn);
       TOK.move.set(pid, {
         ...path, end, idx: k, from: prevPos, to: s.pl.pos,
         mode: 'hop',
@@ -1887,7 +2010,7 @@ function buildTokens() {
       writeSeat(k, cur);
     } else if (delta > 0 || Math.hypot(cur.x - end.x, cur.z - end.z) > 0.02) {
       /* 传送（位移过大）或同格重排（有人来/走）→ 短促归位，不铺路径 */
-      const path = { pts: [{ x: cur.x, y: cur.y, z: cur.z }, end], seg: [Math.hypot(cur.x - end.x, cur.z - end.z)], L: Math.hypot(cur.x - end.x, cur.z - end.z) };
+      const path = withSegs([{ ...cur, tile:prevPos }, end], !!pawn && tiles[end.tile].data.t === 'corner');
       if (path.L > 0.02 && delta === 0) {
         TOK.move.set(pid, { ...path, end, idx: k, from: prevPos, to: s.pl.pos, mode: 'settle', t0: TOK.clock, dur: TOK.cfg.settle });
       } else {
@@ -1905,7 +2028,7 @@ function buildTokens() {
   /* 离场玩家：清掉残留运动，免得回来时从旧位置起步 */
   for (const pid of [...TOK.move.keys()]) if (!seen.has(pid)) TOK.move.delete(pid);
   for (const pid of [...TOK.cur.keys()]) if (!seen.has(pid)) TOK.cur.delete(pid);
-  for (const p of roster) TOK.prevPos.set(p.id, p.pos);
+  for (const p of roster) TOK.prevPos.set(p.id, TOK.move.get(p.id)?.to ?? p.pos);
 
   for (const { mesh } of TOK.parts) {
     mesh.instanceMatrix.needsUpdate = true;
@@ -2116,6 +2239,16 @@ function dieMaterial(v, d) {
     mat.clearcoat = m.clearcoat;
     mat.clearcoatRoughness = m.clearcoatRoughness == null ? 0.1 : m.clearcoatRoughness;
   }
+  // Keep the glossy ivory and the pips legible under the board key light.
+  mat.onBeforeCompile = shader => {
+    shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', `
+      float peakIvory = max(outgoingLight.r,max(outgoingLight.g,outgoingLight.b));
+      float upper = max(0.,peakIvory-.48);
+      float mapped = .48 + upper/(1.+upper/.53);
+      outgoingLight *= min(1.,mapped/max(peakIvory,.0001));
+      #include <opaque_fragment>
+    `);
+  };
   return mat;
 }
 /* BoxGeometry 的材质槽顺序是 +x,-x,+y,-y,+z,-z；相对的两种点数之和为 7 */
@@ -2126,8 +2259,25 @@ diceGroup.name = 'Gameplay dice';
 scene.add(diceGroup);
 const dieObjs = [];
 let DICE = null, TRAY = null, diceSig = '';
+const dieLocalUp = new T.Vector3(), dieInverse = new T.Quaternion();
 
-const plazaFaceY = () => legacyBody.visible ? TILE_TOP + SC.plaza.yOffset : .767 - TRAY.yOffset - TRAY.deckY;
+function seatDie(die) {
+  // Support against the stone follows the authored rounded corners as the die
+  // turns. A fixed centre height is only correct when a flat face is down.
+  dieLocalUp.set(0, 1, 0).applyQuaternion(dieInverse.copy(die.quaternion).invert()).multiply(die.scale);
+  const p = die.geometry.attributes.position;
+  let support = Infinity;
+  for (let i = 0; i < p.count; i++) {
+    support = Math.min(support, p.getX(i)*dieLocalUp.x + p.getY(i)*dieLocalUp.y + p.getZ(i)*dieLocalUp.z);
+  }
+  die.position.y = die.userData.supportY - support;
+}
+
+function plazaFaceY() {
+  if (legacyBody.visible) return TILE_TOP + SC.plaza.yOffset;
+  if (authoredBody?.visible && centralCity.group.parent === authoredBody) return .7682 - DICE.lift - TRAY.yOffset - TRAY.deckY;
+  return .767 - TRAY.yOffset - TRAY.deckY;
+}
 
 function clearDiceGroup() {
   for (const c of [...diceGroup.children]) {
@@ -2148,7 +2298,11 @@ function layoutDice() {
   const base = plazaFaceY();
   M.diceLayout().forEach((slot, i) => {
     const d = dieObjs[i];
-    if (d) d.position.set(slot.x, base + slot.y, slot.z);
+    if (d) {
+      d.position.x = slot.x; d.position.z = slot.z;
+      d.userData.supportY = base + slot.y - DICE.size[1] / 2;
+      seatDie(d);
+    }
   });
 }
 
@@ -2199,6 +2353,9 @@ function buildDiceSet() {
     const m = new T.Mesh(geo, faceMats || solidMat);
     m.position.set(slot.x, base + slot.y, slot.z);
     if (keepQ[i]) m.quaternion.copy(keepQ[i]);
+    m.userData.supportY = base + slot.y - s[1] / 2;
+    m.userData.cornerRadius = DICE.geo === 'box' ? DICE.round || 0 : 0;
+    seatDie(m);
     m.castShadow = !!DICE.castShadow;
     m.receiveShadow = !!DICE.receiveShadow;
     diceGroup.add(m);
@@ -2240,14 +2397,15 @@ function rollDice3D(a, b) {
     dieObjs.forEach((d, i) => {
       const q = from[i].clone().slerp(to[i], e);
       d.quaternion.copy(q).multiply(
-        new T.Quaternion().setFromAxisAngle(spin[i], (1 - e) * Math.PI * turns));   // 残余自旋
+        new T.Quaternion().setFromAxisAngle(spin[i], e * Math.PI * 2 * turns));
+      if (k === 1) d.quaternion.copy(to[i]);
+      seatDie(d);
     });
     /* v2.11.2：翻滚期间每帧烘阴影，与走格同理 —— 骰子每帧翻转，影子若只 30Hz
        更新会在中央广场（内圈）上抖，正是「内圈道路频闪」最明显的一处。 */
     renderer.shadowMap.needsUpdate = true;
     requestRender();
     if (k < 1) requestAnimationFrame(step);
-    else dieObjs.forEach((d, i) => d.quaternion.copy(to[i]));
   }
   requestAnimationFrame(step);
 }
@@ -2267,6 +2425,7 @@ function presetView() {
      - d 用投影公式解析求最小值：棋盘包围盒（底座 ±6.325、高度含地标余量 1.5）
        全部落在 margin 内，ty 迭代居中 —— 约束维填满 margin，另一维自然留白 */
   const { w, h } = stageSize();
+  if (!buildingPreview && authoredBody?.visible && centralCity.group.parent === authoredBody) return cityOverview(centerViewPoints, w / h, cam.fov);
   return fitStage(w / h);
 }
 
@@ -2277,6 +2436,7 @@ const FIT_PTS = (() => {                   // 棋盘包围盒 8 角（y 到 1.5 
   for (const x of [-FIT_HW, FIT_HW]) for (const z of [-FIT_HW, FIT_HW]) for (const y of [0, 1.5]) p.push([x, y, z]);
   return p;
 })();
+const centerViewPoints = FIT_PTS.concat(skylinePoints);
 
 /* 给定 el / 舞台长宽比 / 目标高度 ty：求"整盘可见"的最小 d（解析式，见上注释） */
 function fitDist(el, aspect, ty) {
@@ -2331,6 +2491,8 @@ function applyCam() {
     view.tz + Math.cos(view.az) * ce * view.d
   );
   cam.lookAt(view.tx, view.ty, view.tz);
+  const near = authoredBody?.visible && centralCity.group.parent === authoredBody ? centralNearPlane(view.d) : .1;
+  if (Math.abs(cam.near-near) > .0005) { cam.near = near; cam.updateProjectionMatrix(); }
   scene.fog.near = view.d * 1.5;
   scene.fog.far  = view.d * 4.0;
 }
@@ -2356,6 +2518,15 @@ function draw(ts) {
   /* 走格期间由这里推进镜头（tokenTick 每帧本来就要画），静止运镜由 camTick 驱动，
      两边都推会让阻尼双倍快，所以非走格时这里一步不动 */
   if (TOK.move.size) camStep();
+  centralCity.onFrame(ts);
+  doubao.advanceIdle(ts ?? performance.now(), reducedPawnMotion.matches);
+  if (inspectDoubao && doubao.art?.visible) {
+    const { position, rotation } = doubao.art;
+    view.tx = position.x;
+    view.ty = position.y + .24;
+    view.tz = position.z;
+    view.az = rotation.y + inspectionYaw;
+  }
   applyCam();
   renderer.render(scene, cam);
   if (window.__FPS_MARK) window.__FPS_MARK();     // ?fps=1 时统计真正画出的帧
@@ -3211,14 +3382,14 @@ function autoQuality() {
   if (/[?&]q=low/.test(location.search)) { setQuality(2); return; }
   if (typeof requestAnimationFrame !== 'function') return;
   const gaps = []; let last = 0, n = 0;
-  const step = () => {
+  const step = (ts) => {
     n++;
     const now = performance.now();
     if (last) gaps.push(now - last);
     last = now;
     // Static lighting and cached shadows are what the phone draws while orbiting.
     if (!buildingPreview) renderer.shadowMap.needsUpdate = true;
-    applyCam(); renderer.render(scene, cam);
+    draw(ts);
     if (n < 70) { requestAnimationFrame(step); return; }
     gaps.sort((a, b) => a - b);
     QUALITY.gap = +(gaps[gaps.length >> 1] || 16.7).toFixed(1);
@@ -3426,6 +3597,7 @@ function mount(el) {
   if (!el) return null;
   mountEl = el;
   if (canvas.parentNode !== el) el.appendChild(canvas);
+  centralCity.observe(el);
   canvas.style.display = 'block';
   canvas.style.width = '100%';
   canvas.style.height = '100%';
@@ -3443,6 +3615,7 @@ function mount(el) {
 }
 
 function unmount() {
+  centralCity.observe(null);
   if (mountRO) { mountRO.disconnect(); mountRO = null; }
   if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
   mountEl = null;
@@ -3471,8 +3644,12 @@ let lastStateJson = '';
 
 const B3D = {
   mount, unmount, resize, syncDice, applyFx,
+  pawnStatus: () => doubao.status,
+  retryPawn: () => doubao.retry(),
+  inspectPawn(active, offset = .81) { inspectDoubao = buildingPreview && active; inspectionYaw = offset; },
   bodyStatus: () => bodyStatus, retryBody: ensureBoardBody, calibrate: autoQuality,
   facilitiesInfo: facilities.info, retryFacilities,
+  centerInfo: centralCity.info, retryCenter: () => authoredBody ? centralCity.load(authoredBody,districtAnisotropy) : ensureBoardBody(),
   setState: (s) => {
     let key = '';
     try { key = s ? JSON.stringify(s) : ''; } catch (e) { key = ''; }
@@ -3630,6 +3807,7 @@ const B3D = {
 function showProceduralBody() {
   legacyBody.visible = true;
   if (authoredBody) authoredBody.visible = false;
+  centralCity.sync();
   mountingPoints = null;
   buildNames(); rebuildRoads(); buildCorners(); buildDiceSet(); buildPick();
   requestRender();
@@ -3669,6 +3847,7 @@ function ensureBoardBody() {
       refreshBoardArt();
     }
     bodyStatus = 'ready';
+    centralCity.load(board,districtAnisotropy);
     loadFacilityModels();
     requestRender();
   }).catch(error => {

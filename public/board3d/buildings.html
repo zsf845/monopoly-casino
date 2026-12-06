@@ -27,6 +27,7 @@ button{appearance:none;touch-action:manipulation;cursor:pointer;font:inherit;fon
 button:focus-visible{outline:2px solid #f2cf94;outline-offset:2px}
 button:disabled{cursor:default;opacity:.53}
 .tools button{background:#16202de8;color:#d4dce4;font-size:13px}
+.tools select{font:inherit;font-size:13px;color:#d4dce4;background:#16202de8;border:1px solid #3e4a59;border-radius:9px;min-height:44px;padding-inline:8px}
 #focus{position:absolute;left:max(14px,env(safe-area-inset-left));top:12px;pointer-events:none;background:#14202ee8;border-left:3px solid var(--swatch,#dcb578);border-radius:4px;padding:7px 11px;line-height:1.5;font-size:12px;max-width:65%;color:#e8e5df}
 footer{border-top:1px solid #34404d}
 footer .wrap{padding-block:12px max(12px,env(safe-area-inset-bottom));display:grid;gap:9px}
@@ -50,7 +51,10 @@ footer .wrap{display:grid;grid-template-columns:minmax(230px,.9fr) minmax(215px,
 <main id="stage" aria-label="可旋转的三维棋盘">
   <canvas id="cv" aria-label="八地段地产与七项公共设施的三维棋盘"></canvas>
   <output id="focus" hidden></output>
-  <div class="tools"><button id="reset" type="button">全盘复位</button></div>
+  <div class="tools">
+    <select id="city-view" aria-label="夜城街景机位"><option value="">街景机位</option><option value="plaza">骰子广场</option><option value="south">南街影院</option><option value="west">西街剧场</option><option value="east">东街放映厅</option></select>
+    <select id="pawn-angle" aria-label="豆包观察角度" hidden><option value="three-quarter">斜前方</option><option value="front">正面</option><option value="side">侧面</option></select><button id="walk" type="button" disabled>豆包试走</button><button id="reset" type="button">全盘复位</button>
+  </div>
 </main>
 <footer><div class="wrap">
   <div class="caption"><strong>建筑等级</strong><span id="level-name">单栋低宅</span></div>
@@ -64,6 +68,6 @@ footer .wrap{display:grid;grid-template-columns:minmax(230px,.9fr) minmax(215px,
     <button id="retry" hidden>重试加载</button><button id="run" disabled>测 10 秒</button></div>
 </div></footer>
 <noscript>请在启用 JavaScript 的浏览器中打开。</noscript>
-<script src="./model-contract.js?v=31"></script>
-<script type="module" src="./building-preview.js"></script>
+<script src="./model-contract.js?v=33"></script>
+<script type="module" src="./building-preview.js?v=3"></script>
 </body></html>
