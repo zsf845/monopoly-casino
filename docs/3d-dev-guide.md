@@ -2,6 +2,8 @@
 
 > 给在 `feat/3d-board` 分支上开发 3D 的协作者。分支、PR、权限、提交格式见仓库根目录的 `CONTRIBUTING.md`；验证脚本怎么跑见 `tools/README.md`。本文只讲 3D 这部分代码怎么改。
 
+> **模型来源变更**：最初要求「所有模型和贴图都用代码生成」，实测发现质量难以保证，现已改为**允许外部 3D 建模**。产出的 GLB 放进仓库自托管，不引用外部 CDN。下面第 1 条是现行要求。
+
 ## 1. 三条硬要求
 
 1. **棋盘主体、40 栋中国风建筑与 7 项设施走自托管 GLB（Meshopt + Draco 共存）管线**：零构建、零外部 CDN；统一通过 `glb-assets.js`（复用 Three.js `0.180.0` `GLTFLoader` 同时挂载 `DRACOLoader` + `MeshoptDecoder`）加载湾区光城 M02 夜景底板（`bay-board-m02.glb`）、8 大地段 × 5 级建筑（`old-town-l1.glb` + `districts/*.glb`）、7 项公共设施（`facilities/*.glb` 含海月摩天轮 `P1`），以及 `doujie.glb` + `naiwa.glb` 双角色骨骼模型，并与独立渐变夜空穹顶 `city-sky.js` 协同工作。
@@ -45,6 +47,7 @@ public/app.js         2D 主页面，通过 🌐 按钮把 3D 挂进同一局
 
 | 想改什么 | 改哪里 |
 |---|---|
+| 换一个外部 3D 建模产出的模型 | 把 GLB 放进 `public/board3d/assets/` 对应目录，在 `model-contract.js` 登记 `src` / `scale` / `animations`，保留兜底 `parts` |
 | 房子、旅馆、车站、地标冠层的造型 | `model-contract.js` 里的 `Models.register()` |
 | 骰子、骰盘、名称卡、格板、中央广场的外观 | `model-contract.js` 的 `dice` / `diceTray` / `scene` |
 | 某档建筑里有几个部件、各自什么形状 | `model-contract.js` 对应条目的 `parts` |
@@ -83,7 +86,7 @@ public/app.js         2D 主页面，通过 🌐 按钮把 3D 挂进同一局
 - **3D 只读。** 渲染层只吃服务端快照（`B3D.setState(state)`），不自己造字段，不写游戏规则。点击地块只是回调给页面，指令仍由 2D 侧发出。
 - **`houses` 和 `landmark` 是两个独立维度。** `houses` 5 是旅馆，不是地标；地标每层 ×2，独立叠在楼顶。
 - **棋盘数据有两份。** `view3d.js` 第 1 节手写的 40 格 `BOARD` 必须和 `src/board.js` 逐格一致，改棋盘要两边一起改。
-- **严禁请求外部 CDN。** 棋盘贴图继续用 canvas 画；外部模型必须放到 `public/board3d/assets/` 并通过本地自托管 `vendor/GLTFLoader.js` + `vendor/DRACOLoader.js` + `vendor/SkeletonUtils.js` + `vendor/draco/` 解码与克隆，全局只加载一次且共享几何/材质。
+- **外部 3D 建模允许，外部 CDN 不允许。** 模型可以由外部工具或美术产出，但 GLB 必须放进 `public/board3d/assets/` 自托管，通过本地 `vendor/GLTFLoader.js` + `vendor/DRACOLoader.js` + `vendor/SkeletonUtils.js` + `vendor/draco/` 解码与克隆，全局只加载一次且共享几何 / 材质；不要写 CDN 或其他外站地址。棋盘画布贴图仍用代码生成，模型自带贴图随 GLB 一起进仓库。
 - **改了 `view3d.js` 或 `model-contract.js` 要涨版本号。** 页面靠地址后的 `?v=` 刷新缓存，两处都要改：`public/board3d/index.html` 和 `public/app.js`（`ensure3D` 里那两行）。
 - **调试口 `window.__MPB` 不要删。** 无头验收脚本都靠它读渲染数据。
 
