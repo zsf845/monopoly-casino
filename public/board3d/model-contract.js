@@ -172,17 +172,17 @@
     castShadow: false
   });
   define('token.naiwa', {
-    label: '奶娃',
+    label: '奶蛙',
     src: './assets/tokens/naiwa.glb',
-    scale: 1.0,
+    scale: 1.234,
     facingOffset: 0,
     animations: ['idle', 'run', 'laugh'],
     codec: 'draco',
     idleClip: 'idle',
     runClip: 'run',
     laughClip: 'laugh',
-    size: [0.34, 0.47, 0.222],
-    aura: { radius: 0.21, opacity: 0.68, yLift: 0.002, color: 'self' },
+    size: [0.420, 0.580, 0.273],
+    aura: { radius: 0.24, opacity: 0.68, yLift: 0.002, color: 'self' },
     castShadow: false
   });
 
@@ -340,7 +340,7 @@
          standOff  = 离开格心、朝棋盘中心方向偏多少（小景占地半宽 0.38 + 棋子半径 0.15 → ≥0.53）
          standStep = 同排相邻两枚的间距（棋子 0.30 × 1.13）
          standPerRow = 每排几枚，超了换另一条内边（L 形），两排共 8 个座位 */
-      corner: { capW: 0.92, rowGap: 0.30, standOff: 0.58, standStep: 0.34, standPerRow: 4 }
+      corner: { capW: 0.92, rowGap: 0.30, standOff: 0.58, standStep: 0.38, standPerRow: 4 }
     }
   });
 

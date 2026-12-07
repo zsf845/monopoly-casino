@@ -1380,7 +1380,7 @@ function berthPoint(i) {
         const along = (c - (C.standPerRow - 1) / 2) * C.standStep;
         slots.push(row === 0
           ? { dx: -sx * C.standOff, dz: along }
-          : { dx: along, dz: -sz * C.standOff });
+          : { dx: -sx * (0.18 - c * 0.26), dz: -sz * C.standOff });
       }
     }
     return { x: t.cx, z: t.cz, y: berthY(), slots, on: 'tile' };
@@ -1951,7 +1951,8 @@ function writeSeat(k, pos) {
     seat.actor.root.position.set(pos.x, pos.y, pos.z);
     seat.actor.root.rotation.set(0, yaw, 0);
     if (TOK.aura && seat.auraIdx >= 0) {
-      mtx.compose(vp.set(pos.x, pos.y - lift + TOK.auraLift, pos.z), qt.identity(), vs.set(TOK.auraDia, 1, TOK.auraDia));
+      const ad = seat.auraDia != null ? seat.auraDia : TOK.auraDia;
+      mtx.compose(vp.set(pos.x, pos.y - lift + TOK.auraLift, pos.z), qt.identity(), vs.set(ad, 1, ad));
       TOK.aura.setMatrixAt(seat.auraIdx, mtx);
       TOK.aura.instanceMatrix.needsUpdate = true;
     }
@@ -2788,7 +2789,9 @@ function buildTokens() {
     TOK.seats[k] = {
       pid, x: s.x, y: s.y, z: s.z, yaw: curYaw,
       rigged: !!s.rigged, actor: s.actor || null,
-      auraIdx: s.auraIdx, basicIdx: s.basicIdx, desc
+      auraIdx: s.auraIdx,
+      auraDia: (desc && desc.aura && desc.aura.radius != null) ? Number(desc.aura.radius) * 2 : TOK.auraDia,
+      basicIdx: s.basicIdx, desc
     };
     const end = { x: s.x, y: s.y, z: s.z, yaw: curYaw, lift: 0, sx: 1, sy: 1, sz: 1 };
     const prevPos = TOK.prevPos.get(pid);
