@@ -174,14 +174,14 @@
   define('token.naiwa', {
     label: '奶娃',
     src: './assets/tokens/naiwa.glb',
-    scale: 1.05,
+    scale: 1.0,
     facingOffset: 0,
-    animations: ['T01_Walk'],
-    walkClip: 'T01_Walk',
-    runClip: 'T01_Walk',
-    idleClip: null,
-    stride: 0.306,
-    size: [0.299, 0.494, 0.265],
+    animations: ['idle', 'run', 'laugh'],
+    codec: 'draco',
+    idleClip: 'idle',
+    runClip: 'run',
+    laughClip: 'laugh',
+    size: [0.34, 0.47, 0.222],
     aura: { radius: 0.21, opacity: 0.68, yLift: 0.002, color: 'self' },
     castShadow: false
   });

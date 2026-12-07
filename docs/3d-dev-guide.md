@@ -30,7 +30,7 @@ public/board3d/
   facility-assets.js  4 站 + 2 厂 + 游乐场海月摩天轮加载与坐标锚点
   city-sky.js         独立轻量渐变夜空穹顶
   probe.js            手机端启动 / 报错上报
-  assets/tokens/      doujie.glb（Draco, idle/run）与 naiwa.glb（T01_Walk）
+  assets/tokens/      doujie.glb（Draco, idle/run）与 naiwa.glb（Draco, idle/run/laugh）
   assets/districts/   39 栋中国风地段 GLB（+ assets/old-town-l1.glb）
   assets/facilities/  7 项公共设施 GLB（e4/hd-a/jg-a/jh-b/lh-c/p1/w5）
   vendor/             three.js 本体、GLTFLoader、DRACOLoader、meshopt_decoder、SkeletonUtils 及 draco/

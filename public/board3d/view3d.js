@@ -132,6 +132,7 @@ function normalizeState(s) {
     /* emoji 给归属头像牌的 CanvasTexture 用；state 里本来就带，之前漏拷了 */
     emoji: typeof p.emoji === 'string' ? p.emoji : '',
     pos: Math.max(0, Math.min(39, Math.trunc(Number(p.pos) || 0))),
+    money: (typeof p.money === 'number' && Number.isFinite(p.money)) ? p.money : null,
     /* 出局 / 离场（v2.13）：2D 的 syncTokens 是 display:none 把棋子藏掉，
        3D 原来照样渲染 —— 破产的人还完整站在盘上，读起来像「还在局内」。 */
     out: !!(p.out || p.bankrupt || p.left)
@@ -1483,7 +1484,7 @@ function ensureGLBLoaded(src, roleDesc) {
   const entry = {
     src, url, status: 'loading', progress: 0.05,
     loadedBytes: 0, totalBytes: 0, loadMs: 0, error: null,
-    template: null, animations: [], clipNames: [], idleClip: null, runClip: null, hasSkin: false,
+    template: null, animations: [], clipNames: [], idleClip: null, runClip: null, laughClip: null, hasSkin: false,
     meshes: [], triangles: 0, minY: 0
   };
   GLB_CACHE.set(url, entry);
@@ -1521,6 +1522,7 @@ function ensureGLBLoaded(src, roleDesc) {
     const anims = Array.isArray(gltf.animations) ? gltf.animations : [];
     const wantedIdle = roleDesc && roleDesc.idleClip;
     const wantedRun = roleDesc && (roleDesc.runClip || roleDesc.walkClip);
+    const wantedLaugh = roleDesc && roleDesc.laughClip;
     entry.template = gltf.scene;
     entry.animations = anims;
     entry.clipNames = anims.map((c) => c.name);
@@ -1532,6 +1534,10 @@ function ensureGLBLoaded(src, roleDesc) {
       || T.AnimationClip.findByName(anims, 'run')
       || T.AnimationClip.findByName(anims, 'walk')
       || anims.find((c) => /run|walk/i.test(c.name))
+      || null;
+    entry.laughClip = (wantedLaugh ? T.AnimationClip.findByName(anims, wantedLaugh) : null)
+      || T.AnimationClip.findByName(anims, 'laugh')
+      || anims.find((c) => /laugh/i.test(c.name))
       || null;
     entry.hasSkin = hasSkin;
     entry.meshes = meshes;
@@ -1596,7 +1602,9 @@ const wrapPi = (a) => {
 const BOOT_GROUND_Y = 0.0020;      // 角色脚底微抬 2.0mm（位于光晕 1.8mm 与软影 0.8mm 上方），稳踩 M02 路面不浮空不陷地
 const tokActorsGroup = new T.Group();
 scene.add(tokActorsGroup);
-const TOK_ACTORS = new Map();      // pid -> { pid, url, root, model, mixer, idleAction, runAction, state, fadeUntil, forcedAnim, scale, runDur, idleDur, phaseOffset }
+const TOK_ACTORS = new Map();      // pid -> { pid, url, root, model, mixer, idleAction, runAction, laughAction, state, fadeUntil, forcedAnim, laughLoop, scale, runDur, idleDur, laughDur, phaseOffset, breathPhase, laughCooldownUntil, pendingLaugh }
+const TOK_PREV_MONEY = new Map();  // pid -> last seen player cash for gain fallback detection
+const TOK_LAUGH_FX_AT = new Map(); // pid -> TOK.clock when positive money fx arrived (dedup state gain)
 
 let camUp = false;
 let dieRolling = false;
@@ -1623,7 +1631,7 @@ function isFullRateActive() {
   if (TOK.mode === 'rigged') {
     let busy = false;
     TOK_ACTORS.forEach((a) => {
-      if (TOK.clock < a.fadeUntil || a.forcedAnim === 'run') busy = true;
+      if (TOK.clock < a.fadeUntil || a.forcedAnim === 'run' || a.state === 'laugh' || a.forcedAnim === 'laugh') busy = true;
     });
     if (busy) return true;
   }
@@ -1970,41 +1978,157 @@ function writeSeat(k, pos) {
   }
 }
 
-function transitionActor(actor, nextState, fadeSec, runTimeScale) {
+function isLaughHeadActive(actor) {
+  if (!actor || actor.state !== 'laugh' || !actor.laughAction) return false;
+  const dur = actor.laughDur || 2.4;
+  const t = actor.laughAction.time;
+  // naiwa.glb: f0..5 (0..0.167s) and f65..72 (2.167..2.40s) use Head_Normal via STEP;
+  // f6..64 (0.20..2.133s) show Head_Laugh. Never linear-crossfade weights across that band.
+  return t >= 0.16 && t < Math.max(0.20, dur - 0.22);
+}
+
+function stopActorActions(actor, keepAction) {
+  if (actor.idleAction && actor.idleAction !== keepAction) actor.idleAction.stop();
+  if (actor.runAction && actor.runAction !== keepAction) actor.runAction.stop();
+  if (actor.laughAction && actor.laughAction !== keepAction) actor.laughAction.stop();
+}
+
+function transitionActor(actor, nextState, fadeSec, runTimeScale, opts = {}) {
   if (!actor || !actor.mixer) return;
+  const prevState = actor.state;
+  const fromAction = prevState === 'laugh'
+    ? actor.laughAction
+    : (prevState === 'run' ? actor.runAction : actor.idleAction);
+  const snapFromLaugh = prevState === 'laugh' && nextState !== 'laugh'
+    && (opts.snap != null ? !!opts.snap : (isLaughHeadActive(actor) || !actor.laughAction || !actor.laughAction.isRunning()));
+
+  if (nextState === 'laugh') {
+    if (!actor.laughAction) return;
+    actor.model.scale.setScalar(actor.scale);
+    const ts = runTimeScale != null ? runTimeScale : 1.0;
+    const loop = !!opts.loop;
+    const restart = !!opts.restart || prevState !== 'laugh';
+    const seekTime = opts.time != null ? Number(opts.time) : (opts.seek != null ? Number(opts.seek) : null);
+    if (restart) {
+      const shouldSnap = seekTime != null && seekTime >= 0.16 && seekTime < Math.max(0.20, (actor.laughDur || 2.4) - 0.22);
+      actor.state = 'laugh';
+      actor.laughLoop = loop;
+      actor.laughAction.enabled = true;
+      actor.laughAction.paused = false;
+      actor.laughAction.reset()
+        .setLoop(loop ? T.LoopRepeat : T.LoopOnce, loop ? Infinity : 1)
+        .setEffectiveTimeScale(ts)
+        .setEffectiveWeight(1);
+      actor.laughAction.clampWhenFinished = false;
+      if (shouldSnap || !fromAction || fromAction === actor.laughAction || !fromAction.isRunning()) {
+        stopActorActions(actor, actor.laughAction);
+        actor.laughAction.play();
+        if (seekTime != null) actor.laughAction.time = seekTime;
+        actor.mixer.update(0.001);
+        actor.fadeUntil = TOK.clock + 20;
+      } else {
+        const f = fadeSec != null ? fadeSec : 0.06;
+        if (actor.idleAction && actor.idleAction !== fromAction) actor.idleAction.stop();
+        if (actor.runAction && actor.runAction !== fromAction) actor.runAction.stop();
+        actor.laughAction.play();
+        if (seekTime != null) actor.laughAction.time = seekTime;
+        fromAction.crossFadeTo(actor.laughAction, f, false);
+        actor.fadeUntil = TOK.clock + Math.round(f * 1000) + 25;
+      }
+    } else {
+      actor.laughAction.setEffectiveTimeScale(ts);
+      if (seekTime != null) {
+        actor.laughAction.time = seekTime;
+        actor.mixer.update(0.001);
+      }
+    }
+    if (opts.pause) actor.laughAction.paused = true;
+    return;
+  }
+
   if (nextState === 'run') {
     if (!actor.runAction) return;
     actor.model.scale.setScalar(actor.scale);
     const ts = runTimeScale != null ? runTimeScale : 1.15;
-    if (actor.state !== 'run') {
+    if (prevState !== 'run') {
       actor.state = 'run';
+      actor.laughLoop = false;
       actor.runAction.enabled = true;
       actor.runAction.reset().setLoop(T.LoopRepeat, Infinity).setEffectiveTimeScale(ts).setEffectiveWeight(1);
-      if (actor.idleAction) {
+      if (snapFromLaugh || (prevState === 'laugh' && (!actor.laughAction || !actor.laughAction.isRunning()))) {
+        stopActorActions(actor, actor.runAction);
         actor.runAction.play();
-        actor.idleAction.crossFadeTo(actor.runAction, fadeSec || 0.13, false);
+        actor.mixer.update(0.001);
+        actor.fadeUntil = TOK.clock + 20;
+      } else if (fromAction && fromAction.isRunning()) {
+        const f = fadeSec != null ? fadeSec : 0.13;
+        actor.runAction.play();
+        fromAction.crossFadeTo(actor.runAction, f, false);
+        actor.fadeUntil = TOK.clock + Math.round(f * 1000) + 35;
       } else {
-        actor.runAction.fadeIn(fadeSec || 0.11).play();
+        const f = fadeSec != null ? fadeSec : 0.11;
+        actor.runAction.fadeIn(f).play();
+        actor.fadeUntil = TOK.clock + Math.round(f * 1000) + 35;
       }
-      actor.fadeUntil = TOK.clock + Math.round((fadeSec || 0.13) * 1000) + 35;
     } else {
       actor.runAction.setEffectiveTimeScale(ts);
     }
     return;
   }
-  if (actor.state !== 'idle') {
+
+  if (prevState !== 'idle' || opts.restart) {
     actor.state = 'idle';
+    actor.laughLoop = false;
+    if (prevState === 'laugh') actor.laughCooldownUntil = TOK.clock + 800;
     if (actor.idleAction) {
       actor.idleAction.enabled = true;
-      actor.idleAction.reset().setLoop(T.LoopRepeat, Infinity).setEffectiveTimeScale(1).setEffectiveWeight(1).play();
+      actor.idleAction.reset().setLoop(T.LoopRepeat, Infinity).setEffectiveTimeScale(1).setEffectiveWeight(1);
       if (actor.phaseOffset) actor.idleAction.time = actor.phaseOffset;
-      if (actor.runAction) actor.runAction.crossFadeTo(actor.idleAction, fadeSec || 0.20, false);
-    } else if (actor.runAction) {
-      actor.runAction.fadeOut(fadeSec || 0.18);
+      if (snapFromLaugh || !fromAction || fromAction === actor.idleAction || !fromAction.isRunning()) {
+        stopActorActions(actor, actor.idleAction);
+        actor.idleAction.play();
+        actor.mixer.update(0.001);
+        actor.fadeUntil = TOK.clock + 20;
+      } else {
+        const f = fadeSec != null ? fadeSec : 0.20;
+        if (actor.runAction && actor.runAction !== fromAction) actor.runAction.stop();
+        if (actor.laughAction && actor.laughAction !== fromAction) actor.laughAction.stop();
+        actor.idleAction.play();
+        fromAction.crossFadeTo(actor.idleAction, f, false);
+        actor.fadeUntil = TOK.clock + Math.round(f * 1000) + 45;
+      }
+    } else if (fromAction) {
+      const f = snapFromLaugh ? 0 : (fadeSec != null ? fadeSec : 0.18);
+      if (f <= 0) {
+        stopActorActions(actor, null);
+        actor.mixer.update(0);
+      } else {
+        fromAction.fadeOut(f);
+      }
       actor.breathPhase = actor.phaseOffset || 0;
+      actor.fadeUntil = TOK.clock + Math.round(f * 1000) + 45;
     }
-    actor.fadeUntil = TOK.clock + Math.round((fadeSec || 0.20) * 1000) + 45;
   }
+}
+
+function triggerActorLaugh(pid, opts = {}) {
+  const actor = TOK_ACTORS.get(pid);
+  if (!actor || !actor.laughAction) return false;
+  const force = !!opts.force;
+  if (!force && actor.forcedAnim && actor.forcedAnim !== 'laugh') return false;
+  if (TOK.move.has(pid) && !force) {
+    actor.pendingLaugh = true;
+    return true;
+  }
+  if (!force) {
+    if (actor.state === 'laugh') return false;
+    if (TOK.clock < (actor.laughCooldownUntil || 0)) return false;
+  }
+  actor.pendingLaugh = false;
+  transitionActor(actor, 'laugh', 0.06, 1.0, opts);
+  tokenKick();
+  requestRender();
+  return true;
 }
 
 /* 推进一帧，返回是否仍需要驱动 rAF（含待机呼吸/走格/混合；ts 只在 rAF 里给，用来让 draw 按帧去重） */
@@ -2034,7 +2158,15 @@ function tokenTick(ts, dtMs) {
       TOK.yaw.set(pid, endYaw);
       writeSeat(m.idx, m.end);
       const actor = TOK_ACTORS.get(pid);
-      if (actor && actor.forcedAnim !== 'run') transitionActor(actor, 'idle', 0.20, 1.0);
+      if (actor && actor.forcedAnim !== 'run') {
+        if (actor.pendingLaugh && actor.laughAction) {
+          actor.pendingLaugh = false;
+          actor.laughCooldownUntil = 0;
+          transitionActor(actor, 'laugh', 0.06, 1.0);
+        } else {
+          transitionActor(actor, 'idle', 0.20, 1.0);
+        }
+      }
       donePid = pid;
     } else moveRunning = true;
   });
@@ -2047,7 +2179,17 @@ function tokenTick(ts, dtMs) {
   const hidden = typeof document !== 'undefined' && document.hidden;
   if (TOK_ACTORS.size && !hidden) {
     TOK_ACTORS.forEach((actor) => {
-      if (actor.idleAction) {
+      if (actor.state === 'laugh' && actor.laughAction) {
+        actor.mixer.update(animDtSec);
+        if (!actor.laughLoop && actor.forcedAnim !== 'laugh' && !actor.laughAction.paused) {
+          const doneAt = Math.min((actor.laughDur || 2.4) - 0.12, 2.26);
+          if (!actor.laughAction.isRunning() || actor.laughAction.time >= doneAt) {
+            const useSnap = !actor.laughAction.isRunning() || isLaughHeadActive(actor);
+            transitionActor(actor, 'idle', useSnap ? 0 : 0.06, 1.0, { snap: useSnap });
+          }
+        }
+        animRunning = true;
+      } else if (actor.idleAction) {
         actor.mixer.update(animDtSec);
         animRunning = true;
       } else {
@@ -2113,14 +2255,23 @@ function tokenFinish() {
     writeSeat(m.idx, m.end);
     const actor = TOK_ACTORS.get(pid);
     if (actor && actor.forcedAnim !== 'run') {
-      actor.state = 'idle';
-      actor.mixer.stopAllAction();
-      if (actor.idleAction) {
-        actor.idleAction.reset().setLoop(T.LoopRepeat, Infinity).setEffectiveTimeScale(1).setEffectiveWeight(1).play();
-        if (actor.phaseOffset) actor.idleAction.time = actor.phaseOffset;
+      if (actor.pendingLaugh && actor.laughAction) {
+        actor.pendingLaugh = false;
+        actor.laughCooldownUntil = 0;
+        actor.state = 'laugh';
+        actor.mixer.stopAllAction();
+        actor.laughAction.reset().setLoop(T.LoopOnce, 1).setEffectiveTimeScale(1).setEffectiveWeight(1).play();
         actor.mixer.update(0.016);
       } else {
-        actor.mixer.update(0);
+        actor.state = 'idle';
+        actor.mixer.stopAllAction();
+        if (actor.idleAction) {
+          actor.idleAction.reset().setLoop(T.LoopRepeat, Infinity).setEffectiveTimeScale(1).setEffectiveWeight(1).play();
+          if (actor.phaseOffset) actor.idleAction.time = actor.phaseOffset;
+          actor.mixer.update(0.016);
+        } else {
+          actor.mixer.update(0);
+        }
       }
       actor.fadeUntil = 0;
     }
@@ -2216,6 +2367,14 @@ function applyFx(p) {
   }
   if (p.type === 'extraRoll') {
     if (p.playerId && p.playerId === CAM.me) camExtraRoll(p.playerId);
+    return;
+  }
+  if (p.type === 'money') {
+    const amt = Number(p.amount) || 0;
+    if (amt > 0 && p.playerId) {
+      TOK_LAUGH_FX_AT.set(p.playerId, TOK.clock);
+      triggerActorLaugh(p.playerId);
+    }
     return;
   }
   if (p.type !== 'move') return;
@@ -2324,20 +2483,27 @@ function ensureActor(pid, entry, desc, seatIdx = 0) {
   const mixer = new T.AnimationMixer(model);
   const idleAction = entry.idleClip ? mixer.clipAction(entry.idleClip) : null;
   const runAction = entry.runClip ? mixer.clipAction(entry.runClip) : null;
+  const laughAction = entry.laughClip ? mixer.clipAction(entry.laughClip) : null;
+  if (laughAction) {
+    laughAction.setLoop(T.LoopOnce, 1);
+    laughAction.clampWhenFinished = false;
+  }
   if (idleAction) {
     idleAction.reset().setLoop(T.LoopRepeat, Infinity).setEffectiveTimeScale(1).setEffectiveWeight(1).play();
     idleAction.time = phaseOffset;
     mixer.update(0.001);               // 立即采样错相首帧 idle 姿态，绝不显示 A-pose
   } else {
-    mixer.update(0);                   // 无独立 idle 片段时（如奶娃）采样第 0 帧洁净站立姿态
+    mixer.update(0);                   // 无独立 idle 片段时（如静态角色）采样第 0 帧洁净站立姿态
   }
   actor = {
     pid, url: entry.url, role: desc.key || 'token', label: desc.label || '',
     stride: Number(desc.stride) || 0,
-    root, model, mixer, idleAction, runAction,
-    state: 'idle', fadeUntil: 0, forcedAnim: null, scale,
+    root, model, mixer, idleAction, runAction, laughAction,
+    state: 'idle', fadeUntil: 0, forcedAnim: null, laughLoop: false, scale,
     runDur: entry.runClip ? entry.runClip.duration : 0.6,
-    idleDur, phaseOffset, breathPhase: phaseOffset
+    idleDur, laughDur: entry.laughClip ? entry.laughClip.duration : 0,
+    phaseOffset, breathPhase: phaseOffset,
+    laughCooldownUntil: 0, pendingLaugh: false
   };
   TOK_ACTORS.set(pid, actor);
   return actor;
@@ -2454,6 +2620,12 @@ function buildTokens() {
   const allAliveIds = new Set(allPlayers.map(p => p.id));
   for (const pid of [...TOK_ROLES.keys()]) {
     if (!allAliveIds.has(pid)) TOK_ROLES.delete(pid);
+  }
+  for (const pid of [...TOK_PREV_MONEY.keys()]) {
+    if (!allAliveIds.has(pid)) {
+      TOK_PREV_MONEY.delete(pid);
+      TOK_LAUGH_FX_AT.delete(pid);
+    }
   }
   allPlayers.forEach((p, idx) => {
     if (!TOK_ROLES.has(p.id)) {
@@ -2686,6 +2858,18 @@ function buildTokens() {
   for (const pid of [...TOK.cur.keys()]) if (!seen.has(pid)) TOK.cur.delete(pid);
   for (const pid of [...TOK.yaw.keys()]) if (!seen.has(pid)) TOK.yaw.delete(pid);
   for (const p of roster) TOK.prevPos.set(p.id, p.pos);
+
+  for (const p of allPlayers) {
+    if (p.money == null) continue;
+    const prevMoney = TOK_PREV_MONEY.get(p.id);
+    TOK_PREV_MONEY.set(p.id, p.money);
+    if (prevMoney != null && p.money > prevMoney && !p.out) {
+      const fxAt = TOK_LAUGH_FX_AT.get(p.id);
+      if (fxAt == null || (TOK.clock - fxAt) > 1500) {
+        triggerActorLaugh(p.id);
+      }
+    }
+  }
 
   TOK_ACTORS.forEach((actor) => {
     if (!TOK.move.has(actor.pid) && actor.state === 'run' && actor.forcedAnim !== 'run') {
@@ -4053,11 +4237,67 @@ function activeMixerCount() {
   return TOK_ACTORS.size;
 }
 
+function resolveTargetActors(seatOrPid) {
+  if (seatOrPid === 'all') return [...TOK_ACTORS.values()];
+  if (typeof seatOrPid === 'number' && Number.isFinite(seatOrPid)) {
+    const idx = Math.trunc(seatOrPid);
+    const pl = (ST.players || [])[idx];
+    const pid = (pl && pl.id) || (TOK.seats[idx] && TOK.seats[idx].pid);
+    const a = pid ? TOK_ACTORS.get(pid) : null;
+    return a ? [a] : [];
+  }
+  const key = String(seatOrPid || '');
+  if (TOK_ACTORS.has(key)) return [TOK_ACTORS.get(key)];
+  const seatNum = Number(key);
+  if (key !== '' && Number.isFinite(seatNum)) return resolveTargetActors(seatNum);
+  return [];
+}
+
+function playTokenClip(seatOrPid, clipName, opts = {}) {
+  const targets = resolveTargetActors(seatOrPid);
+  const raw = clipName == null ? 'idle' : String(clipName).toLowerCase();
+  const mode = raw === 'reset' ? null : (['idle', 'run', 'laugh'].includes(raw) ? raw : 'idle');
+  const changed = [];
+  for (const actor of targets) {
+    if (mode === null) {
+      actor.forcedAnim = null;
+      actor.pendingLaugh = false;
+      const next = TOK.move.has(actor.pid) ? 'run' : 'idle';
+      transitionActor(actor, next, 0.16, 1.0);
+    } else if (mode === 'laugh') {
+      if (!actor.laughAction) continue;
+      actor.forcedAnim = (opts && (opts.forced || opts.loop || opts.pause)) ? 'laugh' : null;
+      actor.pendingLaugh = false;
+      actor.laughCooldownUntil = 0;
+      transitionActor(actor, 'laugh', 0.06, opts.timeScale != null ? opts.timeScale : 1.0, Object.assign({ restart: true }, opts));
+    } else if (mode === 'run') {
+      actor.forcedAnim = opts.forced === false ? null : 'run';
+      actor.pendingLaugh = false;
+      transitionActor(actor, 'run', 0.13, opts.timeScale != null ? opts.timeScale : 1.25, opts);
+    } else {
+      actor.forcedAnim = opts.forced ? 'idle' : null;
+      actor.pendingLaugh = false;
+      transitionActor(actor, 'idle', 0.16, 1.0, opts);
+    }
+    changed.push({
+      pid: actor.pid,
+      role: actor.role,
+      state: actor.state,
+      laughTime: +(actor.laughAction ? actor.laughAction.time : 0).toFixed(3)
+    });
+  }
+  tokenKick();
+  requestRender();
+  return { ok: changed.length > 0, count: changed.length, actors: changed };
+}
+
 function setTokenAnim(pidOrAll, mode) {
+  if (mode === 'laugh') return playTokenClip(pidOrAll == null ? 'all' : pidOrAll, 'laugh', { forced: true });
   const m = mode === 'run' ? 'run' : (mode === 'idle' ? 'idle' : null);
   const apply = (actor) => {
     if (!actor) return;
     actor.forcedAnim = m;
+    actor.pendingLaugh = false;
     if (m === 'run') transitionActor(actor, 'run', 0.13, 1.25);
     else transitionActor(actor, 'idle', 0.18, 1.0);
   };
@@ -4112,6 +4352,8 @@ function tokenAssetInfo() {
     forcedAnim: a.forcedAnim,
     timeScale: +(a.runAction ? a.runAction.getEffectiveTimeScale() : 1).toFixed(2),
     idleTime: +(a.idleAction ? a.idleAction.time : (a.breathPhase || 0)).toFixed(3),
+    laughTime: +(a.laughAction ? a.laughAction.time : 0).toFixed(3),
+    hasLaugh: !!a.laughAction,
     phaseOffset: +(a.phaseOffset || 0).toFixed(3)
   }));
   return {
@@ -4178,6 +4420,7 @@ window.__MPB = {
   assets: assetsInfo,
   renderStats: renderStatsInfo,
   setTokenAnim,
+  playTokenClip,
 
   /* ---- 走格动画（S3）验收口：headless 没有 rAF，手动推时钟 ----
      __MPB.animTick(30)  推进 30ms、渲染一帧，返回 {running, cur}
@@ -4194,6 +4437,8 @@ window.__MPB = {
       state: a.state,
       forcedAnim: a.forcedAnim,
       idleTime: +(a.idleAction ? a.idleAction.time : (a.breathPhase || 0)).toFixed(3),
+      laughTime: +(a.laughAction ? a.laughAction.time : 0).toFixed(3),
+      hasLaugh: !!a.laughAction,
       phaseOffset: +(a.phaseOffset || 0).toFixed(3)
     })),
     motions: [...TOK.move.entries()].map(([id, m]) => ({
@@ -4429,6 +4674,7 @@ const B3D = {
   assets: assetsInfo,
   renderStats: renderStatsInfo,
   setTokenAnim,
+  playTokenClip,
   setState: (s) => {
     let key = '';
     try { key = s ? JSON.stringify(s) : ''; } catch (e) { key = ''; }
@@ -4637,5 +4883,6 @@ function ensureBoardBody() {
 
 ensureBoardBody();
 window.B3D = B3D;
+window.__board3d = B3D;
 export { B3D, tiles, BOARD, GROUPS, scene, cam, renderer, canvas, normalizeState };
 export default B3D;

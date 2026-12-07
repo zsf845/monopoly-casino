@@ -368,7 +368,11 @@ ok('token.doujie 与 token.naiwa 双角色契约完整（无立体底座，文�
 
     assert.strictEqual(nw.label, '奶娃');
     assert.strictEqual(nw.src, './assets/tokens/naiwa.glb');
-    assert.strictEqual(nw.walkClip, 'T01_Walk');
+    assert.strictEqual(nw.codec, 'draco');
+    assert.deepStrictEqual(nw.animations, ['idle', 'run', 'laugh']);
+    assert.strictEqual(nw.idleClip, 'idle');
+    assert.strictEqual(nw.runClip, 'run');
+    assert.strictEqual(nw.laughClip, 'laugh');
     assert.strictEqual(nw.pedestal, undefined);
     assert.ok(nw.aura && nw.aura.color === 'self' && nw.size[0] <= 0.34);
     assert.ok(fs.existsSync(path.resolve(__dirname, '../public/board3d', nw.src)), nw.src);
