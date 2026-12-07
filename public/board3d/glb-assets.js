@@ -2,9 +2,8 @@
    glb-assets.js —— 统一 3D 资产根地址、GLB 双解码加载与去重缓存
    ------------------------------------------------------------
    1. 统一资产根地址解析：
-      - 本地开发（localhost / 127.0.0.1 / file）默认同源 ./assets/；
-      - 线上非本机域名默认走腾讯云 COS_ASSET_BASE（支持失败后自动回退本地 ./assets/）；
-      - 支持 URL 参数 ?assetBase=cos|local|<https://...> 或全局 window.__MP_ASSET_BASE / setAssetBase() 覆盖。
+      - 没有 ?assetBase=、window.__MP_ASSET_BASE、setAssetBase() 覆盖时，本机和线上都走同源 ./assets/（LOCAL_ASSET_BASE）；
+      - ?assetBase=cos、setAssetBase('cos')、window.__MP_ASSET_BASE='cos' 才走 COS_ASSET_BASE，失败可回退本地。
    2. 去重二进制下载缓存 + 真实字节进度回调：
       - 同一路径只发起一次 HTTP 请求，支持多个调用方/预加载器同时订阅 onProgress(loaded, total)；
       - 跨域请求使用 CORS（crossOrigin='anonymous' + mode:'cors'）；
@@ -84,12 +83,6 @@ function interpretBaseSpec(spec) {
   return null;
 }
 
-function isLocalHostname(host) {
-  if (!host) return true;
-  const h = String(host).toLowerCase();
-  return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '0.0.0.0' || h.endsWith('.local');
-}
-
 export function getAssetBaseInfo() {
   let picked = interpretBaseSpec(runtimeBaseOverride);
   if (picked) { picked.source = 'runtime'; return picked; }
@@ -107,12 +100,8 @@ export function getAssetBaseInfo() {
     if (picked) { picked.source = 'global'; return picked; }
   }
 
-  const proto = typeof location !== 'undefined' ? location.protocol : '';
-  const host = typeof location !== 'undefined' ? location.hostname : '';
-  if (proto === 'file:' || isLocalHostname(host)) {
-    return { mode: 'local', label: '本地同源', base: LOCAL_BASE_ABS, source: 'auto-local', canFallbackToLocal: false };
-  }
-  return { mode: 'cos', label: '云端 COS', base: COS_ASSET_BASE, source: 'auto-cos', canFallbackToLocal: true };
+  // 无覆盖时不看 location.hostname：本机和线上都同源 ./assets/。COS 只走上面的显式覆盖。
+  return { mode: 'local', label: '本地同源', base: LOCAL_BASE_ABS, source: 'auto-local', canFallbackToLocal: false };
 }
 
 export function setAssetBase(spec) {

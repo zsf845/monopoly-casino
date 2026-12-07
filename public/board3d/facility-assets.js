@@ -1,5 +1,5 @@
 import { Box3, Group, Vector3 } from './vendor/three.module.min.js';
-import { embeddedGlb, loadGlb } from './glb-assets.js?v=31';
+import { embeddedGlb, loadGlb } from './glb-assets.js?v=32';
 
 // M02 installation coordinates in Three.js. The approved models face local +Z.
 const sites = [

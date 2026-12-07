@@ -1,5 +1,5 @@
 import { BufferGeometry, Float32BufferAttribute, Mesh, ShadowMaterial } from './vendor/three.module.min.js';
-import { embeddedGlb, loadGlb } from './glb-assets.js?v=31';
+import { embeddedGlb, loadGlb } from './glb-assets.js?v=32';
 
 export const BOARD_BODY_ASSET = 'bay-board-m02.glb';
 const sourceHash = '1f86d192a5d68a806f3391a5c370ce530b1647a8ae8b41f90a2e84a7599ce9b0';

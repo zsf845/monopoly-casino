@@ -582,6 +582,9 @@ ok('50 个 GLB 资产清单与磁盘文件一一对应，且全部走 glb-assets
   for (const sym of ['COS_ASSET_BASE', 'LOCAL_ASSET_BASE', 'resolveAssetUrl', 'fetchGlbBuffer', 'collectAllGlbAssets']) {
     assert.ok(glbHelpersSrc.includes(sym), `glb-assets.js 缺少导出 ${sym}`);
   }
+  assert.ok(glbHelpersSrc.includes("source: 'auto-local'"), '无覆盖时必须同源 auto-local');
+  assert.ok(!glbHelpersSrc.includes("source: 'auto-cos'"), '线上不再默认 auto-cos');
+  assert.ok(glbHelpersSrc.includes('monopoly-1553563319.cos.ap-guangzhou.myqcloud.com/assets/'), 'COS 桶地址保留');
   for (const f of ['board-body.js', 'district-assets.js', 'facility-assets.js', 'view3d.js']) {
     const code = fs.readFileSync(path.join(b3dDir, f), 'utf8');
     assert.ok(!code.includes("new URL('./assets/"), `${f} 禁止硬编码拼接 ./assets/`);

@@ -26,11 +26,11 @@ import {
   getGlbCacheStats,
   estimateGlbBytes,
   collectAllGlbAssets
-} from './glb-assets.js?v=31';
+} from './glb-assets.js?v=32';
 import * as SkeletonUtils from './vendor/SkeletonUtils.js';
-import { districtAsset, retainDistrictAssets, districtInfo } from './district-assets.js?v=31';
-import { loadBoardBody, BOARD_BODY_ASSET } from './board-body.js?v=31';
-import { createFacilityLayer, shadeFacility, FACILITY_ASSETS } from './facility-assets.js?v=31';
+import { districtAsset, retainDistrictAssets, districtInfo } from './district-assets.js?v=32';
+import { loadBoardBody, BOARD_BODY_ASSET } from './board-body.js?v=32';
+import { createFacilityLayer, shadeFacility, FACILITY_ASSETS } from './facility-assets.js?v=32';
 import { createCitySky } from './city-sky.js';
 
 const SERVER_HOP_MS = (typeof window !== 'undefined' && Number(window.MP_HOP_MS) > 0) ? Number(window.MP_HOP_MS) : 165;

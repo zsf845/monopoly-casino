@@ -1,5 +1,5 @@
 import { Float32BufferAttribute } from './vendor/three.module.min.js';
-import { loadGlb } from './glb-assets.js?v=31';
+import { loadGlb } from './glb-assets.js?v=32';
 
 // A city borrows one shared mesh and atlas. Keep the current snapshot pinned,
 // then keep a small, byte-limited cache for players going back an upgrade.
