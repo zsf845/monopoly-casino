@@ -1,5 +1,5 @@
 import { Box3, Group, Vector3 } from './vendor/three.module.min.js';
-import { embeddedGlb, loadGlb } from './glb-assets.js';
+import { embeddedGlb, loadGlb } from './glb-assets.js?v=31';
 
 // M02 installation coordinates in Three.js. The approved models face local +Z.
 const sites = [
@@ -19,11 +19,12 @@ const sites = [
     sourceHash: 'cc7a46eb6d11443fe2898c213f62967211b216ff31bd248008492409caa54f3d' }
 ];
 
+export const FACILITY_ASSETS = sites.map(site => 'facilities/' + site.id.toLowerCase() + '.glb');
+
 async function readFacility(site, anisotropy) {
   const slug = site.id.toLowerCase();
   const bytes = embeddedGlb('civic-' + slug);
-  const url = bytes ? null : new URL('./assets/facilities/' + slug + '.glb', import.meta.url).href;
-  const { scene: root } = await loadGlb(url, bytes);
+  const { scene: root } = await loadGlb(bytes ? null : 'facilities/' + slug + '.glb', bytes);
   const { id, tile, sourceHash } = root.userData;
   if (id !== site.id || tile !== site.index || sourceHash !== site.sourceHash)
     throw Error('公共设施编号、格位或终审版本不符 · ' + site.id);
@@ -82,7 +83,7 @@ export function createFacilityLayer(anisotropy) {
   // Bound image and geometry decoding on phones. Each site owns its pending
   // request, so an early retry can join the queue while other sites are loading.
   function pump() {
-    while (loading < 2 && queue.length) {
+    while (loading < 4 && queue.length) {
       const { site, onDecoded, resolve, reject } = queue.shift();
       loading++;
       readFacility(site, anisotropy).then(art => {

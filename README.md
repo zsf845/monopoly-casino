@@ -186,7 +186,7 @@ PORT=8080 node server.js
 | 分支 | 内容 |
 |---|---|
 | `main` | **稳定版**：标准大富翁玩法（本 README 描述的就是这一版） |
-| `feat/3d-board` | **3D 版**：玩法与 `main` 一致，另加了可选的 3D 棋盘（Three.js，模型以自托管 GLB 为主，包含外部 3D 建模产出的建筑与角色；不依赖外部 CDN）。3D 功能在这条线上开发，代码怎么改见 [`docs/3d-dev-guide.md`](docs/3d-dev-guide.md) |
+| `feat/3d-board` | **3D 版**：玩法与 `main` 一致，另加了可选的 3D 棋盘（Three.js）。允许外部建模；50 个生产 `.glb` 托管在自有腾讯云广州 COS（`https://monopoly-1553563319.cos.ap-guangzhou.myqcloud.com/assets/`），经 `public/board3d/glb-assets.js` 加载。本机默认同源 `./assets/`，COS 失败可回退本地。二进制不进 Git。改法见 [`docs/3d-dev-guide.md`](docs/3d-dev-guide.md) |
 
 分支规则、PR 流程和提交格式见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 

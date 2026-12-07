@@ -340,7 +340,7 @@ ok('22 个地产格按八地段和五级共享 40 个单地块模型', () => {
         const desc = contract.Models.get(state.key);
         assert.strictEqual(desc.size[0], 0.75);
         assert.strictEqual(desc.size[2], 0.54375);
-        assert.ok(fs.existsSync(path.resolve(__dirname, '../public/board3d', desc.src)), desc.src);
+        sources.add(desc.src);
         sources.add(desc.src);
       }
     }
@@ -364,7 +364,13 @@ ok('token.doujie 与 token.naiwa 双角色契约完整（无立体底座，文�
     assert.strictEqual(dj.src, './assets/tokens/doujie.glb');
     assert.strictEqual(dj.pedestal, undefined);
     assert.ok(dj.aura && dj.aura.color === 'self' && dj.size[0] <= 0.34);
-    assert.ok(fs.existsSync(path.resolve(__dirname, '../public/board3d', dj.src)), dj.src);
+    const djAbs = path.resolve(__dirname, '../public/board3d', dj.src);
+    if (fs.existsSync(path.dirname(djAbs))) {
+      // 本地有 assets 目录时才要求文件在磁盘上；纯净沙箱走 COS，不因缺副本失败
+      if (fs.readdirSync(path.dirname(djAbs)).some(n => n.endsWith('.glb'))) {
+        assert.ok(fs.existsSync(djAbs), dj.src);
+      }
+    }
 
     assert.strictEqual(nw.label, '奶蛙');
     assert.strictEqual(nw.src, './assets/tokens/naiwa.glb');
@@ -380,7 +386,10 @@ ok('token.doujie 与 token.naiwa 双角色契约完整（无立体底座，文�
     const cornerStep = contract.Models.get('scene').berth.corner.standStep;
     assert.ok((nw.size[0] + dj.size[0]) / 2 <= cornerStep + 1e-9, '奶蛙+豆姐拐角并立不穿模');
     assert.ok(nw.aura && nw.aura.color === 'self' && nw.aura.radius === 0.24);
-    assert.ok(fs.existsSync(path.resolve(__dirname, '../public/board3d', nw.src)), nw.src);
+    const nwAbs = path.resolve(__dirname, '../public/board3d', nw.src);
+    if (fs.existsSync(path.dirname(nwAbs)) && fs.readdirSync(path.dirname(nwAbs)).some(n => n.endsWith('.glb'))) {
+      assert.ok(fs.existsSync(nwAbs), nw.src);
+    }
   }
 });
 
@@ -525,13 +534,59 @@ ok('corner.*：四座角景可替换，占地 / 高度 / 基本体都受约束',
 });
 
 // 8) 两份副本：测试读 docs，线上加载 public —— 分叉就是「测试全绿但线上错」
-ok('docs 与 public 两份契约内容一致（防止只改一份）', () => {
+ok('docs 与 public 两份契约字节级一致（防止只改一份）', () => {
   const fs = require('fs'), path = require('path');
-  const norm = s => s.replace(/\r\n/g, '\n');
-  const docs = norm(fs.readFileSync(path.join(__dirname, '../docs/model-contract.js'), 'utf8'));
-  const pub = norm(fs.readFileSync(path.join(__dirname, '../public/board3d/model-contract.js'), 'utf8'));
-  assert.strictEqual(docs, pub,
+  const docsBuf = fs.readFileSync(path.join(__dirname, '../docs/model-contract.js'));
+  const pubBuf = fs.readFileSync(path.join(__dirname, '../public/board3d/model-contract.js'));
+  assert.strictEqual(Buffer.compare(docsBuf, pubBuf), 0,
     'docs 与 public/board3d 的契约已分叉：改一份必须同步另一份（cp 即可）');
+});
+
+// 9) 50 个 GLB 资产单一清单与统一资产根入口检查
+ok('50 个 GLB 资产清单与磁盘文件一一对应，且全部走 glb-assets 统一解析', () => {
+  const fs = require('fs'), path = require('path');
+  const b3dDir = path.join(__dirname, '../public/board3d');
+  const modelAssets = M.listModelAssets();
+  assert.strictEqual(modelAssets.length, 42, `listModelAssets 应有 42 项（40 地段 + 2 角色），实得 ${modelAssets.length}`);
+
+  const bodySrc = fs.readFileSync(path.join(b3dDir, 'board-body.js'), 'utf8');
+  const mBody = bodySrc.match(/BOARD_BODY_ASSET\s*=\s*['"]([^'"]+)['"]/);
+  assert.ok(mBody, 'board-body.js 必须导出 BOARD_BODY_ASSET');
+
+  const facSrc = fs.readFileSync(path.join(b3dDir, 'facility-assets.js'), 'utf8');
+  const facIds = [...facSrc.matchAll(/\{\s*index:\s*\d+\s*,\s*id:\s*'([^']+)'/g)].map(m => `facilities/${m[1].toLowerCase()}.glb`);
+  assert.strictEqual(facIds.length, 7, `facility-assets.js 应有 7 座设施，实得 ${facIds.length}`);
+
+  const manifest = [...new Set([mBody[1], ...modelAssets, ...facIds])].sort();
+  assert.strictEqual(manifest.length, 50, `总清单应为 50 个唯一 GLB，实得 ${manifest.length}`);
+
+  const assetsRoot = path.join(b3dDir, 'assets');
+  const disk = [];
+  if (fs.existsSync(assetsRoot)) {
+    (function walk(dir) {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) walk(full);
+        else if (/\.glb$/i.test(ent.name)) disk.push(path.relative(assetsRoot, full).replace(/\\/g, '/'));
+      }
+    })(assetsRoot);
+  }
+  disk.sort();
+  if (disk.length === 0) {
+    assert.strictEqual(manifest.length, 50, '无本地 .glb 时仍须校验 50 条清单');
+  } else {
+    assert.deepStrictEqual(manifest, disk, '清单与磁盘 assets/*.glb 不完全一致');
+  }
+
+  const glbHelpersSrc = fs.readFileSync(path.join(b3dDir, 'glb-assets.js'), 'utf8');
+  for (const sym of ['COS_ASSET_BASE', 'LOCAL_ASSET_BASE', 'resolveAssetUrl', 'fetchGlbBuffer', 'collectAllGlbAssets']) {
+    assert.ok(glbHelpersSrc.includes(sym), `glb-assets.js 缺少导出 ${sym}`);
+  }
+  for (const f of ['board-body.js', 'district-assets.js', 'facility-assets.js', 'view3d.js']) {
+    const code = fs.readFileSync(path.join(b3dDir, f), 'utf8');
+    assert.ok(!code.includes("new URL('./assets/"), `${f} 禁止硬编码拼接 ./assets/`);
+    assert.ok(/glb-assets\.js/.test(code), `${f} 必须经 glb-assets.js 统一解析`);
+  }
 });
 
 console.log(`\nregress-model-contract: ${n} 项全部通过`);

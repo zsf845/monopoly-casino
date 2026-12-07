@@ -14,15 +14,25 @@
    调试口沿用 window.__MPB（headless 验收脚本都靠它）。
    ============================================================ */
 import * as T from './vendor/three.module.min.js';
-import { getSharedGLTFLoader } from './glb-assets.js';
+import {
+  getSharedGLTFLoader,
+  loadGlb,
+  fetchGlbBuffer,
+  resolveAssetUrl,
+  normalizeAssetRelPath,
+  getAssetBaseInfo,
+  setAssetBase,
+  getGlbBufferRecord,
+  getGlbCacheStats,
+  estimateGlbBytes,
+  collectAllGlbAssets
+} from './glb-assets.js?v=31';
 import * as SkeletonUtils from './vendor/SkeletonUtils.js';
-import { districtAsset, retainDistrictAssets, districtInfo } from './district-assets.js';
-import { loadBoardBody } from './board-body.js';
-import { createFacilityLayer, shadeFacility } from './facility-assets.js';
+import { districtAsset, retainDistrictAssets, districtInfo } from './district-assets.js?v=31';
+import { loadBoardBody, BOARD_BODY_ASSET } from './board-body.js?v=31';
+import { createFacilityLayer, shadeFacility, FACILITY_ASSETS } from './facility-assets.js?v=31';
 import { createCitySky } from './city-sky.js';
 
-const HAS_HIER_URL = /^(https?|file):/i.test(import.meta.url);
-const resolveBoardUrl = (rel) => (HAS_HIER_URL ? new URL(rel, import.meta.url).href : String(rel || ''));
 const SERVER_HOP_MS = (typeof window !== 'undefined' && Number(window.MP_HOP_MS) > 0) ? Number(window.MP_HOP_MS) : 165;
 
 const M = globalThis.MP3DModels;
@@ -1403,6 +1413,174 @@ const TOK_ROLES = new Map();       // pid -> 'token.doujie' | 'token.naiwa'
 let mountEl = null, mountRO = null, mounted = false;
 const LOAD_UI = { el: null, txt: null, bar: null, hideTimer: 0 };
 
+const ASSET_MANIFEST = collectAllGlbAssets(M, {
+  boardAsset: BOARD_BODY_ASSET,
+  facilityAssets: FACILITY_ASSETS
+});
+
+const PRELOAD = {
+  phase: 'idle',          // 'idle' | 'stage1' | 'stage2' | 'ready'
+  active: false,
+  overlayVisible: false,
+  stage1Done: false,
+  stage2Done: false,
+  skipped: false,
+  skipRevealed: false,
+  skipReason: '',
+  skipTimer: 0,
+  fadeTimer: 0,
+  stage1Map: new Map(),   // relPath -> { key, done, failed, retrying, usedFallback, error, loadedBytes, totalBytes }
+  stage2Map: new Map(),   // relPath -> { key, done, failed }
+  stage2Started: false,
+  ui: null
+};
+
+function fmtMB(bytes) {
+  return (Math.max(0, Number(bytes) || 0) / (1024 * 1024)).toFixed(2);
+}
+
+function ensurePreloadUI() {
+  if (!mountEl) return null;
+  if (!PRELOAD.ui) {
+    const ov = document.createElement('div');
+    ov.id = 'b3dPreloadOverlay';
+    ov.style.cssText =
+      'position:absolute;inset:0;z-index:30;display:none;align-items:center;justify-content:center;' +
+      'padding:16px;box-sizing:border-box;background:rgba(7,11,20,0.86);' +
+      'backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);' +
+      'opacity:1;transition:opacity .18s ease;font-family:system-ui,-apple-system,Segoe UI,sans-serif;';
+
+    const card = document.createElement('div');
+    card.style.cssText =
+      'width:min(390px,100%);max-width:100%;box-sizing:border-box;padding:20px 20px 18px;border-radius:16px;' +
+      'background:linear-gradient(180deg,rgba(18,27,46,0.96),rgba(10,16,30,0.98));' +
+      'border:1px solid rgba(140,180,245,0.26);box-shadow:0 22px 54px rgba(0,0,0,0.65);color:#e6eefc;';
+
+    const head = document.createElement('div');
+    head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px;';
+    const title = document.createElement('div');
+    title.style.cssText = 'font-size:15px;font-weight:700;color:#f8fafc;letter-spacing:.2px;';
+    title.textContent = '🎲 正在载入 3D 夜景棋盘';
+    const badge = document.createElement('span');
+    badge.id = 'b3dPreloadBadge';
+    badge.style.cssText =
+      'font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;' +
+      'background:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.34);color:#7dd3fc;white-space:nowrap;';
+    head.appendChild(title);
+    head.appendChild(badge);
+
+    const stats = document.createElement('div');
+    stats.style.cssText = 'display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;';
+    const pctEl = document.createElement('div');
+    pctEl.id = 'b3dPreloadPct';
+    pctEl.style.cssText = 'font-size:28px;font-weight:800;line-height:1.1;font-variant-numeric:tabular-nums;color:#f8fafc;';
+    pctEl.textContent = '0%';
+    const bytesEl = document.createElement('div');
+    bytesEl.id = 'b3dPreloadBytes';
+    bytesEl.style.cssText = 'font-size:12px;font-variant-numeric:tabular-nums;color:#93c5fd;';
+    bytesEl.textContent = '0.00 MB / 0.00 MB';
+    stats.appendChild(pctEl);
+    stats.appendChild(bytesEl);
+
+    const track = document.createElement('div');
+    track.style.cssText = 'height:8px;width:100%;border-radius:999px;background:rgba(255,255,255,0.12);overflow:hidden;margin-bottom:10px;';
+    const bar = document.createElement('div');
+    bar.id = 'b3dPreloadBar';
+    bar.style.cssText =
+      'height:100%;width:0%;border-radius:999px;' +
+      'background:linear-gradient(90deg,#38bdf8 0%,#60a5fa 55%,#f5c451 100%);' +
+      'transition:width .14s ease-out;';
+    track.appendChild(bar);
+
+    const stage = document.createElement('div');
+    stage.id = 'b3dPreloadStage';
+    stage.style.cssText = 'font-size:12px;line-height:1.45;color:#cbd5e1;min-height:18px;word-break:break-word;';
+
+    const skip = document.createElement('button');
+    skip.id = 'b3dPreloadSkip';
+    skip.type = 'button';
+    skip.textContent = '先进入（使用占位模型边玩边加载）';
+    skip.style.cssText =
+      'display:none;margin-top:14px;width:100%;padding:10px 14px;border-radius:10px;' +
+      'border:1px solid rgba(245,196,81,0.48);background:rgba(245,196,81,0.16);' +
+      'color:#fde68a;font-size:13px;font-weight:600;cursor:pointer;';
+    skip.onclick = () => skipPreload('user');
+
+    card.appendChild(head);
+    card.appendChild(stats);
+    card.appendChild(track);
+    card.appendChild(stage);
+    card.appendChild(skip);
+    ov.appendChild(card);
+
+    PRELOAD.ui = { ov, badge, pctEl, bytesEl, bar, stage, skip };
+  }
+  if (PRELOAD.ui.ov.parentNode !== mountEl) mountEl.appendChild(PRELOAD.ui.ov);
+  return PRELOAD.ui;
+}
+
+function getStage1Agg() {
+  let loaded = 0, total = 0, done = 0, failed = 0, retrying = 0, usedFallback = false;
+  const items = [];
+  for (const it of PRELOAD.stage1Map.values()) {
+    loaded += Math.max(0, it.loadedBytes || 0);
+    total += Math.max(it.loadedBytes || 0, it.totalBytes || 0, 1);
+    if (it.done) done++;
+    if (it.failed) failed++;
+    if (it.retrying) retrying++;
+    if (it.usedFallback) usedFallback = true;
+    items.push({ key: it.key, done: it.done, failed: it.failed, loadedBytes: it.loadedBytes, totalBytes: it.totalBytes });
+  }
+  const count = PRELOAD.stage1Map.size;
+  let pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
+  if (count > 0 && done === count && failed === 0) pct = 100;
+  else pct = Math.max(0, Math.min(99, pct));
+  return { count, done, failed, retrying, usedFallback, loaded, total, pct, items };
+}
+
+function renderPreloadUI() {
+  if (!PRELOAD.overlayVisible) return;
+  const ui = ensurePreloadUI();
+  if (!ui) return;
+  const baseInfo = getAssetBaseInfo();
+  const agg = getStage1Agg();
+  ui.ov.style.display = 'flex';
+  ui.ov.style.opacity = '1';
+  ui.badge.textContent = agg.usedFallback ? `${baseInfo.label} · 已回退本地` : baseInfo.label;
+  ui.pctEl.textContent = `${agg.pct}%`;
+  ui.bytesEl.textContent = `${fmtMB(agg.loaded)} MB / ${fmtMB(agg.total)} MB`;
+  ui.bar.style.width = `${agg.pct}%`;
+  if (agg.failed > 0) {
+    ui.stage.textContent = `部分核心模型加载异常（已自动重试，已完成 ${agg.done - agg.failed}/${agg.count}），可点击下方按钮先行进入`;
+    ui.stage.style.color = '#fca5a5';
+  } else if (agg.retrying > 0) {
+    ui.stage.textContent = `阶段 1/2 · 正在重试拉取核心资源 (${agg.done}/${agg.count})`;
+    ui.stage.style.color = '#fde68a';
+  } else {
+    ui.stage.textContent = `阶段 1/2 · 加载核心棋盘与角色模型 (${agg.done}/${agg.count})`;
+    ui.stage.style.color = '#cbd5e1';
+  }
+  ui.skip.style.display = PRELOAD.skipRevealed ? 'block' : 'none';
+}
+
+function revealSkipButton(reason) {
+  PRELOAD.skipRevealed = true;
+  if (!PRELOAD.skipReason) PRELOAD.skipReason = reason || 'timeout';
+  if (PRELOAD.ui && PRELOAD.overlayVisible) {
+    PRELOAD.ui.skip.style.display = 'block';
+    renderPreloadUI();
+  }
+}
+
+function hidePreloadUI() {
+  PRELOAD.overlayVisible = false;
+  if (PRELOAD.skipTimer) { clearTimeout(PRELOAD.skipTimer); PRELOAD.skipTimer = 0; }
+  if (PRELOAD.fadeTimer) { clearTimeout(PRELOAD.fadeTimer); PRELOAD.fadeTimer = 0; }
+  if (PRELOAD.ui) {
+    PRELOAD.ui.ov.style.display = 'none';
+  }
+}
+
 function ensureLoadUI() {
   if (!mountEl) return null;
   if (!LOAD_UI.el) {
@@ -1410,7 +1588,7 @@ function ensureLoadUI() {
     wrap.id = 'b3dLoadPill';
     wrap.style.cssText =
       'position:absolute;left:50%;bottom:14px;transform:translateX(-50%);z-index:20;' +
-      'min-width:190px;max-width:260px;padding:7px 12px;border-radius:10px;' +
+      'min-width:200px;max-width:280px;padding:7px 12px;border-radius:10px;' +
       'background:rgba(8,13,24,0.88);border:1px solid rgba(140,180,245,0.28);' +
       'color:#dbeafe;font:12px/1.35 system-ui,-apple-system,sans-serif;' +
       'pointer-events:none;box-shadow:0 6px 20px rgba(0,0,0,0.45);display:none';
@@ -1431,11 +1609,45 @@ function ensureLoadUI() {
   return LOAD_UI.el;
 }
 
+function updateStage2Pill() {
+  if (PRELOAD.overlayVisible) {
+    if (LOAD_UI.el) LOAD_UI.el.style.display = 'none';
+    return;
+  }
+  const total = PRELOAD.stage2Map.size;
+  if (!total) return;
+  let done = 0;
+  for (const it of PRELOAD.stage2Map.values()) if (it.done) done++;
+  const el = ensureLoadUI();
+  if (!el) return;
+  if (done >= total) {
+    LOAD_UI.txt.textContent = `全部场景模型已就绪 (${done}/${total})`;
+    LOAD_UI.bar.style.width = '100%';
+    if (!LOAD_UI.hideTimer) {
+      LOAD_UI.hideTimer = setTimeout(() => {
+        LOAD_UI.hideTimer = 0;
+        if (LOAD_UI.el) LOAD_UI.el.style.display = 'none';
+      }, 900);
+    }
+    return;
+  }
+  if (LOAD_UI.hideTimer) { clearTimeout(LOAD_UI.hideTimer); LOAD_UI.hideTimer = 0; }
+  const pct = Math.max(5, Math.min(99, Math.round((done / total) * 100)));
+  el.style.display = 'block';
+  LOAD_UI.txt.textContent = `阶段 2/2 · 后台续载地段与设施 ${pct}% (${done}/${total})`;
+  LOAD_UI.bar.style.width = `${pct}%`;
+}
+
 function updateLoadUI(entry) {
+  if (PRELOAD.overlayVisible && PRELOAD.phase === 'stage1') {
+    if (LOAD_UI.el) LOAD_UI.el.style.display = 'none';
+    return;
+  }
   if (LOAD_UI.hideTimer) { clearTimeout(LOAD_UI.hideTimer); LOAD_UI.hideTimer = 0; }
   const el = ensureLoadUI();
   if (!el) return;
   if (!entry || entry.status === 'ready') {
+    if (PRELOAD.phase === 'stage2') { updateStage2Pill(); return; }
     el.style.display = 'none';
     return;
   }
@@ -1478,15 +1690,19 @@ function prepareGLBMaterial(srcMat) {
 
 function ensureGLBLoaded(src, roleDesc) {
   if (!src) return null;
-  const url = resolveBoardUrl(src);
+  const key = normalizeAssetRelPath(src);
+  const url = resolveAssetUrl(key);
   if (GLB_CACHE.has(url)) return GLB_CACHE.get(url);
 
+  let _resolvePromise = null, _rejectPromise = null;
   const entry = {
-    src, url, status: 'loading', progress: 0.05,
-    loadedBytes: 0, totalBytes: 0, loadMs: 0, error: null,
+    src, key, url, status: 'loading', progress: 0.05,
+    loadedBytes: 0, totalBytes: estimateGlbBytes(key), loadMs: 0, error: null,
     template: null, animations: [], clipNames: [], idleClip: null, runClip: null, laughClip: null, hasSkin: false,
-    meshes: [], triangles: 0, minY: 0
+    meshes: [], triangles: 0, minY: 0, promise: null
   };
+  entry.promise = new Promise((res, rej) => { _resolvePromise = res; _rejectPromise = rej; });
+  entry.promise.catch(() => {});
   GLB_CACHE.set(url, entry);
   const t0 = performance.now();
   updateLoadUI(entry);
@@ -1517,6 +1733,7 @@ function ensureGLBLoaded(src, roleDesc) {
       entry.error = 'GLB contains no mesh';
       entry.loadMs = Math.round(performance.now() - t0);
       updateLoadUI(entry);
+      if (_rejectPromise) _rejectPromise(new Error(entry.error));
       return;
     }
     const anims = Array.isArray(gltf.animations) ? gltf.animations : [];
@@ -1552,11 +1769,12 @@ function ensureGLBLoaded(src, roleDesc) {
       requestRender();
       stat();
     }
+    if (_resolvePromise) _resolvePromise(entry);
   };
 
-  const onProgress = (xhr) => {
-    entry.loadedBytes = (xhr && xhr.loaded) || 0;
-    entry.totalBytes = (xhr && xhr.total) || 0;
+  const onProgress = (loaded, total) => {
+    entry.loadedBytes = loaded || 0;
+    entry.totalBytes = total || entry.totalBytes;
     entry.progress = entry.totalBytes > 0
       ? Math.min(0.95, entry.loadedBytes / entry.totalBytes)
       : Math.min(0.9, entry.loadedBytes / 450000);
@@ -1569,6 +1787,7 @@ function ensureGLBLoaded(src, roleDesc) {
     entry.loadMs = Math.round(performance.now() - t0);
     console.warn('[3D] GLB 加载失败，回退占位棋子:', url, err);
     if (TOK_ACTIVE_SRCS.has(src) || TOK.activeSrc === src) updateLoadUI(entry);
+    if (_rejectPromise) _rejectPromise(err instanceof Error ? err : new Error(entry.error));
   };
 
   const inlineB64 = (!src || src.includes('doujie')) && typeof window !== 'undefined' ? (window.__INLINE_GLB_B64 || '') : '';
@@ -1582,7 +1801,7 @@ function ensureGLBLoaded(src, roleDesc) {
     return entry;
   }
 
-  getSharedGLTFLoader().load(url, onLoad, onProgress, onErr);
+  loadGlb(key, null, { onProgress }).then(onLoad, onErr);
   return entry;
 }
 
@@ -4312,7 +4531,7 @@ function setTokenAnim(pidOrAll, mode) {
 
 function summarizeGlbEntry(src, desc) {
   if (!src) return null;
-  const url = resolveBoardUrl(src);
+  const url = resolveAssetUrl(src);
   const entry = GLB_CACHE.get(url);
   return {
     label: (desc && desc.label) || null,
@@ -4337,9 +4556,9 @@ function tokenAssetInfo() {
     doujie: summarizeGlbEntry(doujieDesc.src, doujieDesc),
     naiwa: summarizeGlbEntry(naiwaDesc.src, naiwaDesc)
   };
-  const activeEntries = [...TOK_ACTIVE_SRCS].map(s => GLB_CACHE.get(resolveBoardUrl(s))).filter(Boolean);
+  const activeEntries = [...TOK_ACTIVE_SRCS].map(s => GLB_CACHE.get(resolveAssetUrl(s))).filter(Boolean);
   const src = baseDesc.src || '';
-  const url = src ? resolveBoardUrl(src) : '';
+  const url = src ? resolveAssetUrl(src) : '';
   const baseEntry = url ? GLB_CACHE.get(url) : null;
   const primaryEntry = activeEntries[0] || baseEntry;
   const status = activeEntries.length
@@ -4380,6 +4599,34 @@ function tokenAssetInfo() {
   };
 }
 
+function preloadInfo() {
+  const s1 = getStage1Agg();
+  let s2Done = 0, s2Fail = 0;
+  for (const it of PRELOAD.stage2Map.values()) {
+    if (it.done) s2Done++;
+    if (it.failed) s2Fail++;
+  }
+  return {
+    phase: PRELOAD.phase,
+    overlayVisible: PRELOAD.overlayVisible,
+    skipped: PRELOAD.skipped,
+    skipRevealed: PRELOAD.skipRevealed,
+    skipReason: PRELOAD.skipReason || null,
+    stage1Done: PRELOAD.stage1Done,
+    stage2Done: PRELOAD.stage2Done,
+    pct: s1.pct,
+    loadedBytes: s1.loaded,
+    totalBytes: s1.total,
+    loadedMB: fmtMB(s1.loaded),
+    totalMB: fmtMB(s1.total),
+    assetBase: getAssetBaseInfo(),
+    stage1: { total: s1.count, done: s1.done, failed: s1.failed, retrying: s1.retrying, usedFallback: s1.usedFallback, items: s1.items },
+    stage2: { total: PRELOAD.stage2Map.size, done: s2Done, failed: s2Fail },
+    manifestCount: ASSET_MANIFEST.all.length,
+    cache: getGlbCacheStats()
+  };
+}
+
 function assetsInfo() {
   const token = tokenAssetInfo();
   return {
@@ -4388,6 +4635,8 @@ function assetsInfo() {
     facilities: facilities.info(),
     districts: districtInfo(),
     sky: { ready: !!skyDome, name: skyDome.name },
+    assetBase: getAssetBaseInfo(),
+    preload: preloadInfo(),
     idleBreathing: token.idleBreathing,
     idleTargetFps: token.idleTargetFps
   };
@@ -4422,6 +4671,12 @@ window.__MPB = {
   renderNow: () => { applyCam(); renderer.render(scene, cam); stat(); },
   assets: assetsInfo,
   renderStats: renderStatsInfo,
+  preloadInfo,
+  skipPreload: () => skipPreload('manual'),
+  assetManifest: () => Object.assign({ count: ASSET_MANIFEST.all.length }, ASSET_MANIFEST),
+  assetBaseInfo: getAssetBaseInfo,
+  setAssetBase,
+  resolveAssetUrl,
   setTokenAnim,
   playTokenClip,
 
@@ -4619,6 +4874,219 @@ window.__MPB = {
    ============================================================ */
 /* mountEl / mountRO / mounted 已提前到 5.4b 供加载进度条读取 */
 
+function skipPreload(reason) {
+  PRELOAD.skipped = true;
+  if (!PRELOAD.skipReason) PRELOAD.skipReason = reason || 'user';
+  hidePreloadUI();
+  startStage2Preload();
+  requestRender();
+  return preloadInfo();
+}
+
+function checkStage1Complete() {
+  if (PRELOAD.phase !== 'stage1') return;
+  const agg = getStage1Agg();
+  if (!agg.count || agg.done < agg.count) return;
+  if (agg.failed > 0) {
+    revealSkipButton('error');
+    renderPreloadUI();
+    return;
+  }
+  PRELOAD.stage1Done = true;
+  if (PRELOAD.skipTimer) { clearTimeout(PRELOAD.skipTimer); PRELOAD.skipTimer = 0; }
+  renderPreloadUI();
+  if (!PRELOAD.fadeTimer) {
+    PRELOAD.fadeTimer = setTimeout(() => {
+      PRELOAD.fadeTimer = 0;
+      if (PRELOAD.overlayVisible) {
+        if (PRELOAD.ui) PRELOAD.ui.ov.style.opacity = '0';
+        setTimeout(() => {
+          hidePreloadUI();
+          startStage2Preload();
+        }, 160);
+      } else {
+        startStage2Preload();
+      }
+    }, 120);
+  }
+}
+
+function enrollStage1Asset(relPath, runner) {
+  const key = normalizeAssetRelPath(relPath);
+  if (!key || PRELOAD.stage1Map.has(key)) return;
+  if (PRELOAD.fadeTimer) { clearTimeout(PRELOAD.fadeTimer); PRELOAD.fadeTimer = 0; }
+  const rec = getGlbBufferRecord(key);
+  const item = {
+    key,
+    done: !!(rec && rec.status === 'ready'),
+    failed: false,
+    retrying: false,
+    usedFallback: !!(rec && rec.usedFallback),
+    error: null,
+    loadedBytes: rec ? rec.loadedBytes : 0,
+    totalBytes: rec ? rec.totalBytes : estimateGlbBytes(key)
+  };
+  PRELOAD.stage1Map.set(key, item);
+  const onProgress = (loaded, total, r) => {
+    item.loadedBytes = loaded || 0;
+    item.totalBytes = Math.max(total || item.totalBytes || 0, item.loadedBytes);
+    if (r) {
+      item.retrying = !!r.retrying;
+      item.usedFallback = !!r.usedFallback;
+    }
+    renderPreloadUI();
+  };
+  runner(onProgress).then(() => {
+    const r = getGlbBufferRecord(key);
+    item.loadedBytes = r ? r.loadedBytes : item.totalBytes;
+    item.totalBytes = r ? Math.max(r.totalBytes, item.loadedBytes) : item.totalBytes;
+    item.usedFallback = !!(r && r.usedFallback);
+    item.retrying = false;
+    item.done = true;
+    item.failed = false;
+    renderPreloadUI();
+    checkStage1Complete();
+  }, (err) => {
+    item.done = true;
+    item.failed = true;
+    item.retrying = false;
+    item.error = String((err && err.message) || err || 'load error');
+    revealSkipButton('error');
+    renderPreloadUI();
+    checkStage1Complete();
+  });
+}
+
+function collectBuiltStage1Districts() {
+  const built = [];
+  for (const t of tiles) {
+    if (cellOf(t.i).houses <= 0) continue;
+    const st = buildingState(t);
+    if (!st.key) continue;
+    const desc = M.Models.get(st.key);
+    if (desc && desc.src) built.push(desc);
+  }
+  return built;
+}
+
+function syncStage1WithState() {
+  if (PRELOAD.phase !== 'stage1' || PRELOAD.stage1Done || PRELOAD.skipped) return;
+  for (const desc of collectBuiltStage1Districts()) {
+    enrollStage1Asset(desc.src, (onProgress) => {
+      districtAsset(desc, refreshBoardArt, districtAnisotropy);
+      return fetchGlbBuffer(desc.src, { onProgress });
+    });
+  }
+  renderPreloadUI();
+}
+
+function startStage1Preload() {
+  if (!mountEl) return;
+  if (PRELOAD.stage1Done || PRELOAD.skipped) {
+    hidePreloadUI();
+    if (!PRELOAD.stage2Started) startStage2Preload();
+    return;
+  }
+  PRELOAD.active = true;
+  if (PRELOAD.phase === 'stage1') {
+    renderPreloadUI();
+    return;
+  }
+  PRELOAD.phase = 'stage1';
+  PRELOAD.overlayVisible = true;
+  renderPreloadUI();
+  if (!PRELOAD.skipTimer) {
+    PRELOAD.skipTimer = setTimeout(() => revealSkipButton('timeout'), 5000);
+  }
+
+  enrollStage1Asset(BOARD_BODY_ASSET, (onProgress) => {
+    const pBuf = fetchGlbBuffer(BOARD_BODY_ASSET, { onProgress });
+    const pBody = ensureBoardBody();
+    return Promise.all([pBuf, pBody]).then(() => {
+      if (bodyStatus !== 'ready') throw new Error('棋盘底板加载失败');
+    });
+  });
+
+  const tokKeys = ['token.doujie', 'token.naiwa'];
+  for (const tk of tokKeys) {
+    const d = M.Models.get(tk);
+    if (!d || !d.src) continue;
+    enrollStage1Asset(d.src, (onProgress) => {
+      const entry = ensureGLBLoaded(d.src, d);
+      if (d.src.includes('doujie') && typeof window !== 'undefined' && window.__INLINE_GLB_B64) {
+        return entry ? entry.promise : Promise.resolve();
+      }
+      const pBuf = fetchGlbBuffer(d.src, { onProgress });
+      return Promise.all([pBuf, entry ? entry.promise : Promise.resolve()]);
+    });
+  }
+
+  syncStage1WithState();
+  checkStage1Complete();
+}
+
+function startStage2Preload() {
+  if (PRELOAD.stage2Started) return;
+  PRELOAD.stage2Started = true;
+  if (!PRELOAD.stage2Done) PRELOAD.phase = 'stage2';
+
+  const registerS2 = (key) => {
+    const norm = normalizeAssetRelPath(key);
+    if (!norm || PRELOAD.stage2Map.has(norm)) return null;
+    const rec = getGlbBufferRecord(norm);
+    const it = { key: norm, done: !!(rec && rec.status === 'ready'), failed: false };
+    PRELOAD.stage2Map.set(norm, it);
+    return it;
+  };
+
+  for (const f of ASSET_MANIFEST.facilities) registerS2(f);
+  for (const d of ASSET_MANIFEST.districts) {
+    if (!PRELOAD.stage1Map.has(d)) registerS2(d);
+  }
+  updateStage2Pill();
+
+  const facProm = loadFacilityModels().then(() => {
+    for (const f of ASSET_MANIFEST.facilities) {
+      const it = PRELOAD.stage2Map.get(f);
+      if (it) { it.done = true; }
+    }
+    updateStage2Pill();
+  }, () => {
+    for (const f of ASSET_MANIFEST.facilities) {
+      const it = PRELOAD.stage2Map.get(f);
+      if (it) { it.done = true; it.failed = true; }
+    }
+    updateStage2Pill();
+  });
+
+  const queue = ASSET_MANIFEST.districts.filter((d) => {
+    const it = PRELOAD.stage2Map.get(d);
+    return it && !it.done;
+  });
+
+  let idx = 0;
+  const worker = async () => {
+    while (idx < queue.length) {
+      const rel = queue[idx++];
+      const it = PRELOAD.stage2Map.get(rel);
+      try {
+        await fetchGlbBuffer(rel, { retries: 1 });
+        if (it) { it.done = true; it.failed = false; }
+      } catch (_) {
+        if (it) { it.done = true; it.failed = true; }
+      }
+      updateStage2Pill();
+    }
+  };
+
+  const workers = Array.from({ length: Math.min(4, Math.max(1, queue.length)) }, () => worker());
+  Promise.all([facProm, ...workers]).then(() => {
+    PRELOAD.stage2Done = true;
+    PRELOAD.phase = 'ready';
+    updateStage2Pill();
+  });
+}
+
 function mount(el) {
   if (!el) return null;
   mountEl = el;
@@ -4635,7 +5103,10 @@ function mount(el) {
   resize();
   renderer.shadowMap.needsUpdate = true;
   draw();
-  if (TOK.activeSrc) updateLoadUI(GLB_CACHE.get(resolveBoardUrl(TOK.activeSrc)));
+  startStage1Preload();
+  if (TOK.activeSrc && (!PRELOAD.overlayVisible || PRELOAD.phase !== 'stage1')) {
+    updateLoadUI(GLB_CACHE.get(resolveAssetUrl(TOK.activeSrc)));
+  }
   if (!mounted) { mounted = true; autoQuality(); }   // 首屏后自测 70 帧，掉帧自动降档
   return canvas;
 }
@@ -4644,6 +5115,9 @@ function unmount() {
   if (mountRO) { mountRO.disconnect(); mountRO = null; }
   if (LOAD_UI.hideTimer) { clearTimeout(LOAD_UI.hideTimer); LOAD_UI.hideTimer = 0; }
   if (LOAD_UI.el && LOAD_UI.el.parentNode) LOAD_UI.el.parentNode.removeChild(LOAD_UI.el);
+  if (PRELOAD.skipTimer) { clearTimeout(PRELOAD.skipTimer); PRELOAD.skipTimer = 0; }
+  if (PRELOAD.fadeTimer) { clearTimeout(PRELOAD.fadeTimer); PRELOAD.fadeTimer = 0; }
+  if (PRELOAD.ui && PRELOAD.ui.ov && PRELOAD.ui.ov.parentNode) PRELOAD.ui.ov.parentNode.removeChild(PRELOAD.ui.ov);
   if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
   mountEl = null;
 }
@@ -4676,6 +5150,12 @@ const B3D = {
   districtInfo,
   assets: assetsInfo,
   renderStats: renderStatsInfo,
+  preloadInfo,
+  skipPreload: () => skipPreload('manual'),
+  assetManifest: () => Object.assign({ count: ASSET_MANIFEST.all.length }, ASSET_MANIFEST),
+  assetBaseInfo: getAssetBaseInfo,
+  setAssetBase,
+  resolveAssetUrl,
   setTokenAnim,
   playTokenClip,
   setState: (s) => {
@@ -4685,6 +5165,7 @@ const B3D = {
     if (key) lastStateJson = key;
     ST = normalizeState(s);
     rebuildAll();
+    syncStage1WithState();
   },
   state: () => JSON.parse(JSON.stringify(ST)),
   canvas: () => canvas,
@@ -4874,17 +5355,17 @@ function ensureBoardBody() {
       refreshBoardArt();
     }
     bodyStatus = 'ready';
-    loadFacilityModels();
+    if (!PRELOAD.active || PRELOAD.stage1Done || PRELOAD.skipped) loadFacilityModels();
     requestRender();
   }).catch((error) => {
     bodyStatus = 'error'; bodyRequest = null;
     showProceduralBody();
     console.warn('[board3d] 棋盘本体加载失败，回退程序化棋盘:', error);
+    throw error;
   });
   return bodyRequest;
 }
 
-ensureBoardBody();
 window.B3D = B3D;
 window.__board3d = B3D;
 export { B3D, tiles, BOARD, GROUPS, scene, cam, renderer, canvas, normalizeState };

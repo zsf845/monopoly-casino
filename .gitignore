@@ -21,5 +21,8 @@ site/
 # tools/ 运行产物
 tmp/
 
-# 原始 3D 美术高模与 .blend 工程源文件（不入库；生产级 GLB 放在 public/board3d/assets/）
+# 原始 3D 美术高模与 .blend 工程源文件（不入库）
 /assets/
+
+# 生产 GLB 托管在腾讯云 COS，不进 Git / WorkBuddy 包（本地副本可留在磁盘）
+public/board3d/assets/**/*.glb

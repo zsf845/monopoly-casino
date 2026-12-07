@@ -630,6 +630,22 @@
     });
   });
 
+  function listModelAssets() {
+    var out = [];
+    var seen = Object.create(null);
+    var keys = Object.keys(REGISTRY);
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (!(k.indexOf('district.') === 0 || k.indexOf('token.') === 0)) continue;
+      var d = REGISTRY[k];
+      if (!d || !d.src) continue;
+      if (!/\.glb($|\?)/i.test(d.src)) continue;
+      var norm = String(d.src).replace(/^\.\//, '').replace(/^assets\//, '');
+      if (!seen[norm]) { seen[norm] = true; out.push(norm); }
+    }
+    return out;
+  }
+
   return {
     TIERS: TIERS,
     LEVEL_MAX: LEVEL_MAX,
@@ -639,6 +655,7 @@
     Models: { get: get, register: register, partsOf: partsOf },
     modelsFor: modelsFor,
     crownLayers: crownLayers,
-    diceLayout: diceLayout
+    diceLayout: diceLayout,
+    listModelAssets: listModelAssets
   };
 });

@@ -2,11 +2,11 @@
 
 > 给在 `feat/3d-board` 分支上开发 3D 的协作者。分支、PR、权限、提交格式见仓库根目录的 `CONTRIBUTING.md`；验证脚本怎么跑见 `tools/README.md`。本文只讲 3D 这部分代码怎么改。
 
-> **模型来源变更**：最初要求「所有模型和贴图都用代码生成」，实测发现质量难以保证，现已改为**允许外部 3D 建模**。产出的 GLB 放进仓库自托管，不引用外部 CDN。下面第 1 条是现行要求。
+> **模型来源**：允许外部 3D 建模。生产环境 50 个 `.glb`（约 13.19 MB）托管在自有腾讯云广州 COS：`https://monopoly-1553563319.cos.ap-guangzhou.myqcloud.com/assets/`，由 `public/board3d/glb-assets.js` 的 `COS_ASSET_BASE` 跨域加载（CORS + Referer 白名单，长缓存）。这些二进制**不进 Git、不进 WorkBuddy 发布包**。本地 `localhost` / `127.0.0.1` 默认走同源 `./assets/`；COS 失败可回退本地副本。可用 `?assetBase=cos|local|<url>` 切换。
 
 ## 1. 三条硬要求
 
-1. **棋盘主体、40 栋中国风建筑与 7 项设施走自托管 GLB（Meshopt + Draco 共存）管线**：零构建、零外部 CDN；统一通过 `glb-assets.js`（复用 Three.js `0.180.0` `GLTFLoader` 同时挂载 `DRACOLoader` + `MeshoptDecoder`）加载湾区光城 M02 夜景底板（`bay-board-m02.glb`）、8 大地段 × 5 级建筑（`old-town-l1.glb` + `districts/*.glb`）、7 项公共设施（`facilities/*.glb` 含海月摩天轮 `P1`），以及 `doujie.glb` + `naiwa.glb` 双角色骨骼模型，并与独立渐变夜空穹顶 `city-sky.js` 协同工作。
+1. **棋盘主体、40 栋中国风建筑与 7 项设施走 GLB（Meshopt + Draco 共存）管线**：零构建；解码器与 Three.js 仍打进仓库 `vendor/`。50 个生产 `.glb` 由 `glb-assets.js` 统一解析（线上默认 COS，本机默认 `./assets/`，COS 失败回退本地）。加载湾区光城 M02 夜景底板（`bay-board-m02.glb`）、8 大地段 × 5 级建筑（`old-town-l1.glb` + `districts/*.glb`）、7 项公共设施（`facilities/*.glb` 含海月摩天轮 `P1`），以及 `doujie.glb` + `naiwa.glb` 双角色骨骼模型，并与独立渐变夜空穹顶 `city-sky.js` 协同工作。
 2. **普通笔记本和手机上要流畅**，外部模型异步加载时显示进度条并用契约 `parts` 先占位，不阻塞进房；静止处于 `idle` 时保持微呼吸律动（桌面 60fps；触屏纯待机 28~30fps 自适应节流；`visibilitychange` 切后台立即停帧省电）。
 3. **主要物体做成独立组件**，方便单独修改与替换（`model-contract.js` 声明 `district.*.*`、`token.doujie`、`token.naiwa`、`scale`、`animations`、`aura` 与兜底 `parts`）。
 
@@ -14,7 +14,7 @@
 
 | 要求 | 现状 | 说明 |
 |---|---|---|
-| 1 零构建/零 CDN | 已满足 | 自托管 `vendor/GLTFLoader.js` + `DRACOLoader.js` + `meshopt_decoder.module.js` + `SkeletonUtils.js`；棋子共享 `BufferGeometry/Material/Texture`，地段楼按 `InstancedMesh` 跨格合批，无 `city-bloom` 额外 pass |
+| 1 零构建 + 自有 COS | 已满足 | `vendor/` 自带 `GLTFLoader.js` + `DRACOLoader.js` + `meshopt_decoder.module.js` + `SkeletonUtils.js`；`.glb` 走自有 COS 或本地 `./assets/`；棋子共享几何/材质，地段楼 `InstancedMesh` 合批，无 `city-bloom` 额外 pass |
 | 2 流畅 | 已有基础 | M02 夜景底板替换旧灰块底座，建筑/设施/光晕/软影各自分桶合批；双角色均无立体圆盘底座、双脚直接踩地（微抬贴地光晕），全员纯待机桌面保持 60fps、触屏自动节流至 ~28–30fps（`visibilitychange` 切后台停 rAF） |
 | 2 加载进度 | 已接入 | 异步加载 `.glb` 期间先渲染契约 `parts` 占位棋子并在舞台底部显示轻量进度条，加载完成后自动切换真实骨骼与建筑 |
 | 3 独立组件 | 部分满足 | 契约支持 `token.doujie` / `token.naiwa` 按座位轮换分配、`district.<group>.<level>` 40 栋建筑、`facilities/*.glb` 7 处设施与独立 `city-sky.js` 渐变夜空 |
@@ -86,7 +86,7 @@ public/app.js         2D 主页面，通过 🌐 按钮把 3D 挂进同一局
 - **3D 只读。** 渲染层只吃服务端快照（`B3D.setState(state)`），不自己造字段，不写游戏规则。点击地块只是回调给页面，指令仍由 2D 侧发出。
 - **`houses` 和 `landmark` 是两个独立维度。** `houses` 5 是旅馆，不是地标；地标每层 ×2，独立叠在楼顶。
 - **棋盘数据有两份。** `view3d.js` 第 1 节手写的 40 格 `BOARD` 必须和 `src/board.js` 逐格一致，改棋盘要两边一起改。
-- **外部 3D 建模允许，外部 CDN 不允许。** 模型可以由外部工具或美术产出，但 GLB 必须放进 `public/board3d/assets/` 自托管，通过本地 `vendor/GLTFLoader.js` + `vendor/DRACOLoader.js` + `vendor/SkeletonUtils.js` + `vendor/draco/` 解码与克隆，全局只加载一次且共享几何 / 材质；不要写 CDN 或其他外站地址。棋盘画布贴图仍用代码生成，模型自带贴图随 GLB 一起进仓库。
+- **外部 3D 建模允许。** GLB 由美术产出。生产文件放在自有腾讯云 COS（`COS_ASSET_BASE`），本地开发副本放 `public/board3d/assets/`（已被 `.gitignore` 忽略，不进 Git）。解码仍用仓库内 `vendor/GLTFLoader.js` + `DRACOLoader.js` + `SkeletonUtils.js` + `vendor/draco/`，全局只加载一次并共享几何 / 材质。不要把密钥或临时同步脚本写进仓库。棋盘画布贴图仍用代码生成。
 - **改了 `view3d.js` 或 `model-contract.js` 要涨版本号。** 页面靠地址后的 `?v=` 刷新缓存，两处都要改：`public/board3d/index.html` 和 `public/app.js`（`ensure3D` 里那两行）。
 - **调试口 `window.__MPB` 不要删。** 无头验收脚本都靠它读渲染数据。
 
