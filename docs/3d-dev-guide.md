@@ -41,7 +41,7 @@ public/app.js         2D 主页面，通过 🌐 按钮把 3D 挂进同一局
 
 - 没有构建步骤，也没有前端依赖要装。改完文件刷新页面即可。
 - `view3d.js` 被两处使用：主页面（`public/app.js`）和独立观战页。**改它会同时影响两处**，两边都要看一眼。
-- `model-contract.js` 有两份一模一样的文件：`public/board3d/` 和 `docs/`。改一份必须同步另一份，否则 `docs/` 下的预览页会坏。
+- `model-contract.js` 有两份必须字节级一致的文件：页面加载 `public/board3d/`，回归脚本读取 `docs/`。改一份就复制另一份。
 
 ## 3. 改东西去哪改
 
