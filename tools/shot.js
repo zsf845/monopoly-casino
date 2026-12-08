@@ -1,7 +1,7 @@
 /* 真视口截图（CDP 设备模拟 + screencast 强制产帧）
    前置：chrome --headless=new --remote-debugging-port=9334 --user-data-dir=/tmp/cdp-shot2
-   用法：SHOT_W=390 SHOT_H=844 SHOT_DPR=3 SHOT_URL=http://127.0.0.1:8101/preview-model-contract.html \
-         SHOT_EVAL="__MP3D.view().d=5;__MP3D.renderNow()" SHOT_OUT=docs/shots/phone.png node .workbuddy/shot.js
+   用法：SHOT_W=390 SHOT_H=844 SHOT_DPR=3 SHOT_URL=http://127.0.0.1:3000/board3d/ \
+         SHOT_EVAL="__MPB.renderNow()" SHOT_OUT=docs/shots/phone.png node tools/shot.js
 
    ⚠️ 两个必须记住的坑：
    1. headless=new 不主动产帧 → 不启 screencast 时 captureScreenshot 拿到的是 EVAL 之前的旧帧；
@@ -22,7 +22,7 @@ const httpGet = (path) => new Promise((res, rej) => {
   const W = +(process.env.SHOT_W || 390);
   const H = +(process.env.SHOT_H || 844);
   const DPR = +(process.env.SHOT_DPR || 3);
-  const URL = process.env.SHOT_URL || 'http://127.0.0.1:8101/preview-model-contract.html';
+  const URL = process.env.SHOT_URL || 'http://127.0.0.1:3000/board3d/';
   const OUT = process.env.SHOT_OUT || `docs/shots/shot-${W}x${H}.png`;
   const MOBILE = process.env.SHOT_MOBILE !== '0' && W < 700;
 
