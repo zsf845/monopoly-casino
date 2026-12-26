@@ -41,8 +41,13 @@
  *   底色更白、坑点更大更深、清漆更亮。渲染层按 face.red.values 识别红点面，
  *   契约只添字段，不动结构。
  *
- * 未覆盖：真正的 GLB / GLTF 资源（partGeo / unitGeo 里没有 `src` 分支，也没有 loader）。
- *         要上美术模型时，加一个 loader 分支即可，契约结构不用动。
+ * v2.8（2026-12-06）：**棋子接入外部 GLB**。
+ *   `token` 新增 `src`（`'assets/tokens/doujie.glb'`，Draco 压缩 GLB）、`scale`、
+ *   `facingOffset`，同时保留 `parts` 作为加载中 / 加载失败时的零阻塞占位兜底。
+ *
+ * v2.9（2026-12-06）：**骨骼动画（idle/run）+ 去掉立体圆盘改用极淡贴地光晕**。
+ *   `token` 去掉 `pedestal` 立体圆盘底座，新增 `animations: ['idle', 'run']` 与
+ *   `aura`（极淡半透明贴地玩家色光晕，双靴直接稳踩路面）。
  *
  * 边界：本文件不碰 three.js / 世界坐标计算 / 材质实例 / 合批桶 / state。
  *       只给「参数与规则」，位置怎么算、实例怎么合批仍归渲染层。
@@ -78,6 +83,29 @@
     color: '#c98f5a', castShadow: true,
     replaceWith: '精致小屋 / 8 街区基调变体'
   });
+  // 八大中国风地段 × 5 级签名建筑（与 22 块地产格按 district + houses 映射）
+  var districts = [
+    ['brown', '老城', '01', [['石巷小院', 0.357784], ['双院连宅', 0.325994], ['挑廊街楼', 0.611080], ['对巷阁楼', 0.579631], ['天井旅馆', 0.536797]]],
+    ['lightblue', '丝路', '02', [['砂岩小舍', 0.285938], ['双坊合院', 0.269744], ['风廊街楼', 0.545881], ['双庭叠楼', 0.520312], ['驿庭旅馆', 0.546733]]],
+    ['pink', '东北', '03', [['红砖工舍', 0.366279], ['并排工坊', 0.333986], ['高窗公寓', 0.626187], ['双座厂楼', 0.582306], ['厂庭旅馆', 0.627051]]],
+    ['orange', '中原', '04', [['柱廊小宅', 0.271960], ['双门街坊', 0.255767], ['方窗街楼', 0.531903], ['双楼连廊', 0.506335], ['叠檐宾馆', 0.532756]]],
+    ['red', '西南', '05', [['架脚坡屋', 0.359543], ['错台双宅', 0.335903], ['山阶叠楼', 0.610127], ['坡桥双楼', 0.585210], ['层台山居旅馆', 0.573899]]],
+    ['yellow', '江城', '06', [['曲檐水舍', 0.301120], ['双榭水院', 0.284823], ['弧檐水楼', 0.561017], ['双楼水廊', 0.535390], ['水庭旅馆', 0.561893]]],
+    ['green', '湾区', '07', [['海玻小筑', 0.265653], ['双翼花园宅', 0.249460], ['遮阳台楼', 0.525597], ['双座光庭', 0.500028], ['海湾花园酒店', 0.526449]]],
+    ['darkblue', '一线', '08', [['竖纹石邸', 0.278864], ['双门联邸', 0.262670], ['束柱公寓', 0.538807], ['双座都会楼', 0.513239], ['退台都会酒店', 0.539659]]],
+  ];
+  districts.forEach(function (district) {
+    district[3].forEach(function (asset, index) {
+      var level = index + 1;
+      var originalTown = district[0] === 'brown' && level === 1;
+      define('district.' + district[0] + '.' + level, {
+        label: district[1] + ' · ' + asset[0],
+        src: originalTown ? './assets/old-town-l1.glb' : './assets/districts/' + district[2] + '-l' + level + '.glb',
+        size: [0.750, asset[1], 0.54375],
+        crownHeight: originalTown ? 0.346 : asset[1], castShadow: true
+      });
+    });
+  });
   define('house.mid', {
     label: '中高层楼',
     geo: 'box', size: [0.34, 0.68, 0.34],
@@ -107,21 +135,55 @@
 
   /* 复合造型：parts 每项 = 一个基本体，渲染层按 part 各出一个 InstancedMesh（单部件仍走同一函数）。
      color: 'self' 表示吃实例色（玩家色），十六进制串表示固定色。
-     换真正的 Q 版人物时：加 `src: 'xx.glb'` 即可，part 层不用动。 */
+     外部 GLB 棋子走 src + scale + animations + aura（极淡贴地光晕），parts 保留作加载中/失败兜底。 */
   define('token', {
-    label: '棋子占位（Q 版小人底稿）',
+    label: '棋子（豆姐骨骼动画 GLB + 极淡贴地玩家色光晕，加载中回退 Q 版占位）',
     geo: 'composite',
-    /* v2.7：整体放大 1.5 倍（用户要求，0.2/0.38 底稿在 1.0 格里太不显眼）。
-       parts 尺寸与 pos 一并 ×1.5，包围盒语义不变 —— 同格多子的列距
-       step = size[0] × stepFactor 自动跟随，不需要动 berth。 */
+    src: 'assets/tokens/doujie.glb',       // 外部 GLB（Draco，22 骨，idle/run，Y-Up，minY=0，正面 +Z，高 0.57）
+    scale: 1.05,                           // 展示缩放：角色高 ~0.60，宽 ~0.327 (< 角格步距 0.34)
+    facingOffset: 0,                       // 模型正面严格朝 +Z
+    animations: ['idle', 'run'],           // 内置骨骼动画片段名
+    aura: {                                // 极淡半透明贴地玩家色光晕（去掉立体圆盘，双靴直接稳踩路面）
+      radius: 0.21,                        // 软光晕外半径（外缘羽化至透明，无硬边圆盘感）
+      opacity: 0.68,                       // 整体淡透明度
+      yLift: 0.002,                        // 相对落脚基准面微抬防 z-fighting
+      color: 'self'                        // 吃玩家专属色
+    },
+    /* 兜底占位部件（GLB 加载中/加载失败时自动回退） */
     parts: [
       { name: 'base', geo: 'cyl',    size: [0.30, 0.075, 0.30], pos: [0, 0.0375, 0], color: '#cdc7b8' },
       { name: 'body', geo: 'cone',   size: [0.24, 0.33, 0.24],  pos: [0, 0.24,   0], color: 'self'    },
       { name: 'head', geo: 'sphere', size: [0.165, 0.165, 0.165], pos: [0, 0.495, 0], color: 'self'  }
     ],
-    size: [0.30, 0.57, 0.30],          // 包围盒，仅给「需要整体高度」的调用点用
+    size: [0.32, 0.60, 0.32],              // 整体包围盒：宽 0.32、总高 0.57×1.05 ≈ 0.60（无立体底座）
     castShadow: true,
-    replaceWith: '真正的 Q 版人物（GLTF 走 src 字段）'
+    replaceWith: '更多带骨骼动画的角色 GLB 变体（按 src 替换，aura 复用）'
+  });
+  define('token.doujie', {
+    label: '豆姐',
+    src: './assets/tokens/doujie.glb',
+    scale: 1.05,
+    facingOffset: 0,
+    animations: ['idle', 'run'],
+    idleClip: 'idle',
+    runClip: 'run',
+    size: [0.32, 0.60, 0.32],
+    aura: { radius: 0.21, opacity: 0.68, yLift: 0.002, color: 'self' },
+    castShadow: false
+  });
+  define('token.naiwa', {
+    label: '奶蛙',
+    src: './assets/tokens/naiwa.glb',
+    scale: 1.234,
+    facingOffset: 0,
+    animations: ['idle', 'run', 'laugh'],
+    codec: 'draco',
+    idleClip: 'idle',
+    runClip: 'run',
+    laughClip: 'laugh',
+    size: [0.420, 0.580, 0.273],
+    aura: { radius: 0.24, opacity: 0.68, yLift: 0.002, color: 'self' },
+    castShadow: false
   });
 
   /* 骰子（v2.3）：两枚，摆在中央骰盘上。原来是页面里的 DIE_SIZE / DIE_Y / DIE_FACE_ORDER
@@ -278,7 +340,7 @@
          standOff  = 离开格心、朝棋盘中心方向偏多少（小景占地半宽 0.38 + 棋子半径 0.15 → ≥0.53）
          standStep = 同排相邻两枚的间距（棋子 0.30 × 1.13）
          standPerRow = 每排几枚，超了换另一条内边（L 形），两排共 8 个座位 */
-      corner: { capW: 0.92, rowGap: 0.30, standOff: 0.58, standStep: 0.34, standPerRow: 4 }
+      corner: { capW: 0.92, rowGap: 0.30, standOff: 0.58, standStep: 0.38, standPerRow: 4 }
     }
   });
 
@@ -476,8 +538,8 @@
 
   function int(v) { return Math.trunc(Number(v) || 0); }
 
-  // houses 0~5 → { tier, count, key }（v1 单参调用保持可用，landmark 默认 0）
-  function modelsFor(houses, landmark, kind) {
+  // houses 0~5 → { tier, count, key }（v1 单参调用保持可用，landmark 默认 0，可选 district 返回对应街区 GLB）
+  function modelsFor(houses, landmark, kind, district) {
     var k = kind || 'property';
     var maxH = LEVEL_MAX[k] == null ? 5 : LEVEL_MAX[k];
     var h = Math.max(0, Math.min(maxH, int(houses)));
@@ -489,6 +551,11 @@
         out.tier = TIERS[Math.ceil(h / 2) - 1];          // 1,2→low  3,4→mid  5→hotel
         out.count = h % 2 === 1 ? 1 : 2;                 // 奇数→1 个，偶数→2 个（hotel 只有 5 → 1 个）
         out.key = 'house.' + out.tier;
+        var localKey = 'district.' + district + '.' + h;
+        if (district && REGISTRY[localKey]) {
+          out.key = localKey;
+          out.count = 1;
+        }
       }
     } else if (h > 0) {
       /* 铁路 / 公用事业：等级 = 单元数量（扩能 / 扩容），不套房子三档 */
@@ -563,6 +630,22 @@
     });
   });
 
+  function listModelAssets() {
+    var out = [];
+    var seen = Object.create(null);
+    var keys = Object.keys(REGISTRY);
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (!(k.indexOf('district.') === 0 || k.indexOf('token.') === 0)) continue;
+      var d = REGISTRY[k];
+      if (!d || !d.src) continue;
+      if (!/\.glb($|\?)/i.test(d.src)) continue;
+      var norm = String(d.src).replace(/^\.\//, '').replace(/^assets\//, '');
+      if (!seen[norm]) { seen[norm] = true; out.push(norm); }
+    }
+    return out;
+  }
+
   return {
     TIERS: TIERS,
     LEVEL_MAX: LEVEL_MAX,
@@ -572,6 +655,7 @@
     Models: { get: get, register: register, partsOf: partsOf },
     modelsFor: modelsFor,
     crownLayers: crownLayers,
-    diceLayout: diceLayout
+    diceLayout: diceLayout,
+    listModelAssets: listModelAssets
   };
 });
