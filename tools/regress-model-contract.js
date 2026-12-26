@@ -1,7 +1,10 @@
 /* 契约回归（v2：houses=旅馆 / landmark=独立冠层 / 铁路公用=扩能单元）
- * 跑法：node .workbuddy/sim/regress-model-contract.js
- * 目录被 .gitignore 忽略，属本机验收脚本，不进版本库。
+ * node tools/regress-model-contract.js [--release-root 解包后的项目根目录]
  */
+const args = process.argv.slice(2);
+if (args.length && (args.length !== 2 || args[0] !== '--release-root' || !args[1].trim())) {
+  throw new Error('用法: node tools/regress-model-contract.js [--release-root DIR]');
+}
 const assert = require('assert');
 const M = require('../docs/model-contract.js');
 
@@ -543,7 +546,7 @@ ok('docs 与 public 两份契约字节级一致（防止只改一份）', () => 
 });
 
 // 9) 50 个 GLB 资产单一清单与统一资产根入口检查
-ok('50 个 GLB 资产清单与磁盘文件一一对应，且全部走 glb-assets 统一解析', () => {
+ok('50 个 GLB 资产清单唯一，且全部走 glb-assets 统一解析', () => {
   const fs = require('fs'), path = require('path');
   const b3dDir = path.join(__dirname, '../public/board3d');
   const modelAssets = M.listModelAssets();
@@ -560,22 +563,37 @@ ok('50 个 GLB 资产清单与磁盘文件一一对应，且全部走 glb-assets
   const manifest = [...new Set([mBody[1], ...modelAssets, ...facIds])].sort();
   assert.strictEqual(manifest.length, 50, `总清单应为 50 个唯一 GLB，实得 ${manifest.length}`);
 
-  const assetsRoot = path.join(b3dDir, 'assets');
+  const release = args.length > 0;
+  const root = release ? path.resolve(args[1]) : path.join(b3dDir, 'assets');
+  const expected = release ? manifest.map(f => 'public/board3d/assets/' + f) : manifest;
   const disk = [];
-  if (fs.existsSync(assetsRoot)) {
+  if (fs.existsSync(root)) {
     (function walk(dir) {
       for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
         const full = path.join(dir, ent.name);
         if (ent.isDirectory()) walk(full);
-        else if (/\.glb$/i.test(ent.name)) disk.push(path.relative(assetsRoot, full).replace(/\\/g, '/'));
+        else if (/\.glb$/i.test(ent.name)) disk.push(path.relative(root, full).replace(/\\/g, '/'));
       }
-    })(assetsRoot);
+    })(root);
   }
   disk.sort();
-  if (disk.length === 0) {
-    assert.strictEqual(manifest.length, 50, '无本地 .glb 时仍须校验 50 条清单');
+  if (!release && !disk.length) {
+    console.warn('未找到本地 GLB，跳过磁盘比对。');
   } else {
-    assert.deepStrictEqual(manifest, disk, '清单与磁盘 assets/*.glb 不完全一致');
+    const errors = [];
+    for (const file of expected) {
+      if (!disk.includes(file)) {
+        errors.push('缺少 ' + file);
+      } else if (release) {
+        const data = fs.readFileSync(path.join(root, file));
+        if (data.length < 20 || data.toString('ascii', 0, 4) !== 'glTF' ||
+            data.readUInt32LE(4) !== 2 || data.readUInt32LE(8) !== data.length) {
+          errors.push('GLB 文件头或长度异常 ' + file);
+        }
+      }
+    }
+    for (const file of disk) if (!expected.includes(file)) errors.push('多余 ' + file);
+    if (errors.length) throw new Error(root + '\n' + errors.join('\n'));
   }
 
   const glbHelpersSrc = fs.readFileSync(path.join(b3dDir, 'glb-assets.js'), 'utf8');
@@ -593,3 +611,5 @@ ok('50 个 GLB 资产清单与磁盘文件一一对应，且全部走 glb-assets
 });
 
 console.log(`\nregress-model-contract: ${n} 项全部通过`);
+console.log(args.length ? '发布目录 GLB 清单与文件头检查通过 50/50' :
+  '仅契约回归，未验证发布目录。发布前请加 --release-root DIR');

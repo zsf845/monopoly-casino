@@ -33,6 +33,11 @@ import { loadBoardBody, BOARD_BODY_ASSET } from './board-body.js?v=32';
 import { createFacilityLayer, shadeFacility, FACILITY_ASSETS } from './facility-assets.js?v=32';
 import { createCitySky } from './city-sky.js';
 
+let hostVisible = true;
+function canRender() {
+  return hostVisible && !(typeof document !== 'undefined' && document.hidden);
+}
+
 const SERVER_HOP_MS = (typeof window !== 'undefined' && Number(window.MP_HOP_MS) > 0) ? Number(window.MP_HOP_MS) : 165;
 
 const M = globalThis.MP3DModels;
@@ -628,7 +633,7 @@ function growRun() {
   draw();
   GROW.t0 = performance.now();
   const step = (ts) => {
-    const t = Math.min(1, (performance.now() - GROW.t0) / GROW_MS);
+    const t = !canRender() ? 1 : Math.min(1, (performance.now() - GROW.t0) / GROW_MS);
     const e = 1 - Math.pow(1 - t, 3);                       // ease-out：起手快、落地稳
     GROW.items.forEach((it) => growWrite(it, Math.max(0.001, e)));
     GROW.items.forEach((it) => { it.mesh.instanceMatrix.needsUpdate = true; });
@@ -1096,7 +1101,7 @@ function turnIntro() {
   const t0 = performance.now();
   if (turnRaf) cancelAnimationFrame(turnRaf);
   const step = (ts) => {
-    const t = Math.min(1, (performance.now() - t0) / 600);
+    const t = !canRender() ? 1 : Math.min(1, (performance.now() - t0) / 600);
     const e = 1 - Math.pow(1 - t, 3);
     turnRing.scale.setScalar(1.45 - 0.45 * e);
     turnRing.material.opacity = 0.1 + 0.75 * e;
@@ -1206,7 +1211,7 @@ function rebuildAll() {
   /* 有动画在跑就别再插一帧同步渲染：那一帧 rAF 本来就会画（而且 state 常常正好落在
      运镜 / 走格中间），两帧挤进同一个 vsync 就是一次掉帧。手机上读作「切镜头卡一下」。 */
   if ((camUp && CAM.raf) || TOK.raf || turnRaf || GROW.raf) requestRender();
-  else { applyCam(); renderer.render(scene, cam); stat(); }
+  else if (canRender()) { applyCam(); renderer.render(scene, cam); stat(); }
 }
 
 buildHouses();
@@ -1236,7 +1241,7 @@ function relayout() {
   buildPick();             // 地块 / 楼体尺寸跟着重排，拾取盒必须一起重建
   growRun();               // changed 为空（签名没变）→ 只同步签名，不播动画
   renderer.shadowMap.needsUpdate = true;
-  applyCam(); renderer.render(scene, cam); stat();
+  if (canRender()) { applyCam(); renderer.render(scene, cam); stat(); }
 }
 
 /* ============================================================
@@ -1840,7 +1845,7 @@ function idleTargetFps() {
   return isTouchDevice() ? 30 : 60;
 }
 function isIdleBreathingActive() {
-  return TOK.mode === 'rigged' && !(typeof document !== 'undefined' && document.hidden);
+  return TOK.mode === 'rigged' && canRender();
 }
 function isFullRateActive() {
   if (TOK.move.size > 0) return true;
@@ -2444,7 +2449,6 @@ function tokenTick(ts, dtMs) {
 
 function tokenLoop(ts) {
   TOK.raf = 0;
-  if (typeof document !== 'undefined' && document.hidden) { TOK.last = 0; return; }
   if (!tokenNeedsTick()) { TOK.last = 0; return; }
   const now = (typeof ts === 'number' && ts > 0) ? ts : performance.now();
   const fullRate = isFullRateActive();
@@ -2505,9 +2509,9 @@ function tokenFinish() {
 }
 
 function tokenNeedsTick() {
+  if (!canRender()) return false;
   if (TOK.move.size) return true;
   if (!TOK_ACTORS.size || !TOK.seats.length) return false;
-  if (typeof document !== 'undefined' && document.hidden) return false;
   return true;
 }
 
@@ -2525,16 +2529,25 @@ function tokenKick() {
   TOK.raf = requestAnimationFrame(tokenLoop);
 }
 
+// 宿主切回 2D 和标签页切后台独立控制，任一隐藏都不能唤醒渲染。
+function setVisible(on) {
+  hostVisible = on;
+  TOK.last = 0;
+  if (!canRender()) {
+    if (TOK.raf) { cancelAnimationFrame(TOK.raf); TOK.raf = 0; }
+    if (CAM.raf) { cancelAnimationFrame(CAM.raf); CAM.raf = 0; }
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    tokenFinish();
+    return;
+  }
+  if (resumeQuality) { resumeQuality(); resumeQuality = null; }
+  tokenKick();
+  camKick();
+  requestRender();
+}
+
 if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-      if (TOK.raf) { cancelAnimationFrame(TOK.raf); TOK.raf = 0; }
-      TOK.last = 0;
-    } else {
-      TOK.last = 0;
-      tokenKick();
-    }
-  });
+  document.addEventListener('visibilitychange', () => setVisible(hostVisible));
 }
 
 function trackFacing(pos, desc) {
@@ -2576,7 +2589,7 @@ function createMoveMotion(pathGeo, idx, startYaw, toPos, step, t0, offset, isRig
 
 /* ---------- 5.4c 服务端 fx 流驱动（v2.9） ---------- */
 function applyFx(p) {
-  if (!p || !p.type) return;
+  if (!canRender() || !p || !p.type) return;
   if (p.type === 'dice') {
     const v = Array.isArray(p.values) ? p.values : [];
     if (v.length < 2) return;
@@ -3029,7 +3042,7 @@ function buildTokens() {
       writeSeat(k, TOK.cur.get(pid) || end);
       return;
     }
-    if (!cur) {                                   // 首次出现：直接落位并面朝行进方向
+    if (!cur || !canRender()) {                   // 首次出现：直接落位并面朝行进方向
       TOK.move.delete(pid);
       TOK.yaw.set(pid, defaultYaw);
       end.yaw = defaultYaw;
@@ -3428,7 +3441,7 @@ function rollDice3D(a, b) {
   const spin = dieObjs.map((_, i) => new T.Vector3(0.7 - i * 0.3, 1, 0.4 + i * 0.4).normalize());
   function step() {
     if (id !== dieAnimId) return;
-    const k = Math.min(1, (performance.now() - t0) / ms);
+    const k = !canRender() ? 1 : Math.min(1, (performance.now() - t0) / ms);
     const e = 1 - Math.pow(1 - k, 3);        // easeOutCubic：先快后慢，像骰子落定
     dieObjs.forEach((d, i) => {
       const q = from[i].clone().slerp(to[i], e);
@@ -3546,6 +3559,7 @@ let raf = 0;
 let drawTs = -1;
 let drawCount = 0;
 function draw(ts) {
+  if (!canRender()) return;
   if (ts != null) {                                // 带时间戳 = 来自 rAF，按帧去重
     if (ts === drawTs) return;
     drawTs = ts;
@@ -3559,7 +3573,7 @@ function draw(ts) {
   if (window.__FPS_MARK) window.__FPS_MARK();     // ?fps=1 时统计真正画出的帧
 }
 function requestRender() {
-  if (!raf) raf = requestAnimationFrame((ts) => { raf = 0; draw(ts); });
+  if (canRender() && !raf) raf = requestAnimationFrame((ts) => { raf = 0; draw(ts); });
 }
 
 /* ---------- 交互 ---------- */
@@ -4145,7 +4159,7 @@ function camTick(ts) {
 }
 
 function camKick() {
-  if (CAM.raf) return;
+  if (!canRender() || CAM.raf) return;
   if (TOK.move.size) return;                  // tokenLoop 会带
   if (typeof requestAnimationFrame !== 'function') return;
   /* 第一帧按真实间隔推进：以前一律按 16ms 假设，设备卡一下（首帧 40ms）就会
@@ -4400,12 +4414,14 @@ function setQuality(level) {
   draw();
 }
 
+let resumeQuality = null;
 function autoQuality() {
   if (/[?&]q=high/.test(location.search)) return;
   if (/[?&]q=low/.test(location.search)) { setQuality(2); return; }
   if (typeof requestAnimationFrame !== 'function') return;
   const gaps = []; let last = 0, n = 0;
   const step = () => {
+    if (!canRender()) { last = 0; resumeQuality = () => requestAnimationFrame(step); return; }
     n++;
     const now = performance.now();
     if (last) gaps.push(now - last);
@@ -4450,12 +4466,12 @@ stat();
 /* 测试口（headless 用，rAF 在无 BeginFrame 时不跑） */
 function poke() {
   renderer.shadowMap.needsUpdate = true;
-  applyCam(); renderer.render(scene, cam); stat();
+  if (canRender()) { applyCam(); renderer.render(scene, cam); stat(); }
 }
 
 function activeMixerCount() {
   if (!TOK_ACTORS.size) return 0;
-  if (typeof document !== 'undefined' && document.hidden) return 0;
+  if (!canRender()) return 0;
   return TOK_ACTORS.size;
 }
 
@@ -5087,8 +5103,9 @@ function startStage2Preload() {
   });
 }
 
-function mount(el) {
+function mount(el, visible = true) {
   if (!el) return null;
+  setVisible(visible);
   mountEl = el;
   if (canvas.parentNode !== el) el.appendChild(canvas);
   canvas.style.display = 'block';
@@ -5112,6 +5129,7 @@ function mount(el) {
 }
 
 function unmount() {
+  setVisible(false);
   if (mountRO) { mountRO.disconnect(); mountRO = null; }
   if (LOAD_UI.hideTimer) { clearTimeout(LOAD_UI.hideTimer); LOAD_UI.hideTimer = 0; }
   if (LOAD_UI.el && LOAD_UI.el.parentNode) LOAD_UI.el.parentNode.removeChild(LOAD_UI.el);
@@ -5144,7 +5162,7 @@ function syncDice(s) {
 let lastStateJson = '';
 
 const B3D = {
-  mount, unmount, resize, syncDice, applyFx,
+  mount, unmount, resize, setVisible, syncDice, applyFx,
   bodyStatus: () => bodyStatus, retryBody: ensureBoardBody,
   facilitiesInfo: facilities.info, retryFacilities,
   districtInfo,

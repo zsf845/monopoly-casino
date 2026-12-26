@@ -2,7 +2,7 @@
 
 > 给在 `feat/3d-board` 分支上开发 3D 的协作者。分支、PR、权限、提交格式见仓库根目录的 `CONTRIBUTING.md`；验证脚本怎么跑见 `tools/README.md`。本文只讲 3D 这部分代码怎么改。
 
-> **模型来源**：允许外部 3D 建模。线上和本机默认都读发布包里的同源 `./assets/`。COS（`https://monopoly-1553563319.cos.ap-guangzhou.myqcloud.com/assets/`）只是备用，`?assetBase=cos`、`setAssetBase('cos')` 或 `window.__MP_ASSET_BASE='cos'` 才启用，失败可回退本地。这 50 个生产 `.glb` 仍然不进 Git（`.gitignore` 保持 `public/board3d/assets/**/*.glb`），但必须留在磁盘 `public/board3d/assets/`。WorkBuddy 打包不看 gitignore，发布时会把它们打进包。不要把仓库根的 `assets/`（高模源）和 `tmp/` 打进发布包。
+> **模型来源**：允许外部 3D 建模。线上和本机默认都读发布包里的同源 `./assets/`。COS（`https://monopoly-1553563319.cos.ap-guangzhou.myqcloud.com/assets/`）只是备用，`?assetBase=cos`、`setAssetBase('cos')` 或 `window.__MP_ASSET_BASE='cos'` 才启用，失败可回退本地。这 50 个生产 `.glb` 仍然不进 Git（`.gitignore` 保持 `public/board3d/assets/**/*.glb`），但必须留在磁盘 `public/board3d/assets/`。发布前按第 7 节检查解包目录。不要把仓库根的 `assets/`（高模源）和 `tmp/` 打进发布包。
 
 ## 1. 三条硬要求
 
@@ -78,7 +78,7 @@ public/app.js         2D 主页面，通过 🌐 按钮把 3D 挂进同一局
 性能上的三个支柱，改渲染代码时不要破坏：
 
 - **合批**：同几何体 + 同材质的物体放进一个 `InstancedMesh`，一个桶一个 drawcall。新增物体优先并入已有的桶。
-- **按需渲染**：画面静止时停帧，靠事件唤醒，不常驻 rAF。
+- **按需渲染**：可见角色的 idle 呼吸属于动画。切回 2D 或标签页隐藏时停帧，恢复后按最新快照绘制。
 - **自动降画质**：持续帧率低时逐级降低像素比和阴影精度。
 
 ## 5. 必须守住的约定
@@ -86,7 +86,7 @@ public/app.js         2D 主页面，通过 🌐 按钮把 3D 挂进同一局
 - **3D 只读。** 渲染层只吃服务端快照（`B3D.setState(state)`），不自己造字段，不写游戏规则。点击地块只是回调给页面，指令仍由 2D 侧发出。
 - **`houses` 和 `landmark` 是两个独立维度。** `houses` 5 是旅馆，不是地标；地标每层 ×2，独立叠在楼顶。
 - **棋盘数据有两份。** `view3d.js` 第 1 节手写的 40 格 `BOARD` 必须和 `src/board.js` 逐格一致，改棋盘要两边一起改。
-- **外部 3D 建模允许。** GLB 由美术产出。线上默认读发布包里的同源 `./assets/`。COS（`COS_ASSET_BASE`）只是备用，`?assetBase=cos` 才启用。这 50 个生产 `.glb` 不进 Git（`.gitignore` 为 `public/board3d/assets/**/*.glb`），但必须留在磁盘 `public/board3d/assets/`：WorkBuddy 打包不看 gitignore，发布时会把它们打进包。不要把仓库根的 `assets/`（高模源）和 `tmp/` 打进发布包。解码仍用仓库内 `vendor/GLTFLoader.js` + `DRACOLoader.js` + `SkeletonUtils.js` + `vendor/draco/`，全局只加载一次并共享几何 / 材质。不要把密钥或临时同步脚本写进仓库。棋盘画布贴图仍用代码生成。
+- **外部 3D 建模允许。** GLB 由美术产出。线上默认读发布包里的同源 `./assets/`。COS（`COS_ASSET_BASE`）只是备用，`?assetBase=cos` 才启用。这 50 个生产 `.glb` 不进 Git（`.gitignore` 为 `public/board3d/assets/**/*.glb`），但必须留在磁盘 `public/board3d/assets/`：发布前按第 7 节检查解包目录。不要把仓库根的 `assets/`（高模源）和 `tmp/` 打进发布包。解码仍用仓库内 `vendor/GLTFLoader.js` + `DRACOLoader.js` + `SkeletonUtils.js` + `vendor/draco/`，全局只加载一次并共享几何 / 材质。不要把密钥或临时同步脚本写进仓库。棋盘画布贴图仍用代码生成。
 - **改了 `view3d.js` 或 `model-contract.js` 要涨版本号。** 页面靠地址后的 `?v=` 刷新缓存，两处都要改：`public/board3d/index.html` 和 `public/app.js`（`ensure3D` 里那两行）。
 - **调试口 `window.__MPB` 不要删。** 无头验收脚本都靠它读渲染数据。
 
@@ -109,7 +109,18 @@ public/app.js         2D 主页面，通过 🌐 按钮把 3D 挂进同一局
 ```bash
 npm install && npm start            # 本地起服务
 node tools/regress-model-contract.js   # 契约回归，改契约后必跑
+node tools/regress-board-motion.js     # Node 22+，本地测试服 PORT=3000、独立 Chrome CDP_PORT=9334，可设 TOUCH=1
 ```
+
+契约回归可在没有 GLB 的源码检出中运行，不能作为发布放行依据。打包时从本地生产目录补齐同源的 `public/board3d/assets/`，保留相对路径，排除根目录 `assets/`、`tmp/`。Git 归档不含模型，显式启用的 COS 备用也不能代替包内文件。
+
+用当前版本源码中的脚本检查 **实际发布包解压后的项目根目录**（含 `public/`）：
+
+```bash
+node tools/regress-model-contract.js --release-root /path/to/unpacked
+```
+
+缺件、多余 GLB 或文件头和长度异常均非零退出。通过后从解包目录启动服务，默认同源访问两处入口，检查 `__MPB.preloadInfo()` 为 ready 且缓存 50 件。清单检查不验证解码或线上部署。
 
 手动过一遍，两处都要看：
 

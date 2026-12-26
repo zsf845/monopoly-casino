@@ -588,8 +588,8 @@ async function ensure3D() {
   if (!v3Loading) {
     v3Loading = (async () => {
       await loadScriptOnce('/board3d/model-contract.js?v=35');     // 引擎依赖契约（globalThis.MP3DModels）
-      V3 = await import('/board3d/view3d.js?v=32');
-      V3.B3D.mount(document.getElementById('board3dView'));
+      V3 = await import('/board3d/view3d.js?v=33');
+      V3.B3D.mount(document.getElementById('board3dView'), board3dOn);
       V3.B3D.setMe(myId);        // 镜头只服务本地玩家：别人回合不切视角
       /* 3D 里点地块 → 直接走 2D 的 clickTile：买地 / 盖房 / 抵押 / 游乐场进桌
          全套逻辑都在这一个函数里（含 CASINO_TILE 的牌桌特例），一行都不用重写。
@@ -609,14 +609,16 @@ async function setBoard3D(on) {
   $('#btnCam').classList.toggle('hidden', !on);
   board3dOn = on;
   if (!on) {
-    if (V3) V3.B3D.setFollow(false);
+    if (V3) { V3.B3D.setVisible(false); V3.B3D.setFollow(false); }
     return;
   }
   try {
     const mod = await ensure3D();
+    if (!board3dOn) return;
     mod.B3D.setMe(myId);                 // myId 可能比模块晚到，每次进场都补一次
     mod.B3D.setFollow(camFollow);        // 先开跟随再喂 state，进场那一下就会看向当前玩家
     if (S && S.phase && S.phase !== 'lobby') { mod.B3D.setState(S); mod.B3D.syncDice(S); }
+    mod.B3D.setVisible(true);
     mod.B3D.resize();
   } catch (e) {
     toast('3D 视图加载失败：' + (e.message || e), 'warn');
@@ -1096,7 +1098,7 @@ function positionTokens() {
   });
 }
 
-async function animateMove(playerId, path, teleport) {
+async function animateMove(playerId, path, teleport, stepMs) {
   animating.add(playerId);
   const e = tokenEls[playerId];
   if (e) e.classList.add('moving');
@@ -1109,7 +1111,7 @@ async function animateMove(playerId, path, teleport) {
       vpos[playerId] = idx;
       positionTokens();
       sfx.hop();
-      await sleep(HOP_MS);
+      await sleep(Number.isFinite(stepMs) && stepMs > 0 ? stepMs : HOP_MS);
     }
   }
   if (e) e.classList.remove('moving');
@@ -7167,7 +7169,7 @@ socket.on('fx', async (p) => {
       await rollDiceAnim(p.values);
       break;
     case 'move':
-      await animateMove(p.playerId, p.path, p.teleport);
+      await animateMove(p.playerId, p.path, p.teleport, p.stepMs);
       break;
     case 'money':
       floatMoney(p.playerId, p.amount);
