@@ -26,11 +26,11 @@ import {
   getGlbCacheStats,
   estimateGlbBytes,
   collectAllGlbAssets
-} from './glb-assets.js?v=32';
+} from './glb-assets.js?v=36';
 import * as SkeletonUtils from './vendor/SkeletonUtils.js';
-import { districtAsset, retainDistrictAssets, districtInfo } from './district-assets.js?v=32';
-import { loadBoardBody, BOARD_BODY_ASSET } from './board-body.js?v=32';
-import { createFacilityLayer, shadeFacility, FACILITY_ASSETS } from './facility-assets.js?v=32';
+import { districtAsset, retainDistrictAssets, districtInfo } from './district-assets.js?v=36';
+import { loadBoardBody, BOARD_BODY_ASSET } from './board-body.js?v=36';
+import { createFacilityLayer, shadeFacility, FACILITY_ASSETS } from './facility-assets.js?v=36';
 import { createCitySky } from './city-sky.js';
 
 let hostVisible = true;
@@ -42,6 +42,11 @@ const SERVER_HOP_MS = (typeof window !== 'undefined' && Number(window.MP_HOP_MS)
 
 const M = globalThis.MP3DModels;
 if (!M) throw new Error('model-contract.js 未加载（view3d.js 之前要先引 model-contract.js）');
+const SKY_REQUESTED = new URLSearchParams(location.search).get('board') === 'sky';
+let skyBoard = null, skyFault = '';
+const useSky = () => SKY_REQUESTED && !skyFault && !editingLayout;
+const hasSky = () => !!skyBoard && useSky();
+const maxDPR = SKY_REQUESTED ? 2 : 3;
 
 /* ============================================================
    1. 真实棋盘数据（与 2D src/board.js 逐格一致）
@@ -293,7 +298,7 @@ try {
      · 上限 3 → 缓冲 1125×2112，牌面 62.7px，1:1 落到物理像素，字的外形能认出来。
    桌面（dpr 1~2）不受影响 —— min() 取的就是原值，1.0 的软放大一直成立。
    代价是像素量 1.06M → 2.38M（2.25×），所以降档保底同步抬到 1.5（见 setQuality）。 */
-renderer.setPixelRatio(Math.min(devicePixelRatio, 3));
+renderer.setPixelRatio(Math.min(devicePixelRatio, maxDPR));
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = T.PCFSoftShadowMap;
 renderer.shadowMap.autoUpdate = false;          // 静态场景：只烘一次
@@ -312,7 +317,8 @@ const skyDome = createCitySky();
 scene.add(skyDome);
 
 /* 暗夜人物柔和补光：保持深色底影但让脸部下颌、五官和服饰在暗夜街道上清晰立体，不过曝泛白 */
-scene.add(new T.HemisphereLight(0xc8dcff, 0x2e2636, 0.92));
+const hemi = new T.HemisphereLight(0xc8dcff, 0x2e2636, 0.92);
+scene.add(hemi);
 
 const dir = new T.DirectionalLight(0xfff3dc, 2.5);
 dir.position.set(-8, 15, 10);
@@ -336,7 +342,7 @@ const warmFill = new T.DirectionalLight(0xffe6cf, 0.58);
 warmFill.position.set(7, 5, 9);
 scene.add(warmFill);
 
-const cam = new T.PerspectiveCamera(66, 1, 0.1, 140);
+const cam = new T.PerspectiveCamera(SKY_REQUESTED ? 25 : 66, 1, 0.1, 140);
 
 /* ============================================================
    4. 静态底座 / 桌台（程序化兜底与可编辑布局放入 legacyBody）
@@ -436,9 +442,15 @@ function nameTexture() {
 
   tiles.forEach((t, k) => {
     const x0 = (k % COLS) * CELL_W, y0 = Math.floor(k / COLS) * CELL_H;
-    const base = t.data.g ? GROUPS[t.data.g] : BAND_NEUTRAL;
+    const base = hasSky() ? (skyBoard.colors[t.data.g] || '#1d345d')
+      : t.data.g ? GROUPS[t.data.g] : BAND_NEUTRAL;
     g.fillStyle = base;
     g.fillRect(x0, y0, CELL_W, CELL_H);
+    if (hasSky()) {
+      g.strokeStyle = '#ffd98a';
+      g.lineWidth = 4;
+      g.strokeRect(x0 + 3, y0 + 3, CELL_W - 6, CELL_H - 6);
+    }
 
     const c = new T.Color(base);
     const lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
@@ -450,7 +462,7 @@ function nameTexture() {
     const longLen = Math.max(t.name.w, t.name.d);
     const sx = BAND_W / longLen;
 
-    let fs = FONT_SIZE;
+    let fs = hasSky() ? 66 : FONT_SIZE;
     g.textAlign = 'center';
     g.textBaseline = 'middle';
     do { fs -= 2; g.font = `700 ${fs}px ${FONT}`; }
@@ -476,9 +488,9 @@ function nameTexture() {
 let nameMesh = null;
 
 function buildNames() {
-  if (!legacyBody.visible) return;
+  if (!legacyBody.visible && !hasSky()) return;
   if (nameMesh) {
-    legacyBody.remove(nameMesh);
+    nameMesh.removeFromParent();
     nameMesh.geometry.dispose();
     nameMesh.material.map.dispose();
     nameMesh.material.dispose();
@@ -522,9 +534,37 @@ function buildNames() {
 
   /* 不透明：底色已经烧进图集，和色带盒的顶面完全重合 → 不做透明排序，也不吃光照 */
   nameMesh = new T.Mesh(geo, new T.MeshBasicMaterial({ map: tex }));
-  legacyBody.add(nameMesh);
+  nameMesh.name = 'tile-names';
+  if (hasSky()) {
+    nameMesh.material.toneMapped = false;
+    nameMesh.renderOrder = 8;
+    nameMesh.userData.orientation = 0;
+  }
+  (hasSky() ? skyBoard.board : legacyBody).add(nameMesh);
 }
 buildNames();
+
+// 全景阶段优先显示地名，低角度看街道时仍遵守真实遮挡。
+// 仅在读字方向跨过临界角时对调 UV，不重建图集、不逐帧分配对象。
+const NAME_SIDE = { S: 1, W: 2, N: 4, E: 8 };
+function orientSkyNames() {
+  nameMesh.material.depthTest = view.el < .84 || view.d < 17;
+  const c = Math.cos(view.az), s = Math.sin(view.az);
+  const facing = (c > .4 ? 4 : c < -.4 ? 1 : 0) | (s > .4 ? 2 : s < -.4 ? 8 : 0);
+  const changed = nameMesh.userData.orientation ^ facing;
+  if (!changed) return;
+  const uv = nameMesh.geometry.attributes.uv;
+  for (const t of tiles) {
+    if (!(changed & NAME_SIDE[t.side])) continue;
+    for (let i = t.i * 4; i < t.i * 4 + 2; i++) {
+      const u = uv.getX(i), v = uv.getY(i);
+      uv.setXY(i, uv.getX(i + 2), uv.getY(i + 2));
+      uv.setXY(i + 2, u, v);
+    }
+  }
+  uv.needsUpdate = true;
+  nameMesh.userData.orientation = facing;
+}
 
 /* --- 5.2 建筑 / 地标冠层 / 归属条：三个独立维度，各自合批 ---
    维度一 houses   → 建筑体量（地段 GLB / 占位体；铁路/公用是设施或 station 扩能单元）
@@ -647,12 +687,16 @@ function growRun() {
 
 function buildingState(t) {
   const c = cellOf(t.i);
-  return M.modelsFor(c.houses, c.landmark, tileKind(t), t.data.g);
+  const st = M.modelsFor(c.houses, c.landmark, tileKind(t), t.data.g);
+  // 只替换地产模型键。保留原来的户数、地标、铁路与公用设施扩能规则。
+  if (useSky() && t.data.g && st.count) st.key = 'sky.B0' + st.key.slice(-1);
+  return st;
 }
 
 function visibleBuilding(st) {
   if (!st.key) return null;
   const desc = M.Models.get(st.key);
+  if (st.key.startsWith('sky.')) return hasSky() ? desc : M.Models.get('house', st.tier);
   return desc.src && !districtAsset(desc, refreshBoardArt, districtAnisotropy)
     ? M.Models.get('house', st.tier) : desc;
 }
@@ -708,7 +752,7 @@ function buildHouses() {
   for (const t of tiles) {
     const key = buildingState(t).key;
     const src = key && M.Models.get(key).src;
-    if (src) requested.add(src);
+    if (src && !useSky()) requested.add(src);
   }
   retainDistrictAssets(requested);
 
@@ -742,7 +786,8 @@ function buildHouses() {
   if (capacityMesh.instanceColor) capacityMesh.instanceColor.needsUpdate = true;
 
   for (const [desc, slots] of buckets) {
-    const art = desc.src && districtAsset(desc, refreshBoardArt, districtAnisotropy);
+    const art = desc.src && (hasSky() ? skyBoard.houses.get(desc.key)
+      : districtAsset(desc, refreshBoardArt, districtAnisotropy));
     const parts = art ? [{ pos: [0, 0, 0], color: '#ffffff' }] : M.Models.partsOf(desc);
     for (const part of parts) {
       const mesh = new T.InstancedMesh(art ? art.geometry : partGeo(part), art ? art.material : instMat(), slots.length);
@@ -765,7 +810,7 @@ function buildHouses() {
         mesh.setMatrixAt(k, mtx);
         if (grow) growAdd(mesh, k, gx, y1, gz, 1, 1, 1, yaw);
         col.set(part.color === 'self' ? '#ffffff' : part.color);
-        if (art) {
+        if (art && !hasSky()) {
           const light = Math.max(0, Math.min(1, 0.5 + 0.060 * gx - 0.023 * gz));
           col.r *= 0.80 + 0.16 * light;
           col.g *= 0.96 - 0.15 * light;
@@ -867,7 +912,7 @@ function ownerGeo(size) {
 
 function syncOwner() {
   const d = M.Models.get('owner') || {};
-  const size = Math.max(0.05, Math.min(1.2, Number(d.size) || 0.46));
+  const size = Math.max(0.05, Math.min(useSky() ? .34 : 1.2, Number(d.size) || 0.46));
   const clr = Math.max(0, Number(d.clearance) || 0);
   const want = Math.max(0, Math.min(89, Number(d.tilt) || 65));
   /* 牌顶边（TILE_TOP+BAND_H）到「底座顶面 + 净空」之间还剩多少垂直余量 */
@@ -947,6 +992,7 @@ function buildOwners() {
       p.set(br.horiz ? t.cx : br.cx + out * BAND_D / 2,
             TILE_TOP + BAND_H,
             br.horiz ? br.cz + out * BAND_D / 2 : t.cz);
+      if (useSky() && t.data.g) p[br.horiz ? 'x' : 'z'] += .30;
       qYaw.setFromAxisAngle(YAXIS, yawOf(t.side));
       q.copy(qYaw).multiply(qTilt);      // 先按边转向，再绕局部 X 倾斜 65°
       mtx.compose(p, q, one);
@@ -1418,10 +1464,18 @@ const TOK_ROLES = new Map();       // pid -> 'token.doujie' | 'token.naiwa'
 let mountEl = null, mountRO = null, mounted = false;
 const LOAD_UI = { el: null, txt: null, bar: null, hideTimer: 0 };
 
-const ASSET_MANIFEST = collectAllGlbAssets(M, {
+const DEFAULT_MANIFEST = collectAllGlbAssets(M, {
   boardAsset: BOARD_BODY_ASSET,
   facilityAssets: FACILITY_ASSETS
 });
+let ASSET_MANIFEST = DEFAULT_MANIFEST;
+if (SKY_REQUESTED) {
+  const { tokens, facilities } = DEFAULT_MANIFEST;
+  const board = M.skyStreetAssets().map(d => d.src);
+  ASSET_MANIFEST = { board, tokens, facilities, districts: [], all: [...board, ...tokens, ...facilities] };
+}
+// 在异步导入前固定 20 件天街 + 2 名角色。回退时不把临时新增的原版模型并入分母。
+const SKY_CORE = SKY_REQUESTED ? new Set([...ASSET_MANIFEST.board, ...ASSET_MANIFEST.tokens]) : null;
 
 const PRELOAD = {
   phase: 'idle',          // 'idle' | 'stage1' | 'stage2' | 'ready'
@@ -1465,7 +1519,7 @@ function ensurePreloadUI() {
     head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px;';
     const title = document.createElement('div');
     title.style.cssText = 'font-size:15px;font-weight:700;color:#f8fafc;letter-spacing:.2px;';
-    title.textContent = '🎲 正在载入 3D 夜景棋盘';
+    title.textContent = SKY_REQUESTED ? '🎲 正在载入浮岛天街' : '🎲 正在载入 3D 夜景棋盘';
     const badge = document.createElement('span');
     badge.id = 'b3dPreloadBadge';
     badge.style.cssText =
@@ -1518,7 +1572,7 @@ function ensurePreloadUI() {
     card.appendChild(skip);
     ov.appendChild(card);
 
-    PRELOAD.ui = { ov, badge, pctEl, bytesEl, bar, stage, skip };
+    PRELOAD.ui = { ov, title, badge, pctEl, bytesEl, bar, stage, skip };
   }
   if (PRELOAD.ui.ov.parentNode !== mountEl) mountEl.appendChild(PRELOAD.ui.ov);
   return PRELOAD.ui;
@@ -1526,20 +1580,35 @@ function ensurePreloadUI() {
 
 function getStage1Agg() {
   let loaded = 0, total = 0, done = 0, failed = 0, retrying = 0, usedFallback = false;
+  let coreReady = 0;
   const items = [];
   for (const it of PRELOAD.stage1Map.values()) {
     loaded += Math.max(0, it.loadedBytes || 0);
     total += Math.max(it.loadedBytes || 0, it.totalBytes || 0, 1);
     if (it.done) done++;
+    if (it.done && !it.failed && SKY_CORE?.has(it.key)) coreReady++;
     if (it.failed) failed++;
     if (it.retrying) retrying++;
     if (it.usedFallback) usedFallback = true;
     items.push({ key: it.key, done: it.done, failed: it.failed, loadedBytes: it.loadedBytes, totalBytes: it.totalBytes });
   }
-  const count = PRELOAD.stage1Map.size;
-  let pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
-  if (count > 0 && done === count && failed === 0) pct = 100;
-  else pct = Math.max(0, Math.min(99, pct));
+  // 动态模块尚未开始逐件注册时，界面与探针都先列出待加载的完整清单。
+  if (SKY_CORE && !skyFault) {
+    for (const key of SKY_CORE) {
+      if (!PRELOAD.stage1Map.has(key)) items.push({ key, done: false, failed: false, loadedBytes: 0, totalBytes: 0 });
+    }
+  }
+  const count = items.length;
+  let pct;
+  if (SKY_CORE) {
+    // 每件解码完成计一步，组装或回退完成计最后一步。传输总字节的预估变化不影响百分比。
+    const settled = PRELOAD.stage1Done || (PRELOAD.skipped && bodyStatus !== 'loading' && done === count);
+    pct = settled ? 100 : Math.floor(100 * coreReady / (SKY_CORE.size + 1));
+  } else {
+    pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
+    if (count > 0 && done === count && failed === 0) pct = 100;
+    else pct = Math.max(0, Math.min(99, pct));
+  }
   return { count, done, failed, retrying, usedFallback, loaded, total, pct, items };
 }
 
@@ -1553,9 +1622,19 @@ function renderPreloadUI() {
   ui.ov.style.opacity = '1';
   ui.badge.textContent = agg.usedFallback ? `${baseInfo.label} · 已回退本地` : baseInfo.label;
   ui.pctEl.textContent = `${agg.pct}%`;
-  ui.bytesEl.textContent = `${fmtMB(agg.loaded)} MB / ${fmtMB(agg.total)} MB`;
+  ui.bytesEl.textContent = SKY_REQUESTED ? `已传输 ${fmtMB(agg.loaded)} MB`
+    : `${fmtMB(agg.loaded)} MB / ${fmtMB(agg.total)} MB`;
   ui.bar.style.width = `${agg.pct}%`;
-  if (agg.failed > 0) {
+  if (skyFault) {
+    ui.title.textContent = bodyStatus === 'error' ? '🎲 正在载入程序化棋盘' : '🎲 正在载入原版棋盘';
+    ui.stage.textContent = bodyStatus === 'error' ? '模型缺失，使用程序化棋盘' : '浮岛天街加载失败，切换原版棋盘';
+    ui.stage.style.color = '#fde68a';
+  } else if (SKY_REQUESTED && !agg.failed && agg.done === agg.count) {
+    ui.stage.textContent = PRELOAD.stage1Done ? '浮岛天街已就绪' : '正在组装浮岛天街';
+  } else if (SKY_REQUESTED && agg.failed > 0) {
+    ui.stage.textContent = '部分模型加载失败，正在准备备用模型';
+    ui.stage.style.color = '#fde68a';
+  } else if (agg.failed > 0) {
     ui.stage.textContent = `部分核心模型加载异常（已自动重试，已完成 ${agg.done - agg.failed}/${agg.count}），可点击下方按钮先行进入`;
     ui.stage.style.color = '#fca5a5';
   } else if (agg.retrying > 0) {
@@ -3331,7 +3410,8 @@ scene.add(diceGroup);
 const dieObjs = [];
 let DICE = null, TRAY = null, diceSig = '';
 
-const plazaFaceY = () => legacyBody.visible ? (TILE_TOP + SC.plaza.yOffset) : (0.767 - TRAY.yOffset - TRAY.deckY);
+const plazaFaceY = () => legacyBody.visible ? (TILE_TOP + SC.plaza.yOffset)
+  : ((hasSky() ? skyBoard.deck.y : 0.767) - TRAY.yOffset - TRAY.deckY);
 
 let dieAnimId = 0;
 let dieShadowTick = 0;
@@ -3363,6 +3443,7 @@ function layoutDice() {
 function buildDiceSet() {
   DICE = M.Models.get('dice');
   TRAY = M.Models.get('diceTray');
+  diceGroup.position.z = hasSky() ? skyBoard.deck.z : 0;
   const sig = JSON.stringify([DICE, TRAY, TILE_TOP, SC.plaza.yOffset, legacyBody.visible]);
   if (sig === diceSig && dieObjs.length) { layoutDice(); return; }
 
@@ -3464,7 +3545,7 @@ function rollDice3D(a, b) {
 /* ============================================================
    6. 自由镜头（球坐标，与 S1 同一套）
    ============================================================ */
-const LIM = { d: [4, 46], el: [0.14, 1.36] };
+const LIM = { d: [4, SKY_REQUESTED ? 98 : 46], el: [0.14, 1.36] };
 
 function presetView() {
   /* v2.7.3：默认视角改为「按舞台自适应铺满」。
@@ -3479,11 +3560,12 @@ function presetView() {
   return fitStage(w / h);
 }
 
-const FIT = { margin: 0.985, elMin: 0.55, elMax: 1.25 };
+const FIT = SKY_REQUESTED ? { margin: .97, elMin: 1.012, elMax: 1.046 }
+  : { margin: 0.985, elMin: 0.55, elMax: 1.25 };
 const FIT_HW = (W + 0.55) / 2;             // 底座半宽 6.325
 const FIT_PTS = (() => {                   // 棋盘包围盒 8 角（y 到 1.5 给地标/棋子留余量）
   const p = [];
-  for (const x of [-FIT_HW, FIT_HW]) for (const z of [-FIT_HW, FIT_HW]) for (const y of [0, 1.5]) p.push([x, y, z]);
+  for (const x of [-FIT_HW, FIT_HW]) for (const z of [-FIT_HW, FIT_HW]) for (const y of [SKY_REQUESTED ? -.45 : 0, 1.5]) p.push([x, y, z]);
   return p;
 })();
 
@@ -3533,6 +3615,7 @@ function fitStage(aspect) {
 let view = presetView();
 
 function applyCam() {
+  if (hasSky() && nameMesh) orientSkyNames();
   const ce = Math.cos(view.el);
   cam.position.set(
     view.tx + Math.sin(view.az) * ce * view.d,
@@ -3547,7 +3630,7 @@ function applyCam() {
 /* ---------- 自适应画质的状态 ----------
    声明放在 draw 之前：draw 在初始化阶段（resize / stat / 首帧）就会被调用，
    首帧就要读 QUALITY.ratio。 */
-const QUALITY = { level: 0, base: Math.min(devicePixelRatio, 3), ratio: Math.min(devicePixelRatio, 3), gap: 0 };
+const QUALITY = { level: 0, base: Math.min(devicePixelRatio, maxDPR), ratio: Math.min(devicePixelRatio, maxDPR), gap: 0 };
 
 let raf = 0;
 /* 本帧已经画过的时间戳。rAF 的每个回调都拿到**同一个** timestamp，
@@ -3975,7 +4058,8 @@ function camTokenAt(pid) {
      画面下部（径向 5.83 vs 注视点 4.09）。
    · span 3.2：沿边方向想让几格落在画面宽度里（宽屏会被 dMin 抬到 4.4，实际
      看到 7 格；窄屏 3 格）。 */
-const CAM_FOCUS = { el: 0.88, ty: 1.2, pull: 0.7, span: 3.2, dMin: 4.4, dMax: 7.0 };
+const CAM_FOCUS = SKY_REQUESTED ? { el: .91, ty: 1.05, pull: .45, span: 3.2, dMin: 10.3, dMax: 21 }
+  : { el: 0.88, ty: 1.2, pull: 0.7, span: 3.2, dMin: 4.4, dMax: 7.0 };
 const AZ_OF_SIDE = { S: 0, E: Math.PI / 2, N: Math.PI, W: -Math.PI / 2 };
 const OUT_OF_SIDE = { S: [0, 1], E: [1, 0], N: [0, -1], W: [-1, 0] };
 /* 棋子落在哪条边：比 |x| / |z| 谁大。不用查格 —— 棋子在路环上（半径 4.79），
@@ -4315,6 +4399,7 @@ function camEndTurn() {
    8. 尺寸 / 成本 / 启动
    ============================================================ */
 const hud = document.getElementById('hud') || null;   // 只有 3D 调试页有 HUD，2D 页里没有
+if (hud && SKY_REQUESTED && !new URLSearchParams(location.search).has('hud')) hud.hidden = true;
 const OWN_IDX = tiles.filter(t => t.data.g || t.data.k).map(t => t.i);   // 28 个可持有格
 
 function stat() {
@@ -4358,6 +4443,7 @@ function resize() {
   const { w, h } = stageSize();
   renderer.setSize(w, h, false);
   cam.aspect = w / h;
+  if (hasSky()) skyBoard.fitClouds(scene.background, cam.aspect);
   cam.updateProjectionMatrix();
   CAM.base = null;                 // 舞台尺寸变了，全景位姿要重算（镜头叙事缓存）
   draw();
@@ -4643,6 +4729,20 @@ function preloadInfo() {
   };
 }
 
+function skyStreetInfo() {
+  const active = hasSky();
+  return {
+    requested: SKY_REQUESTED,
+    active,
+    fallback: skyFault || null,
+    body: legacyBody.visible ? 'procedural' : active ? 'sky' : authoredBody ? 'm02' : 'loading',
+    background: active ? (scene.background.isTexture ? 'clouds' : 'blue') : 'night',
+    deck: active ? { ...skyBoard.deck } : null,
+    instances: active ? { ...skyBoard.counts,
+      ...Object.fromEntries(houseMeshes.filter(m => m.name.startsWith('sky.')).map(m => [m.name.slice(4), m.count])) } : {}
+  };
+}
+
 function assetsInfo() {
   const token = tokenAssetInfo();
   return {
@@ -4650,7 +4750,8 @@ function assetsInfo() {
     boardBody: { status: bodyStatus, hasBoard: !!authoredBody, visible: !!(authoredBody && authoredBody.visible) },
     facilities: facilities.info(),
     districts: districtInfo(),
-    sky: { ready: !!skyDome, name: skyDome.name },
+    sky: { ready: !!skyDome, name: hasSky() ? 'Sky Street' : skyDome.name },
+    skyStreet: skyStreetInfo(),
     assetBase: getAssetBaseInfo(),
     preload: preloadInfo(),
     idleBreathing: token.idleBreathing,
@@ -4682,6 +4783,7 @@ function renderStatsInfo() {
 
 window.__MPB = {
   scene, renderer, cam, models: M,
+  skyStreetInfo,
   view: () => view, resetView, requestRender,
   quality: () => Object.assign({}, QUALITY), setQuality,
   renderNow: () => { applyCam(); renderer.render(scene, cam); stat(); },
@@ -4894,6 +4996,7 @@ function skipPreload(reason) {
   PRELOAD.skipped = true;
   if (!PRELOAD.skipReason) PRELOAD.skipReason = reason || 'user';
   hidePreloadUI();
+  if (SKY_REQUESTED && bodyStatus === 'loading') showProceduralBody();
   startStage2Preload();
   requestRender();
   return preloadInfo();
@@ -4901,9 +5004,10 @@ function skipPreload(reason) {
 
 function checkStage1Complete() {
   if (PRELOAD.phase !== 'stage1') return;
+  if (SKY_REQUESTED && bodyStatus === 'loading') return; // 包括场景组装及原版回退
   const agg = getStage1Agg();
   if (!agg.count || agg.done < agg.count) return;
-  if (agg.failed > 0) {
+  if (agg.failed > 0 && !SKY_REQUESTED) {
     revealSkipButton('error');
     renderPreloadUI();
     return;
@@ -4934,7 +5038,7 @@ function enrollStage1Asset(relPath, runner) {
   const rec = getGlbBufferRecord(key);
   const item = {
     key,
-    done: !!(rec && rec.status === 'ready'),
+    done: !SKY_REQUESTED && !!(rec && rec.status === 'ready'),
     failed: false,
     retrying: false,
     usedFallback: !!(rec && rec.usedFallback),
@@ -4952,7 +5056,8 @@ function enrollStage1Asset(relPath, runner) {
     }
     renderPreloadUI();
   };
-  runner(onProgress).then(() => {
+  const task = runner(onProgress);
+  task.then(() => {
     const r = getGlbBufferRecord(key);
     item.loadedBytes = r ? r.loadedBytes : item.totalBytes;
     item.totalBytes = r ? Math.max(r.totalBytes, item.loadedBytes) : item.totalBytes;
@@ -4971,10 +5076,12 @@ function enrollStage1Asset(relPath, runner) {
     renderPreloadUI();
     checkStage1Complete();
   });
+  return task;
 }
 
 function collectBuiltStage1Districts() {
   const built = [];
+  if (useSky()) return built;
   for (const t of tiles) {
     if (cellOf(t.i).houses <= 0) continue;
     const st = buildingState(t);
@@ -5015,7 +5122,10 @@ function startStage1Preload() {
     PRELOAD.skipTimer = setTimeout(() => revealSkipButton('timeout'), 5000);
   }
 
-  enrollStage1Asset(BOARD_BODY_ASSET, (onProgress) => {
+  if (SKY_REQUESTED) {
+    // 单个 sky 文件由 loadSkyStreet 登记，避免再拉原版棋盘和 40 栋地段楼。
+    ensureBoardBody().catch(() => {}).finally(checkStage1Complete);
+  } else enrollStage1Asset(BOARD_BODY_ASSET, (onProgress) => {
     const pBuf = fetchGlbBuffer(BOARD_BODY_ASSET, { onProgress });
     const pBody = ensureBoardBody();
     return Promise.all([pBuf, pBody]).then(() => {
@@ -5043,6 +5153,7 @@ function startStage1Preload() {
 
 function startStage2Preload() {
   if (PRELOAD.stage2Started) return;
+  if (SKY_REQUESTED && bodyStatus === 'loading') return;
   PRELOAD.stage2Started = true;
   if (!PRELOAD.stage2Done) PRELOAD.phase = 'stage2';
 
@@ -5163,6 +5274,7 @@ let lastStateJson = '';
 
 const B3D = {
   mount, unmount, resize, setVisible, syncDice, applyFx,
+  skyStreetInfo,
   bodyStatus: () => bodyStatus, retryBody: ensureBoardBody,
   facilitiesInfo: facilities.info, retryFacilities,
   districtInfo,
@@ -5357,27 +5469,66 @@ function retryFacilities() {
   return ensureBoardBody().then(() => authoredBody && loadFacilityModels());
 }
 
+async function selectedBody() {
+  if (!useSky()) return loadBoardBody(tiles, districtAnisotropy);
+  try {
+    const { loadSkyStreet } = await import('./sky-street.js?v=36');
+    skyBoard = await loadSkyStreet(M.skyStreetAssets(), enrollStage1Asset,
+      { tiles, top: TILE_TOP, half: HALF, road: ROAD_C(), anisotropy: districtAnisotropy });
+    return skyBoard;
+  } catch (err) {
+    skyFault = String(err?.message || err);
+    console.warn('[board3d] 浮岛天街加载失败，回退原版棋盘', err);
+    ASSET_MANIFEST = DEFAULT_MANIFEST;
+    syncStage1WithState();
+    return enrollStage1Asset(BOARD_BODY_ASSET, onProgress =>
+      loadBoardBody(tiles, districtAnisotropy, { onProgress, retries: 0, timeoutMs: 9000 }));
+  }
+}
+
+function applySkyLighting() {
+  renderer.toneMapping = T.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = .93;
+  skyDome.visible = false;
+  hemi.color.set(0xfff8fd);
+  hemi.groundColor.set(0xacc0ff);
+  hemi.intensity = 1.52;
+  dir.color.set(0xffe2bc);
+  dir.position.set(-7, 11, 5);
+  dir.intensity = 2.26;
+  dir.shadow.normalBias = .014;
+  dir.shadow.bias = -.00024;
+  rim.color.set(0xffd28a);
+  rim.intensity = 1.13;
+  warmFill.color.set(0xbfdcff);
+  skyBoard.loadClouds(scene, cam, requestRender);
+  buildNames();
+}
+
 function ensureBoardBody() {
   if (bodyRequest) return bodyRequest;
   bodyStatus = 'loading';
-  bodyRequest = loadBoardBody(tiles, districtAnisotropy).then(({ board, anchors }) => {
+  bodyRequest = selectedBody().then(({ board, anchors }) => {
     authoredBody = board;
     board.add(facilities.group);
     scene.add(board);
     board.visible = !editingLayout;
     if (!editingLayout) {
       legacyBody.visible = false;
+      if (hasSky()) applySkyLighting();
       mountingPoints = anchors;
       buildDiceSet();
       buildTokens();
       refreshBoardArt();
     }
     bodyStatus = 'ready';
-    if (!PRELOAD.active || PRELOAD.stage1Done || PRELOAD.skipped) loadFacilityModels();
+    if (PRELOAD.skipped && SKY_REQUESTED) startStage2Preload();
+    else if (!PRELOAD.active || PRELOAD.stage1Done || PRELOAD.skipped) loadFacilityModels();
     requestRender();
   }).catch((error) => {
     bodyStatus = 'error'; bodyRequest = null;
     showProceduralBody();
+    if (PRELOAD.skipped && SKY_REQUESTED) startStage2Preload();
     console.warn('[board3d] 棋盘本体加载失败，回退程序化棋盘:', error);
     throw error;
   });

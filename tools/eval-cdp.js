@@ -1,5 +1,5 @@
 /* 一次性 CDP 求值器：把页面里的表达式结果打印出来（用于成本/审计断言，不用截图）
-   用法：URL=... EXPR='...' node /tmp/eval-cdp.js */
+   用法：URL=... EXPR='...' node tools/eval-cdp.js */
 const http = require('http');
 const wait = (ms) => new Promise(r => setTimeout(r, ms));
 const PORT = +(process.env.CDP_PORT || 9334);

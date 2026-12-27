@@ -2,7 +2,6 @@
 
 日期：2026-12-08
 状态：搁置。2026-12-08 主人决定先停。中央区域已定，棋盘风格还没选。恢复前不要建模、不要改玩法。
-仓库：`D:\Project\monopoly-casino-3d`，分支 `feat/3d-glb-token-doujie`。
 图鉴：`assets/refs/naijia_ip_roster.jpg`。
 挑选图：`docs/shots/naijiaweng-board-2026-12-08/`（01.jpg–08.jpg，说明在同目录 `index.md`）。
 

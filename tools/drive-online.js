@@ -2,14 +2,18 @@
    线上托管网关要求带 sharecode 换来的 cookie（__wb_rsc），且拒绝 WebSocket 升级，
    所以这里：① 先用 HTTP 拿 cookie；② socket.io 只走 polling 并带上 Cookie 头。
 
-   用法：node .workbuddy/sim/drive-online.js
-   产物：stdout 打印 ROOM=<房号>；.workbuddy/tmp/drive-state.json 持续落盘快照 */
+   用法：node tools/drive-online.js
+   产物：stdout 打印 ROOM=<房号>；tmp/drive-state.json 持续落盘快照 */
 const fs = require('fs');
 const path = require('path');
 const { io } = require('socket.io-client');
 
-const BASE = process.env.DRIVE_BASE || 'https://wbapp-wnk1smhr1pw3vtpqlfoamv.app.workbuddy.host';
-const SC = process.env.DRIVE_SC || 'sharecode=L2LJJEH37M';
+const BASE = (process.env.DRIVE_BASE || '').trim().replace(/\/+$/, '');
+const SC = (process.env.DRIVE_SC || '').trim().replace(/^\?/, '');
+if (!BASE || !new URLSearchParams(SC).get('sharecode')) {
+  console.error('请设置 DRIVE_BASE 和 DRIVE_SC（格式见 tools/README.md）。');
+  process.exit(1);
+}
 const OUT = path.resolve(__dirname, '../tmp/drive-state.json');
 const BOTS = +(process.env.DRIVE_BOTS || 2);
 

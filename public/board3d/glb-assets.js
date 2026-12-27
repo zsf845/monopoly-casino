@@ -113,7 +113,8 @@ export function resolveAssetUrl(relPath, opts = {}) {
   const norm = normalizeAssetRelPath(relPath);
   if (!norm) return '';
   if (/^(https?|data|blob):/i.test(norm)) return norm;
-  if (opts.forceLocal) {
+  // 浮岛天街为可选本机资源，COS 上没有这套文件。含缓存探针在内统一解析到同源。
+  if (opts.forceLocal || norm.startsWith('sky-street/')) {
     return HAS_HIER_URL ? new URL(norm, LOCAL_BASE_ABS).href : (LOCAL_ASSET_BASE + norm);
   }
   const info = getAssetBaseInfo();
