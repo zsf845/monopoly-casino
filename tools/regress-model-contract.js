@@ -545,7 +545,20 @@ ok('docs 与 public 两份契约字节级一致（防止只改一份）', () => 
     'docs 与 public/board3d 的契约已分叉：改一份必须同步另一份（cp 即可）');
 });
 
-// 9) 50 个 GLB 资产单一清单与统一资产根入口检查
+const skyManifest = M.skyStreetAssets().map(d => d.src).sort();
+ok('浮岛天街 20 个独立条目，五档房屋进深落在步道与名称卡之间', () => {
+  const ids = 'A01 A02 A03 A04 A05 A06 A07 A08 B01 B02 B03 B04 B05 C03 C04 C07 C08 C09 SunHalo TwinHalo';
+  assert.deepStrictEqual(skyManifest, ids.split(' ').map(id => 'sky-street/' + id + '.glb'));
+  for (let h = 1; h <= 5; h++) {
+    const desc = M.Models.get('sky.B0' + h);
+    assert.ok(desc.size.every(n => Number.isFinite(n) && n > 0));
+    assert.ok(desc.size[0] < 1 && desc.size[2] < .57 && desc.castShadow);
+  }
+  assert.deepStrictEqual(require('../public/board3d/model-contract.js').skyStreetAssets(), M.skyStreetAssets());
+});
+
+// 9) 50 个原版 GLB 始终必需。浮岛天街可整体省略，出现任一件就必须齐套。
+let releaseCount = 0;
 ok('50 个 GLB 资产清单唯一，且全部走 glb-assets 统一解析', () => {
   const fs = require('fs'), path = require('path');
   const b3dDir = path.join(__dirname, '../public/board3d');
@@ -565,7 +578,7 @@ ok('50 个 GLB 资产清单唯一，且全部走 glb-assets 统一解析', () =>
 
   const release = args.length > 0;
   const root = release ? path.resolve(args[1]) : path.join(b3dDir, 'assets');
-  const expected = release ? manifest.map(f => 'public/board3d/assets/' + f) : manifest;
+  const prefix = release ? 'public/board3d/assets/' : '';
   const disk = [];
   if (fs.existsSync(root)) {
     (function walk(dir) {
@@ -577,6 +590,9 @@ ok('50 个 GLB 资产清单唯一，且全部走 glb-assets 统一解析', () =>
     })(root);
   }
   disk.sort();
+  const withSky = skyManifest.some(f => disk.includes(prefix + f));
+  const expected = (withSky ? manifest.concat(skyManifest) : manifest).map(f => prefix + f);
+  releaseCount = expected.length;
   if (!release && !disk.length) {
     console.warn('未找到本地 GLB，跳过磁盘比对。');
   } else {
@@ -603,7 +619,7 @@ ok('50 个 GLB 资产清单唯一，且全部走 glb-assets 统一解析', () =>
   assert.ok(glbHelpersSrc.includes("source: 'auto-local'"), '无覆盖时必须同源 auto-local');
   assert.ok(!glbHelpersSrc.includes("source: 'auto-cos'"), '线上不再默认 auto-cos');
   assert.ok(glbHelpersSrc.includes('monopoly-1553563319.cos.ap-guangzhou.myqcloud.com/assets/'), 'COS 桶地址保留');
-  for (const f of ['board-body.js', 'district-assets.js', 'facility-assets.js', 'view3d.js']) {
+  for (const f of ['board-body.js', 'district-assets.js', 'facility-assets.js', 'sky-street.js', 'view3d.js']) {
     const code = fs.readFileSync(path.join(b3dDir, f), 'utf8');
     assert.ok(!code.includes("new URL('./assets/"), `${f} 禁止硬编码拼接 ./assets/`);
     assert.ok(/glb-assets\.js/.test(code), `${f} 必须经 glb-assets.js 统一解析`);
@@ -611,5 +627,5 @@ ok('50 个 GLB 资产清单唯一，且全部走 glb-assets 统一解析', () =>
 });
 
 console.log(`\nregress-model-contract: ${n} 项全部通过`);
-console.log(args.length ? '发布目录 GLB 清单与文件头检查通过 50/50' :
+console.log(args.length ? `发布目录 GLB 清单与文件头检查通过 ${releaseCount}/${releaseCount}` :
   '仅契约回归，未验证发布目录。发布前请加 --release-root DIR');

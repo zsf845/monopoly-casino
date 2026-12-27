@@ -2,11 +2,11 @@
 
 > 给在 `feat/3d-board` 分支上开发 3D 的协作者。分支、PR、权限、提交格式见仓库根目录的 `CONTRIBUTING.md`；验证脚本怎么跑见 `tools/README.md`。本文只讲 3D 这部分代码怎么改。
 
-> **模型来源**：允许外部 3D 建模。线上和本机默认都读发布包里的同源 `./assets/`。COS（`https://monopoly-1553563319.cos.ap-guangzhou.myqcloud.com/assets/`）只是备用，`?assetBase=cos`、`setAssetBase('cos')` 或 `window.__MP_ASSET_BASE='cos'` 才启用，失败可回退本地。这 50 个生产 `.glb` 仍然不进 Git（`.gitignore` 保持 `public/board3d/assets/**/*.glb`），但必须留在磁盘 `public/board3d/assets/`。发布前按第 7 节检查解包目录。不要把仓库根的 `assets/`（高模源）和 `tmp/` 打进发布包。
+> **模型来源**：允许外部 3D 建模。线上和本机默认都读发布包里的同源 `./assets/`。COS（`https://monopoly-1553563319.cos.ap-guangzhou.myqcloud.com/assets/`）只是备用，`?assetBase=cos`、`setAssetBase('cos')` 或 `window.__MP_ASSET_BASE='cos'` 才启用，失败可回退本地。原版的 50 个生产 `.glb` 仍然不进 Git（`.gitignore` 保持 `public/board3d/assets/**/*.glb`），但必须留在磁盘 `public/board3d/assets/`。发布前按第 7 节检查解包目录。不要把仓库根的 `assets/`（高模源）和 `tmp/` 打进发布包。
 
 ## 1. 三条硬要求
 
-1. **棋盘主体、40 栋中国风建筑与 7 项设施走 GLB（Meshopt + Draco 共存）管线**：零构建；解码器与 Three.js 仍打进仓库 `vendor/`。50 个生产 `.glb` 由 `glb-assets.js` 统一解析（本机和线上默认同源 `./assets/`；只有显式 `?assetBase=cos` 才走 COS，失败回退本地）。加载湾区光城 M02 夜景底板（`bay-board-m02.glb`）、8 大地段 × 5 级建筑（`old-town-l1.glb` + `districts/*.glb`）、7 项公共设施（`facilities/*.glb` 含海月摩天轮 `P1`），以及 `doujie.glb` + `naiwa.glb` 双角色骨骼模型，并与独立渐变夜空穹顶 `city-sky.js` 协同工作。
+1. **棋盘主体、40 栋中国风建筑与 7 项设施走 GLB（Meshopt + Draco 共存）管线**：零构建；解码器与 Three.js 仍打进仓库 `vendor/`。原版的 50 个生产 `.glb` 由 `glb-assets.js` 统一解析（本机和线上默认同源 `./assets/`；只有显式 `?assetBase=cos` 才走 COS，失败回退本地）。加载湾区光城 M02 夜景底板（`bay-board-m02.glb`）、8 大地段 × 5 级建筑（`old-town-l1.glb` + `districts/*.glb`）、7 项公共设施（`facilities/*.glb` 含海月摩天轮 `P1`），以及 `doujie.glb` + `naiwa.glb` 双角色骨骼模型，并与独立渐变夜空穹顶 `city-sky.js` 协同工作。
 2. **普通笔记本和手机上要流畅**，外部模型异步加载时显示进度条并用契约 `parts` 先占位，不阻塞进房；静止处于 `idle` 时保持微呼吸律动（桌面 60fps；触屏纯待机 28~30fps 自适应节流；`visibilitychange` 切后台立即停帧省电）。
 3. **主要物体做成独立组件**，方便单独修改与替换（`model-contract.js` 声明 `district.*.*`、`token.doujie`、`token.naiwa`、`scale`、`animations`、`aura` 与兜底 `parts`）。
 
@@ -86,7 +86,7 @@ public/app.js         2D 主页面，通过 🌐 按钮把 3D 挂进同一局
 - **3D 只读。** 渲染层只吃服务端快照（`B3D.setState(state)`），不自己造字段，不写游戏规则。点击地块只是回调给页面，指令仍由 2D 侧发出。
 - **`houses` 和 `landmark` 是两个独立维度。** `houses` 5 是旅馆，不是地标；地标每层 ×2，独立叠在楼顶。
 - **棋盘数据有两份。** `view3d.js` 第 1 节手写的 40 格 `BOARD` 必须和 `src/board.js` 逐格一致，改棋盘要两边一起改。
-- **外部 3D 建模允许。** GLB 由美术产出。线上默认读发布包里的同源 `./assets/`。COS（`COS_ASSET_BASE`）只是备用，`?assetBase=cos` 才启用。这 50 个生产 `.glb` 不进 Git（`.gitignore` 为 `public/board3d/assets/**/*.glb`），但必须留在磁盘 `public/board3d/assets/`：发布前按第 7 节检查解包目录。不要把仓库根的 `assets/`（高模源）和 `tmp/` 打进发布包。解码仍用仓库内 `vendor/GLTFLoader.js` + `DRACOLoader.js` + `SkeletonUtils.js` + `vendor/draco/`，全局只加载一次并共享几何 / 材质。不要把密钥或临时同步脚本写进仓库。棋盘画布贴图仍用代码生成。
+- **外部 3D 建模允许。** GLB 由美术产出。线上默认读发布包里的同源 `./assets/`。COS（`COS_ASSET_BASE`）只是备用，`?assetBase=cos` 才启用。原版的 50 个生产 `.glb` 不进 Git（`.gitignore` 为 `public/board3d/assets/**/*.glb`），但必须留在磁盘 `public/board3d/assets/`：发布前按第 7 节检查解包目录。不要把仓库根的 `assets/`（高模源）和 `tmp/` 打进发布包。解码仍用仓库内 `vendor/GLTFLoader.js` + `DRACOLoader.js` + `SkeletonUtils.js` + `vendor/draco/`，全局只加载一次并共享几何 / 材质。不要把密钥或临时同步脚本写进仓库。棋盘画布贴图仍用代码生成。
 - **改了 `view3d.js` 或 `model-contract.js` 要涨版本号。** 页面靠地址后的 `?v=` 刷新缓存，两处都要改：`public/board3d/index.html` 和 `public/app.js`（`ensure3D` 里那两行）。
 - **调试口 `window.__MPB` 不要删。** 无头验收脚本都靠它读渲染数据。
 
@@ -120,7 +120,7 @@ node tools/regress-board-motion.js     # Node 22+，本地测试服 PORT=3000、
 node tools/regress-model-contract.js --release-root /path/to/unpacked
 ```
 
-缺件、多余 GLB 或文件头和长度异常均非零退出。通过后从解包目录启动服务，默认同源访问两处入口，检查 `__MPB.preloadInfo()` 为 ready 且缓存 50 件。清单检查不验证解码或线上部署。
+缺件、多余 GLB 或文件头和长度异常均非零退出。通过后从解包目录启动服务，默认同源访问两处入口，检查 `__MPB.preloadInfo()` 为 ready。原版应缓存 50 件，浮岛天街应缓存 29 件并按第 9 节核实没有回退。清单检查不验证解码或线上部署。
 
 手动过一遍，两处都要看：
 
@@ -135,3 +135,12 @@ node tools/regress-model-contract.js --release-root /path/to/unpacked
 
 - `window.__MPB`：页面内读渲染数据和调试信息。
 - 手机端排查：`probe.js` 会把启动和报错信息 POST 到 `/api/clientlog`，`GET /api/clientlog` 可以读回来。
+
+## 9. 浮岛天街（可选本机棋盘）
+
+主页面打开 `/?board=sky`，进局后点 🌐。独立观战打开 `/board3d/?room=房号&board=sky`。不带房号的 `/board3d/?board=sky` 显示演示盘，加 `&hud=1` 显示统计。省略 `board=sky` 时沿用 M02 和原有 50 件 GLB。
+
+- `model-contract.js` 的 `skyStreetAssets()` 单列 20 件资产，`sky-street.js` 只在选择天街时导入。全部放在 `public/board3d/assets/sky-street/` 下，同源读取。沿用同目录的可选云海背景 `sky.png`，缺图时显示蓝天底色。
+- 首阶段加载 20 件天街模型及 2 枚角色，第二阶段沿用 7 项公共设施，正常共缓存 29 件 GLB。检查 `__MPB.skyStreetInfo()` 的 `active`、`body`、`instances` 与 `fallback`，并用 `__MPB.preloadInfo()` 查看逐文件状态和缓存。天街缺件时退回 M02，M02 也不可用时显示程序化棋盘。失败记录保留在探针中。
+- 四角宽 1.55，边格宽 1。B01 至 B05 对应地产的 `houses` 1 至 5，地标独立叠加。星盘 A04 使用棋局现有骰子。可见棋子仍有待机动画，切回 2D 或页面隐藏时停帧。
+- 第 7 节的发布目录回归仅接受原有 50 件 GLB，或原有 50 件加完整天街 20 件。多余、漏件和异常文件头均报错。云海 PNG 不计入 GLB 清单，打包时另行核对。

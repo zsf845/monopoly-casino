@@ -1,9 +1,9 @@
 /* 对局驱动器：用 socket.io-client 开真实房间 + Bot + 开局 + 托管。
    无人值守跑一局，给 board3d 观战页的 CDP 断言当「后端真值源」。
 
-   用法：node .workbuddy/sim/drive-room.js
+   用法：node tools/drive-room.js
    产物：stdout 打印 ROOM=<房号>（bash 用 grep 取）
-         .workbuddy/tmp/drive-state.json  持续落盘最新后端快照
+         tmp/drive-state.json  持续落盘最新后端快照
    进程保持运行（后台任务），杀掉即结束对局。 */
 const fs = require('fs');
 const path = require('path');

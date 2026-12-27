@@ -106,6 +106,31 @@
       });
     });
   });
+  // 可选「浮岛天街」。单独列出，不加入默认地段 / 棋子预加载清单。
+  // B 系列为 +Z 正面，size 按格宽 1、可用进深 < .57 等比折算。
+  var skyStreet = [
+    ['A01', '奶神'], ['A02', '主塔浮岛'], ['A03', '小礼拜堂浮岛'], ['A04', '星盘圆台'],
+    ['A05', '奶神祭坛'], ['A06', '三拱桥'], ['A07', '迎宾台阶'], ['A08', '圣火灯柱'],
+    ['C03', '内圈步道'], ['C04', '入口连桥'], ['C07', '浮岛地块'], ['C08', '方角浮岛'], ['C09', '尖柏花台'],
+    ['SunHalo', '日冕'], ['TwinHalo', '双重光环'],
+    ['B01', '蓝顶小屋', .490, [1, .696928, .852870]],
+    ['B02', '金廊洋房', .535, [1, .998849, .997324]],
+    ['B03', '钟楼公馆', .640, [.934657, 1, .848706]],
+    ['B04', '双塔城邸', .664, [1, .872511, .830699]],
+    ['B05', '金穹旅馆', .731, [.964044, 1, .761417]]
+  ].map(function (row) {
+    var id = row[0], key = 'sky.' + id;
+    var desc = { id: id, label: row[1], src: 'sky-street/' + id + '.glb' };
+    if (row[2]) {
+      desc.scale = row[2];
+      desc.size = row[3].map(function (n) { return n * desc.scale; });
+      desc.castShadow = true;
+    }
+    define(key, desc);
+    return key;
+  });
+  function skyStreetAssets() { return skyStreet.map(function (key) { return REGISTRY[key]; }); }
+
   define('house.mid', {
     label: '中高层楼',
     geo: 'box', size: [0.34, 0.68, 0.34],
@@ -656,6 +681,7 @@
     modelsFor: modelsFor,
     crownLayers: crownLayers,
     diceLayout: diceLayout,
-    listModelAssets: listModelAssets
+    listModelAssets: listModelAssets,
+    skyStreetAssets: skyStreetAssets
   };
 });
